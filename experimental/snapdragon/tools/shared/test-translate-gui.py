@@ -3,7 +3,10 @@ import ctypes as ct
 from ctypes import wintypes as wt
 import json
 from pathlib import Path
+import re
+import runpy
 import shutil
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -453,12 +456,103 @@ def test_live(binary):
                 process.wait(timeout=10)
 
 
+def test_paired(binary, report):
+    binary = Path(binary).resolve(strict=True)
+    profile = runpy.run_path(str(ROOT / 'tools/translate/test-translate.py'))
+    _, cpu_seconds = profile['windows_startup_stats']()
+    source = '\r\n\r\n'.join((
+        'Guten Morgen.',
+        'Die T\u00fcr ist offen.',
+        'Guten Tag, mein Name ist Hase. Ich wei\u00df von nichts.',
+        'Wir fahren morgen nach Berlin.',
+        'Die Ergebnisse liegen morgen vor. Bitte rufen Sie uns am Nachmittag an.',
+        'Danke.',
+        'Die Lieferung kann n\u00e4chsten Dienstag am Haupteingang abgeholt werden.',
+    ))
+    records = []
+    reference = token_reference = None
+    with Path(report).open('x', encoding='utf-8') as report_file:
+        try:
+            for pair in range(4):
+                for enabled in ((False, True) if pair % 2 == 0 else (True, False)):
+                    record = dict(pair=pair, paired=enabled, tracing=pair == 0)
+                    records.append(record)
+                    options = [] if enabled else ['--serial']
+                    if record['tracing']:
+                        options.append('--trace-tokens')
+                    with tempfile.TemporaryFile() as errors:
+                        started = time.perf_counter()
+                        process = subprocess.Popen([str(binary), *options], cwd=binary.parent, stderr=errors)
+                        window = None
+                        try:
+                            window = wait(process, lambda: find(process), seconds=15)
+                            label = wait(process, lambda: child(window, 106), seconds=15)
+                            editor, output = child(window, 103), child(window, 104)
+                            wait(process, lambda: text(label) == 'Ready', seconds=45)
+                            record['startup_seconds'] = time.perf_counter() - started
+                            cpu_start = cpu_seconds(process)
+                            started = time.perf_counter()
+                            set_text(editor, source)
+                            wait(process, lambda: bool(text(output).strip()), seconds=30)
+                            record['first_text_seconds'] = time.perf_counter() - started
+                            observed_pair = False
+
+                            def complete():
+                                nonlocal observed_pair
+                                current = text(label)
+                                observed_pair |= current == 'Translating two paragraphs...'
+                                if 'failed' in current.lower() or current.startswith('Cannot'):
+                                    raise AssertionError(current)
+                                return current == 'Ready'
+
+                            wait(process, complete, seconds=90)
+                            record.update(seconds=time.perf_counter() - started, cpu_seconds=cpu_seconds(process) - cpu_start,
+                                          output=text(output), observed_pair=observed_pair)
+                            assert observed_pair == enabled
+                            if reference is None:
+                                reference = record['output']
+                            assert record['output'] == reference and len(reference.split('\r\n\r\n')) == 7, record
+                            post(window, 0x10, 0, 0)
+                            assert process.wait(timeout=30) == 0
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                                process.wait(timeout=10)
+                            errors.seek(0)
+                            log = errors.read().decode('utf-8', 'replace')
+                            if record['tracing']:
+                                record['trace'] = log
+                    if record['tracing']:
+                        tokens = {}
+                        for part, token in re.findall(r'^GUI paragraph token: (\d+) (\d+)$', log, re.M):
+                            tokens.setdefault(int(part), []).append(int(token))
+                        assert set(tokens) == set(range(7))
+                        if token_reference is None:
+                            token_reference = tokens
+                        assert tokens == token_reference
+                        steps = [int(value) for value in re.findall(r'^GUI paired NPU steps: (\d+)$', log, re.M)]
+                        tails = [int(value) for value in re.findall(r'^GUI single tail NPU steps: (\d+)$', log, re.M)]
+                        assert bool(sum(steps)) == enabled and bool(sum(tails)) == enabled
+                        record.update(tokens=tokens, paired_npu_steps=sum(steps), single_tail_steps=sum(tails))
+                    print(f'GUI pair {pair}, paired={enabled}: {record["seconds"]:.3f}s, '
+                          f'first {record["first_text_seconds"]:.3f}s, CPU {record["cpu_seconds"]:.3f}s', flush=True)
+        finally:
+            json.dump(records, report_file, ensure_ascii=False, indent=2)
+            report_file.write('\n')
+    for enabled in (False, True):
+        runs = [run for run in records if not run['tracing'] and run['paired'] == enabled]
+        print(json.dumps(dict(paired=enabled, **{key: statistics.median(run[key] for run in runs)
+            for key in ('startup_seconds', 'first_text_seconds', 'seconds', 'cpu_seconds')})), flush=True)
+    print('PASS paired GUI: exact per-paragraph token IDs and output; real paired and solo-tail graph steps', flush=True)
+
+
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 4 and sys.argv[1] == '--distro': test_distro(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == '--distro-translate': test_distro(sys.argv[2], sys.argv[3], True)
     elif len(sys.argv) == 3 and sys.argv[1] == '--translate-main': test_distro(ROOT / 'build', sys.argv[2], True, ROOT / 'build/translate-gui.exe')
     elif len(sys.argv) == 3 and sys.argv[1] == '--translate-live': test_live(sys.argv[2])
+    elif len(sys.argv) == 4 and sys.argv[1] == '--translate-paired': test_paired(sys.argv[2], sys.argv[3])
     elif sys.argv[1:] == ['--ocr']: test_ocr()
     elif sys.argv[1:] == ['--ocr-layout']: test_ocr(layout_only=True)
     elif len(sys.argv) == 3 and sys.argv[1] in ('--ocr','--ocr-layout'): test_ocr(sys.argv[1]=='--ocr-layout',Path(sys.argv[2]))

@@ -73,21 +73,33 @@ static void *gui_labels[4], *gui_font, *gui_signal, *gui_thread, *gui_heap;
 static u32 gui_dpi = 96, gui_stop, gui_exit_code;
 static int gui_loaded, gui_busy, gui_closing, gui_exited;
 static char gui_codes[581][32], gui_source[32], gui_target[32], gui_request[GEMMA_TOKENIZER_MAX_BYTES];
+static char gui_second[129];
 static u16 gui_names[581][256];
 static u32 gui_language_count;
 static GuiDocument gui_documents[2];
 static GuiDocument *gui_current = &gui_documents[0];
-static u32 gui_buckets[GUI_BUCKET_COUNT], gui_from_id, gui_to_id, gui_active, gui_cursor;
+static u32 gui_buckets[GUI_BUCKET_COUNT], gui_from_id, gui_to_id, gui_active[2], gui_cursor;
+static u32 gui_job_count, gui_remaining, gui_emitting_lane;
 static u64 gui_edit_due;
-static int gui_pending, gui_retry, gui_output_error, gui_segment_failed;
-static GuiBuffer gui_partial, gui_display;
+static int gui_pending, gui_retry, gui_output_error, gui_segment_failed, gui_first;
+static GuiBuffer gui_partial[2], gui_display;
 
 static int gui_cancelled(void) { return (int)__atomic_load_n(&gui_stop, __ATOMIC_ACQUIRE); }
 
 static int gui_next(void) {
     if (WaitForSingleObject(gui_signal, 0xffffffffU) != 0 || gui_cancelled()) return 0;
     source_language = gui_source; target_language = gui_target; source_text = gui_request;
-    return 1;
+    gui_emitting_lane = 0;
+    return (int)gui_job_count;
+}
+
+static const char *gui_text_for_lane(u32 lane) { return lane ? gui_second : gui_request; }
+static void gui_output_lane(u32 lane) { gui_emitting_lane = lane; }
+static void gui_token(u32 lane, u32 token) {
+    if (!translate_quiet) {
+        text("GUI paragraph token: "); number(gui_active[lane == 2 ? gui_emitting_lane : lane]);
+        text(" "); number(token); text("\n");
+    }
 }
 
 static int gui_write(const u8 *bytes, u32 size) {
@@ -104,7 +116,9 @@ static int gui_write(const u8 *bytes, u32 size) {
         u16 value = wide[--index]; wide[--expanded] = value;
         if (value == '\n' && (!index || wide[index - 1] != '\r')) wide[--expanded] = '\r';
     }
-    if (!PostMessageW(gui_window, GUI_TEXT, units, (long long)wide)) { HeapFree(gui_heap, 0, wide); return 0; }
+    if (!PostMessageW(gui_window, GUI_TEXT, units | (u64)gui_emitting_lane << 32, (long long)wide)) {
+        HeapFree(gui_heap, 0, wide); return 0;
+    }
     return 1;
 }
 
@@ -125,7 +139,8 @@ static void gui_ready(void) {
     PostMessageW(gui_window, GUI_READY, 0, 0);
 }
 
-static void gui_done(int result) { PostMessageW(gui_window, GUI_DONE, (u64)(long long)result, 0); }
+static void gui_lane_done(u32 lane, int result) { PostMessageW(gui_window, GUI_DONE, (u64)(long long)result, lane); }
+static void gui_done(int result) { gui_lane_done(0, result); }
 static void gui_finished(u32 result) { PostMessageW(gui_window, GUI_FINISHED, result, 0); }
 static u32 gui_worker(void *unused) { (void)unused; translate_engine_main(); return 0; }
 static i32 gui_scale(i32 value) { return (i32)((u32)value * gui_dpi / 96); }
@@ -198,9 +213,10 @@ static int gui_render(void) {
         if (!gui_append(&gui_display, document->input + position, part->start - position)) return 0;
         if (part->output) {
             if (!gui_append(&gui_display, part->output, part->output_size)) return 0;
-        } else if (gui_busy && i == gui_active && gui_partial.size) {
-            if (!gui_append(&gui_display, gui_partial.text, gui_partial.size)) return 0;
-        }
+        } else if (gui_busy)
+            for (u32 lane = 0; lane < gui_job_count; ++lane)
+                if (i == gui_active[lane] && gui_partial[lane].size &&
+                    !gui_append(&gui_display, gui_partial[lane].text, gui_partial[lane].size)) return 0;
         position = part->start + part->input_size;
     }
     return gui_append(&gui_display, document->input + position, document->size - position) &&
@@ -284,6 +300,7 @@ static void gui_pump(void) {
             return;
         }
         gui_cursor = 0;
+        gui_first = 1;
         gui_retry = gui_output_error = gui_segment_failed = 0;
         if (!gui_render()) gui_output_error = 1;
     }
@@ -302,8 +319,29 @@ static void gui_pump(void) {
         if (bytes <= 0) { gui_segment_failed = part->failed = 1; continue; }
         gui_request[bytes] = 0;
         join(gui_source, gui_codes[gui_from_id], ""); join(gui_target, gui_codes[gui_to_id], "");
-        gui_active = i; gui_busy = 1; gui_controls(0);
-        SetWindowTextW(gui_status, GW("Translating changed text..."));
+        gui_active[0] = i;
+        gui_job_count = 1;
+        if (gui_pair_assets && !gui_first && bytes <= 128)
+            for (u32 next = gui_cursor; next < gui_current->count; ++next) {
+                GuiParagraph *other = &gui_current->paragraphs[next];
+                if (other->output) continue;
+                if (other->failed) { gui_segment_failed = 1; continue; }
+                if (other->input_size <= 128) {
+                    int second = WideCharToMultiByte(65001, 0x80, gui_current->input + other->start,
+                        (int)other->input_size, gui_second, sizeof(gui_second) - 1, 0, 0);
+                    if (second > 0) {
+                        gui_second[second] = 0;
+                        gui_active[1] = next;
+                        gui_job_count = 2;
+                        gui_cursor = next + 1;
+                    }
+                }
+                break;
+            }
+        gui_first = 0;
+        gui_remaining = gui_job_count;
+        gui_busy = 1; gui_controls(0);
+        SetWindowTextW(gui_status, gui_job_count == 2 ? GW("Translating two paragraphs...") : GW("Translating changed text..."));
         if (ReleaseSemaphore(gui_signal, 1, 0)) return;
         gui_busy = 0;
         SetWindowTextW(gui_status, GW("Cannot submit translation."));
@@ -374,19 +412,24 @@ static GuiResult gui_procedure(void *window, u32 message, u64 word, long long da
             gui_loaded = 1; gui_controls(1); gui_pump(); return 0;
         case GUI_TEXT:
             if (!gui_closing && gui_busy && !gui_output_error) {
-                if (!gui_append(&gui_partial, (const u16 *)data, (u32)word) ||
+                u32 lane = (u32)(word >> 32);
+                if (lane >= gui_job_count || !gui_append(&gui_partial[lane], (const u16 *)data, (u32)word) ||
                     (!gui_pending && !gui_render())) gui_output_error = 1;
             }
             HeapFree(gui_heap, 0, (void *)data); return 0;
         case GUI_DONE:
+            if (!gui_busy || (u64)data >= gui_job_count) return 0;
+            u32 lane = (u32)data;
+            GuiBuffer *partial = &gui_partial[lane];
             if (gui_busy && !gui_closing) {
-                GuiParagraph *part = &gui_current->paragraphs[gui_active];
-                if (word == 1 && !gui_output_error && gui_partial.size) {
-                    part->output = gui_partial.text; part->output_size = gui_partial.size;
-                    gui_partial = (GuiBuffer){0};
+                GuiParagraph *part = &gui_current->paragraphs[gui_active[lane]];
+                if (word == 1 && !gui_output_error && partial->size) {
+                    part->output = partial->text; part->output_size = partial->size;
+                    *partial = (GuiBuffer){0};
                 } else part->failed = gui_segment_failed = 1;
             }
-            gui_buffer_free(&gui_partial);
+            gui_buffer_free(partial);
+            if (word && --gui_remaining) return 0;
             gui_busy = 0;
             if (!gui_closing) {
                 if (!word) {
@@ -455,7 +498,7 @@ void mainCRTStartup(void) {
         __atomic_store_n(&gui_stop, 1, __ATOMIC_RELEASE); ReleaseSemaphore(gui_signal, 1, 0);
         WaitForSingleObject(gui_thread, 0xffffffffU);
     }
-    gui_buffer_free(&gui_partial); gui_buffer_free(&gui_display);
+    gui_buffer_free(&gui_partial[0]); gui_buffer_free(&gui_partial[1]); gui_buffer_free(&gui_display);
     for (u32 i = 0; i < gui_current->count; ++i)
         if (gui_current->paragraphs[i].output) HeapFree(gui_heap, 0, gui_current->paragraphs[i].output);
     CloseHandle(gui_thread); CloseHandle(gui_signal); if (gui_font) DeleteObject(gui_font);

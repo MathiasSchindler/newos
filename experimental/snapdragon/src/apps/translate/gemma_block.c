@@ -313,7 +313,8 @@ int gemma_block_build(GemmaBlock *block, const QnnInterfaceV2 *api, QnnContextHa
 
 int gemma_block_build_shape(GemmaBlock *block, const QnnInterfaceV2 *api, QnnContextHandle context,
                             GemmaBlockHost host, u32 bits, u32 tokens, u32 cache) {
-    u32 lanes = block->independent_lanes ? 2 : 1, steps = block->independent_lanes ? 1 : tokens;
+    u32 lanes = block->independent_lanes ? block->independent_lanes : 1;
+    u32 steps = block->independent_lanes ? 1 : tokens;
     u32 length = cache + steps;
     const u32 hidden_shape[2] = {tokens, 2560}, qflat_shape[3] = {tokens, 8, 256};
     const u32 kvflat_shape[3] = {tokens, 4, 256}, qshape[3] = {8, tokens, 256}, kvshape[3] = {4, tokens, 256};
@@ -324,13 +325,15 @@ int gemma_block_build_shape(GemmaBlock *block, const QnnInterfaceV2 *api, QnnCon
     const u32 scores_shape[3] = {lanes * 8, steps, length}, attention_shape[2] = {tokens, 2048};
     const u32 rope_shape[2] = {cache, 128}, position_shape[2] = {1, tokens};
     const u32 indices_shape[1] = {lanes * 8}, scale_shape[1] = {1};
-    static u32 head_indices[] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
+    static u32 head_indices[] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                                 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15};
     static u16 attention_scale = 0x2c00U;
     u32 hidden, position, cosine, sine, mask, past_key, past_value, indices, scale;
     u32 normalized, query, key, value, scores, attention, projected, residual, down;
     block->api = api; block->host = host; block->bits = bits;
     block->tokens = tokens; block->cache = cache;
-    if ((bits != 4 && bits != 8) || !tokens || tokens > 128 || (block->independent_lanes && tokens != 2) ||
+    if ((bits != 4 && bits != 8) || !tokens || tokens > 128 ||
+        (block->independent_lanes && (tokens != lanes || (lanes != 2 && lanes != 4))) ||
         (cache != 512 && cache != 1024 && cache != 2048)) return 0;
     if (!block->graph) block->error = api->graph_create(context, "gemma_decoder_block", 0, &block->graph);
     if (block->error) { host.status("graphCreate", block->error); return 0; }

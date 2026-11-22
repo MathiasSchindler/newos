@@ -48,7 +48,7 @@ function Test-PreservePath([string]$Path) {
 }
 
 function Test-RestorePath([string]$Path) {
-    return (Test-DevelopmentPath $Path) -or $Path -match '^gemma-block/prompt-512\.gmb(?:\.[a-z.]+|\.part-[0-2]\.bundle\.context)?$|^[^/]+\.qnnctx$|^ocr-app/(graph-cache/|runs/|[^/]+\.(png|bmp)$)'
+    return (Test-DevelopmentPath $Path) -or $Path -match '^gemma-block/prompt-512\.gmb(?:\.[a-z.]+|\.part-[0-2]\.bundle\.context|\.p[0-2]\.paired-probe)?$|^[^/]+\.qnnctx$|^ocr-app/(graph-cache/|runs/|[^/]+\.(png|bmp)$)'
 }
 
 function Assert-PlainAncestors([string]$Path) {
@@ -223,6 +223,10 @@ function Test-CleanContract {
             New-Item -ItemType Directory -Force (Split-Path -Parent $path) | Out-Null
             [IO.File]::WriteAllText($path, $name)
         }
+        foreach ($partition in 0..2) {
+            $name = 'gemma-block/prompt-512.gmb.p{0}.paired-probe' -f $partition
+            [IO.File]::WriteAllText((Join-Path $buildRoot $name), $name)
+        }
         $model = Join-Path $scratch 'models/original.bin'
         New-Item -ItemType Directory -Force (Split-Path -Parent $model) | Out-Null
         [IO.File]::WriteAllText($model, 'abc')
@@ -232,12 +236,14 @@ function Test-CleanContract {
         if (Test-Path $buildRoot) { throw 'Clean left build behind' }
         if ((Get-Digest $model) -ne $modelHash) { throw 'Clean changed original model' }
         $state = Read-State
-        if ($state.Count -ne 11 -or -not $state.ContainsKey('unknown-model.bin')) { throw 'Preservation classification failed' }
+        if ($state.Count -ne 14 -or -not $state.ContainsKey('unknown-model.bin')) { throw 'Preservation classification failed' }
         Restore-BuildState
-        if ((Get-BuildFiles $buildRoot | Measure-Object).Count -ne 9 -or (Test-Path (Join-Path $buildRoot 'translate.exe'))) { throw 'Restore included disposable output or omitted input' }
+        if ((Get-BuildFiles $buildRoot | Measure-Object).Count -ne 12 -or (Test-Path (Join-Path $buildRoot 'translate.exe'))) { throw 'Restore included disposable output or omitted input' }
         foreach ($partition in 0..2) {
             $name = 'gemma-block/prompt-512.gmb.part-{0}.bundle.context' -f $partition
             if ([IO.File]::ReadAllText((Join-Path $buildRoot $name)) -ne $name) { throw 'Partition context was not restored intact' }
+            $paired = 'gemma-block/prompt-512.gmb.p{0}.paired-probe' -f $partition
+            if ([IO.File]::ReadAllText((Join-Path $buildRoot $paired)) -ne $paired) { throw 'Paired context was not restored intact' }
         }
         $binding = Join-Path $buildRoot 'gemma-block/prompt-512.gmb'
         [IO.File]::WriteAllText($binding, 'updated binding')

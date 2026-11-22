@@ -474,7 +474,7 @@ def graph_benchmark(binary, report, mode):
             output.write("\n")
 
 
-def partition_benchmark(binary, report, resident=False):
+def partition_benchmark(binary, report, resident=False, four=False):
     records = []
     reference = None
     summary = None
@@ -483,24 +483,30 @@ def partition_benchmark(binary, report, resident=False):
     command = "resident-replay" if resident else "benchmark-lane-partition"
     evidence = "PASS W8 co-resident partition probe\n" if resident else "PASS W8 final partition probe\n"
     width_label = "Resident probe width" if resident else "Partition probe width"
+    widths = (2, 4) if four else (1, 2)
+    rows = 4 if four else 2
+    elapsed_label = "four" if four else "two"
     with report.open("x", encoding="utf-8") as output:
         try:
-            for pair, order in enumerate(((1, 2), (2, 1)), 1):
+            for pair, order in enumerate((widths, widths[::-1]), 1):
                 for width in order:
                     record = dict(pair=pair, width=width)
                     records.append(record)
-                    exit_code, text = capture_block_benchmark(binary, binding, f"{command}-{width}", record, 240)
-                    samples = [int(value) for value in re.findall(r"^Partition two rows us: (\d+)$", text, re.M)]
-                    digests = re.findall(r"^Partition step ([01]) lane ([01]): ([0-9a-f]{64})$", text, re.M)
+                    mode = ("resident-four-pair" if width == 2 else "resident-four-quad") if four else f"{command}-{width}"
+                    exit_code, text = capture_block_benchmark(binary, binding, mode, record, 240)
+                    samples = [int(value) for value in re.findall(
+                        rf"^Partition {elapsed_label} rows us: (\d+)$", text, re.M)]
+                    digests = re.findall(r"^Partition step ([01]) lane ([0-3]): ([0-9a-f]{64})$", text, re.M)
                     cpu = re.findall(r"^Partition host CPU us: (\d+)$", text, re.M)
-                    record.update(two_rows_us=samples, digests=digests)
+                    record.update(digests=digests)
+                    record["four_rows_us" if four else "two_rows_us"] = samples
                     if (exit_code or f"{width_label}: {width}\n" not in text
                             or evidence not in text or "cleanup errors: 0\n" not in text
                             or (resident and text.count("Resident probe QNN restore: 0\n") != 3)
                             or (width == 2 and "PASS partition K/V isolation and restoration\n" not in text)
                             or len(samples) != 36 or min(samples) <= 0 or len(cpu) != 1
-                            or [item[:2] for item in digests] != [("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")]
-                            or len({item[2] for item in digests}) != 4):
+                            or [item[:2] for item in digests] != [(str(s), str(l)) for s in range(2) for l in range(rows)]
+                            or len({item[2] for item in digests}) != 2 * rows):
                         raise RuntimeError(f"Partition probe failed for width {width}, pair {pair}; see {report}")
                     record["cpu_us"] = int(cpu[0])
                     if resident:
@@ -514,7 +520,7 @@ def partition_benchmark(binary, report, resident=False):
                         raise RuntimeError(f"Partition parity failed for width {width}, pair {pair}; see {report}")
                     print(f"PASS partition width {width}, pair {pair}, median {statistics.median(samples):.1f} us",
                           flush=True)
-            if resident:
+            if resident and not four:
                 mixed = {}
                 exit_code, text = capture_block_benchmark(binary, binding, "resident-replay-mixed", mixed, 240)
                 mixed["digests"] = re.findall(r"^Partition step ([0-3]) lane ([01]): ([0-9a-f]{64})$", text, re.M)
@@ -524,16 +530,16 @@ def partition_benchmark(binary, report, resident=False):
                     raise RuntimeError(f"Mixed-width resident cache parity failed; see {report}")
                 print("PASS mixed-width resident cache carry without history copies", flush=True)
             summary = {}
-            for width in (1, 2):
+            for width in widths:
                 runs = [record for record in records if record["width"] == width]
-                samples = sorted(sample for record in runs for sample in record["two_rows_us"])
+                samples = sorted(sample for record in runs for sample in record["four_rows_us" if four else "two_rows_us"])
                 summary[width] = dict(median_us=statistics.median(samples),
                                       p95_us=samples[(95 * len(samples) + 99) // 100 - 1],
                                       cpu_us_per_campaign=[record["cpu_us"] for record in runs])
             print(json.dumps(summary, indent=2))
         finally:
             result = dict(runs=records, summary=summary)
-            if resident:
+            if resident and not four:
                 result["mixed"] = mixed
             json.dump(result, output, indent=2)
             output.write("\n")
@@ -557,6 +563,8 @@ def main():
                             help="Compare the full ten-layer W8 final partition at widths one and two")
     benchmarks.add_argument("--resident-paired-benchmark", type=Path, metavar="BLOCK_RUNNER",
                             help="Compare width one and two with all three W8 partitions resident")
+    benchmarks.add_argument("--resident-four-benchmark", type=Path, metavar="BLOCK_RUNNER",
+                            help="Compare two paired calls against a four-lane step with all W8 partitions resident")
     parser.add_argument("--w8-summary", type=Path, help="Summarize an existing W8 profile report without running inference")
     parser.add_argument("--w8-performance", action="store_true", help="Uninstrumented interleaved W8 latency and vote lifecycle checks")
     parser.add_argument("--embedding-load", action="store_true", help="Interleaved serial/overlapped embedding verification benchmark")
@@ -579,11 +587,12 @@ def main():
     parser.add_argument("--quality", choices=("smoke", "diagnostic"), help="Bounded NPU candidate evaluation; outputs require semantic review")
     parser.add_argument("--case", action="append", default=[], help="Filter diagnostic case IDs")
     options = parser.parse_args()
-    if options.partition_benchmark or options.resident_paired_benchmark:
-        resident = bool(options.resident_paired_benchmark)
-        binary = (options.resident_paired_benchmark or options.partition_benchmark).resolve(strict=True)
-        filename = "resident-paired-benchmark.json" if resident else "partition-benchmark.json"
-        partition_benchmark(binary, options.report or binary.parent / filename, resident=resident)
+    if options.partition_benchmark or options.resident_paired_benchmark or options.resident_four_benchmark:
+        four = bool(options.resident_four_benchmark)
+        resident = four or bool(options.resident_paired_benchmark)
+        binary = (options.resident_four_benchmark or options.resident_paired_benchmark or options.partition_benchmark).resolve(strict=True)
+        filename = "resident-four-benchmark.json" if four else "resident-paired-benchmark.json" if resident else "partition-benchmark.json"
+        partition_benchmark(binary, options.report or binary.parent / filename, resident=resident, four=four)
         return
     for path, mode, default_report in (
         (options.ffn_benchmark, "benchmark-ffn", "ffn-benchmark.json"),

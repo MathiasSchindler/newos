@@ -566,7 +566,7 @@ campaigns recorded 93.75 ms and 125 ms of host process CPU in total
 for serial and paired; Windows CPU accounting is quantized in 15.625-ms
 ticks on this machine. These runs do not establish lower CPU use or
 greater hardware engine occupancy. The installed GUI and model contexts
-still use the production one-row scheduler.
+are measured separately from this replay in the [GUI section](#resident-windows-gui).
 
 Use an isolated row-major runner and prepare the Stage 7 diagnostic binding:
 
@@ -589,6 +589,38 @@ advances across both widths. Only newly generated KV rows are copied.
 Neither replay performs tokenization, prefill, vocabulary selection or
 document scheduling. Any matching output digests and faster runs are gates
 for, not a replacement for, end-to-end translation tests.
+
+### Four-Lane Decode Trial (2026-11-22)
+
+The same hardware runner built separate width-four graphs for all three W8
+partitions. Two width-two calls and one width-four call process identical four
+rows per step, with separate histories and exact KV/logit digest parity before
+and after carry. Both comparisons keep all three partitions resident.
+
+| Four output rows | Median | p95 |
+| --- | ---: | ---: |
+| Two paired calls per partition | 470.519 ms | 489.639 ms |
+| One four-lane call per partition | 309.436 ms | 319.881 ms |
+
+The four-lane graph delivers **1.52x** the paired throughput at batch four.
+This is not a four-lane GUI measurement. The trial contexts contain only
+the four-lane graphs; they do not establish co-residency and width switching
+alongside prefill, serial and paired decode in a GUI release. Keep them
+out of installed model files. With the resident binding, run
+`resident-quad-p0`, `resident-quad-p1` and `resident-quad-p2` as separate
+bounded children, then run `test-translate.py --resident-four-benchmark
+PATH_TO_RUNNER`. The result is `resident-four-benchmark.json`.
+
+### One-Row Follow-up Profile (2026-11-22)
+
+Two alternating W8 release, timing and basic captures and two isolated
+detailed captures matched text and tokens. The release request median for
+the short Hase fixture was **3.465 s**. In the detailed sampled decode cycles,
+up projection, GELU-labeled work and MLP down projection accounted for
+**64.60%**, and logits for **16.99%**. This confirms the targets, not the
+mechanism: those events do not distinguish DDR traffic, dequantization
+and matrix arithmetic. No precision change was promoted. A selective
+low-bit trial requires evidence of the bottleneck and quality validation.
 
 ### Decode Tuning Experiments (2026-09-21)
 
@@ -983,9 +1015,34 @@ resets its KV state. Edits made during inference are coalesced; the finished
 result is reused only if its paragraph still exists unchanged. Changing either
 language invalidates the paragraph translations but does not reload the model.
 Closing waits for an in-flight operation and normal QNN cleanup without
-blocking the message loop. Two-lane decoding is not enabled: the deployed
-contexts contain prefill and one-row decode only, and a complete paired
-resident scheduler has not yet been validated.
+blocking the message loop.
+
+With all three verified W8 paired sidecars present, the GUI translates the
+first changed paragraph immediately on the one-row graph. It can then decode
+two ready paragraphs of up to 128 UTF-8 bytes together. It never waits for a
+second paragraph and uses the one-row graph for the surviving lane. Prefill,
+paired decode, and the one-row tail use views into the same lane histories;
+only newly produced KV rows are copied when switching graphs. Longer paragraphs and any short
+paragraph that needs further splitting use the existing document path.
+The GUI still prepares the two prompts separately and uses the NPU vocabulary
+selector; no CPU inference backend was added.
+
+Three alternating fresh-process pairs with the same seven unequal paragraphs
+measured resident completion at **16.184 s serial vs. 13.575 s paired**
+(16.1% less wall time). First text was **1.592 vs. 1.588 s**, and median
+process CPU was **0.375 s** in both modes. Launch-to-Ready was **4.563 vs.
+4.595 s**. A separate traced pair produced exact per-paragraph token IDs,
+including the end tokens, and observed both paired and single-tail steps.
+These are GUI measurements, not an HMX occupancy result.
+
+For a local installation, place the three `resident-build-p*` outputs next to
+the binding as `prompt-512.gmb.p0.paired-probe`, `prompt-512.gmb.p1.paired-probe`
+and `prompt-512.gmb.p2.paired-probe`. All three are SHA-256 and schema-verified
+before their graphs execute. No sidecars means the previous serial path;
+an incomplete or corrupt set fails startup instead of silently mixing models.
+Launch with `--serial` to use the original contexts for comparison. The clean
+contract preserves these sidecars. The existing portable package is
+unchanged; a GUI with only the original portable contexts remains serial.
 
 Three alternating fresh-process pairs on this Surface, with the same W8
 portable model files and a warm filesystem cache, measured median
@@ -1009,6 +1066,10 @@ are saved under `build/translate-gui-*`; both layouts were visually inspected.
 Use `test-translate-gui.py --translate-live PATH_TO_GUI` to test automatic
 translation, reuse, edits during inference, language changes and manual
 submission against a built GUI and its model assets.
+Use `test-translate-gui.py --translate-paired PATH_TO_GUI REPORT` with the
+paired sidecars to check visible ordering, exact per-paragraph token IDs
+and nonzero paired and single-tail steps. It uses `--trace-tokens` only for
+the parity pair, not for release timing.
 The document-capable run preloaded in 3.36 seconds; the Hase sentence completed
 in 2.07/2.06 seconds. Output now appears when each piece completes, rather than
 streaming tokens that might need to be discarded on retry. A paragraph of 32

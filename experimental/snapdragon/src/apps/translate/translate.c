@@ -2,6 +2,10 @@
 #ifdef GEMMA_GUI
 static int gui_next(void);
 static int gui_write(const unsigned char *, unsigned int);
+static const char *gui_text_for_lane(unsigned int);
+static void gui_output_lane(unsigned int);
+static void gui_lane_done(unsigned int, int);
+static void gui_token(unsigned int, unsigned int);
 static void gui_ready(void);
 static void gui_done(int);
 static int gui_cancelled(void);
@@ -73,6 +77,10 @@ typedef struct TranslateGraphState {
     u32 input_count, output_count, rows;
 } TranslateGraphState;
 static TranslateGraphState *prefill_state, *decode_state;
+#ifdef GEMMA_GUI
+static PartitionProbe gui_pair_graph, gui_solo_graph[2];
+static u8 *gui_pair_memory;
+#endif
 
 static void graph_save(TranslateGraphState *state) {
     memcpy(state->blocks, prompt_blocks, sizeof(prompt_blocks));
@@ -235,8 +243,13 @@ static int parse_arguments(const u16 *command) {
 static int translate_arguments(void) {
     u16 executable[1024]; char directory[1024]; u32 last = 0;
 #ifdef GEMMA_GUI
-    int count = 1;
-    (void)parse_arguments; (void)batch_read; (void)arguments; (void)document_read; (void)stdin_document;
+    int count = parse_arguments(GetCommandLineW());
+    int serial_gui = 0, trace_gui = 0;
+    (void)batch_read; (void)document_read; (void)stdin_document;
+    for (int i = 1; i < count; ++i) {
+        if (equal(arguments[i], "--serial")) serial_gui = 1;
+        if (equal(arguments[i], "--trace-tokens")) trace_gui = 1;
+    }
 #else
     int count = parse_arguments(GetCommandLineW());
 #endif
@@ -264,9 +277,26 @@ static int translate_arguments(void) {
     join(binding_path, directory, "gemma-block/prompt-512.gmb");
     join(tokenizer_path, directory, "../models/translategemma-4b-stage4/tokenizer.gta");
 #ifdef GEMMA_GUI
-    translate_quiet = 1; prompt_bundle = 1; force_decode = 1;
+    translate_quiet = !trace_gui; prompt_bundle = 1; force_decode = 1;
     if (!translate_detect_partitions()) return 0;
     prefetch_bundle_read = prompt_partitioned;
+    if (prompt_partitioned && !serial_gui) {
+        u32 available = 0;
+        for (u32 partition = 0; partition < 3; ++partition) {
+            char path[1100];
+            join(path, binding_path, resident_probe_suffixes[partition]);
+            void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
+            if (file == (void *)(u64)-1) {
+                u32 error = GetLastError();
+                if (error != 2 && error != 3) return 0;
+            } else {
+                if (!CloseHandle(file)) return 0;
+                ++available;
+            }
+        }
+        if (available && available != 3) return 0;
+        gui_pair_assets = available == 3;
+    }
     u32 bytes; u8 *data = read_file(tokenizer_path, &bytes);
     tokenizer_work = allocate(0, sizeof(*tokenizer_work));
     if (!data || !tokenizer_work || !gemma_tokenizer_open(&tokenizer, data, bytes)) return 0;
@@ -401,8 +431,20 @@ static u64 translate_execute(const QnnInterfaceV2 *api, QnnProfileHandle sample)
     return 0;
 }
 
+static int translate_embedding(const u8 *weights, const GemmaArtifactHeader *header, u32 token, u16 *output) {
+    if (token >= 262145) return 0;
+    float values[2560];
+    const u8 *scale = weights + header->scale_offset + token * 2U;
+    if (!gemma_numeric_dequantize(weights + (u64)token * (2560U * bits / 8U), bits, 2560,
+                                  (u16)(scale[0] | (u16)scale[1] << 8), values)) return 0;
+    for (u32 channel = 0; channel < 2560; ++channel)
+        output[channel] = half(gemma_numeric_f16(half(values[channel])) *
+                                (gemma_numeric_f16(half(50.59644256269407f)) / 32.0f));
+    return 1;
+}
+
 static int translate_step(const QnnInterfaceV2 *api, const u8 *embedding_weights,
-                           const GemmaArtifactHeader *header, u32 position, const u32 *tokens, u32 count) {
+                           const GemmaArtifactHeader *header, u32 position, const u32 *tokens, u32 count, int alias_past) {
     PROFILE_START(prepare_started);
     u16 *embedding = prompt_tensor(0, "input")->buffer;
     float *positions = prompt_tensor(0, "positions")->buffer;
@@ -410,16 +452,8 @@ static int translate_step(const QnnInterfaceV2 *api, const u8 *embedding_weights
     for (u32 row = 0; row < prompt_rows; ++row) positions[row] = row < count ? (float)(position + row) : 0;
     if (prompt_partitioned) for (u32 partition = 1; partition < 3; ++partition)
         memcpy(prompt_tensor(partition_bounds[partition], "positions")->buffer, positions, prompt_rows * sizeof(*positions));
-    for (u32 row = 0; row < count; ++row) {
-        u32 token = tokens[row]; float values[2560];
-        if (token >= 262145) return 0;
-        const u8 *scale = embedding_weights + header->scale_offset + token * 2U;
-        if (!gemma_numeric_dequantize(embedding_weights + (u64)token * (2560U * bits / 8U), bits, 2560,
-                                      (u16)(scale[0] | (u16)scale[1] << 8), values)) return 0;
-        for (u32 channel = 0; channel < 2560; ++channel)
-            embedding[row * 2560 + channel] = half(gemma_numeric_f16(half(values[channel])) *
-                                                   (gemma_numeric_f16(half(50.59644256269407f)) / 32.0f));
-    }
+    for (u32 row = 0; row < count; ++row)
+        if (!translate_embedding(embedding_weights, header, tokens[row], embedding + row * 2560)) return 0;
     for (u32 partition = 0; partition < (prompt_partitioned ? 3U : 1U); ++partition)
     for (u32 owner = partition_bounds[partition]; owner <= partition_bounds[partition] + 5; owner += 5) {
         u16 *mask = prompt_tensor(owner, "mask")->buffer;
@@ -456,7 +490,8 @@ static int translate_step(const QnnInterfaceV2 *api, const u8 *embedding_weights
         GemmaBlockTensor *current = prompt_tensor(layer_index, kind ? "v-projection" : "k-rope");
         GemmaBlockTensor *past = prompt_tensor(layer_index, kind ? "past-value" : "past-key");
         for (u32 byte = 0; byte < 4096; ++byte)
-            if (((u8 *)current->buffer)[current->bytes + byte] != 0xa5 || ((u8 *)past->buffer)[past->bytes + byte] != 0xa5) return 0;
+            if (((u8 *)current->buffer)[current->bytes + byte] != 0xa5 ||
+                (!alias_past && ((u8 *)past->buffer)[past->bytes + byte] != 0xa5)) return 0;
         for (u32 head = 0; head < 4; ++head)
             memcpy((u16 *)past->buffer + (head * 512 + position) * 256,
                    (u16 *)current->buffer + head * prompt_rows * 256, count * 512);
@@ -525,6 +560,31 @@ static int translation_emit(const u32 *tokens, u32 count, u32 *emitted, int fina
     return 1;
 }
 
+static int translate_pick(const QnnInterfaceV2 *api, u16 *logits, const GemmaBlockTensor *selection, u32 *best) {
+    if (selection_context) {
+        selection_input.data.v1.memory.client_buffer.data = logits;
+        if (api->graph_execute(block.graph, &selection_input, 1, selection_outputs, 2, 0, 0) ||
+            selected_finite != 0x3c00) return 0;
+        *best = selected_token;
+    }
+    if (selection) {
+        GemmaBlockTensor *finite = prompt_tensor(33, "finite-logits");
+        if (!finite || *(u16 *)finite->buffer != 0x3c00) return 0;
+        *best = *(u32 *)selection->buffer;
+    }
+    if ((!selection && !selection_context) || verify_decode) {
+        u32 reference = 0; float maximum = -65505.0f;
+        for (u32 token = 0; token < 262208; ++token) {
+            float value = gemma_numeric_f16(logits[token]);
+            if (!(value >= -65504 && value <= 65504)) return 0;
+            if (value > maximum) { maximum = value; reference = token; }
+        }
+        if ((selection || selection_context) && *best != reference) { text("NPU argmax parity failed\n"); return 0; }
+        *best = reference;
+    }
+    return *best < 262145;
+}
+
 static int translate_request(const QnnInterfaceV2 *api, const u8 *embedding, const GemmaArtifactHeader *header) {
 #ifdef GEMMA_DOCUMENT_TEST
     return document_test_generate(api, embedding, header);
@@ -544,7 +604,7 @@ static int translate_request(const QnnInterfaceV2 *api, const u8 *embedding, con
     u64 started = now(); int stopped = 0;
     while (position < request_count) {
         u32 count = request_count - position < 128 ? request_count - position : 128;
-        if (!translate_step(api, embedding, header, position, request_tokens + position, count)) return 0;
+        if (!translate_step(api, embedding, header, position, request_tokens + position, count, 0)) return 0;
         position += count;
     }
     timing("prefill us", started); started = now();
@@ -556,35 +616,18 @@ static int translate_request(const QnnInterfaceV2 *api, const u8 *embedding, con
         u16 *logits = prompt_tensor(33, "logits")->buffer;
         GemmaBlockTensor *selection = prompt_tensor(33, "selected-token");
         u32 best = 0;
-        if (selection_context) {
-            selection_input.data.v1.memory.client_buffer.data = logits;
-            if (api->graph_execute(block.graph, &selection_input, 1, selection_outputs, 2, 0, 0) ||
-                selected_finite != 0x3c00) return 0;
-            best = selected_token;
-        }
-        if (selection) {
-            GemmaBlockTensor *finite = prompt_tensor(33, "finite-logits");
-            if (!finite || *(u16 *)finite->buffer != 0x3c00) return 0;
-            best = *(u32 *)selection->buffer;
-        }
-        if ((!selection && !selection_context) || verify_decode) {
-            u32 reference = 0; float maximum = -65505.0f;
-            for (u32 token = 0; token < 262208; ++token) {
-                float value = gemma_numeric_f16(logits[token]);
-                if (!(value >= -65504 && value <= 65504)) return 0;
-                if (value > maximum) { maximum = value; reference = token; }
-            }
-            if ((selection || selection_context) && best != reference) { text("NPU argmax parity failed\n"); return 0; }
-            best = reference;
-        }
-        if (best >= 262145) return 0;
+        if (!translate_pick(api, logits, selection, &best)) return 0;
         PROFILE_END(PROFILE_ARGMAX, argmax_started);
     #ifdef GEMMA_TRANSLATE_PROFILE
         if (!profile_first_token) profile_first_token = profile_clock();
     #endif
         generated[generated_count++] = best;
         if (!automatic_text && !no_stream && !translation_emit(generated, generated_count, &emitted, 0)) return 0;
+#ifdef GEMMA_GUI
+        gui_token(2, best);
+#else
         status("generated token", best);
+#endif
         if (gemma_model_is_stop_token(best)) { stopped = 1; break; }
         if (generated_count < maximum_tokens) {
             if (generated_count == 1 && decode_state) {
@@ -603,14 +646,14 @@ static int translate_request(const QnnInterfaceV2 *api, const u8 *embedding, con
                 }
                 PROFILE_END(PROFILE_CACHE_TRANSFER, transfer_started);
             }
-            if (position >= 512 || !translate_step(api, embedding, header, position, &best, 1)) return 0;
+            if (position >= 512 || !translate_step(api, embedding, header, position, &best, 1, 0)) return 0;
             if (verify_decode && decode_state) {
                 const u16 *actual[69];
                 for (u32 layer_index = 0; layer_index < 34; ++layer_index) for (u32 kind = 0; kind < 2; ++kind)
                     actual[layer_index * 2 + kind] = prompt_tensor(layer_index, kind ? "v-projection" : "k-rope")->buffer;
                 actual[68] = prompt_tensor(33, "logits")->buffer;
                 graph_load(prefill_state);
-                if (!translate_step(api, embedding, header, position, &best, 1)) return 0;
+                if (!translate_step(api, embedding, header, position, &best, 1, 0)) return 0;
                 for (u32 layer_index = 0; layer_index < 34; ++layer_index) for (u32 kind = 0; kind < 2; ++kind)
                     if (!decode_compare(actual[layer_index * 2 + kind], prompt_tensor(layer_index, kind ? "v-projection" : "k-rope")->buffer,
                                         4, 256, 128 * 256)) { status("Decode KV parity failed layer", layer_index); return 0; }
@@ -709,6 +752,146 @@ static int translate_document(const QnnInterfaceV2 *api, const u8 *embedding, co
 #endif
 }
 
+#ifdef GEMMA_GUI
+typedef struct GuiDecodeLane {
+    u32 position, count, generated[256];
+    int stopped;
+} GuiDecodeLane;
+
+static int gui_pair_prefill(const QnnInterfaceV2 *api, const u8 *embedding, const GemmaArtifactHeader *header,
+                            GuiDecodeLane *state, u32 lane) {
+    source_text = gui_text_for_lane(lane);
+    if (!request_range(source_text, length(source_text))) return 0;
+    graph_load(prefill_state);
+    for (u32 i = 0; i < 34; ++i)
+        for (u32 kind = 0; kind < 2; ++kind) {
+            GemmaBlockTensor *past = prompt_tensor(i, kind ? "past-value" : "past-key");
+            const LaneIo *io = &gui_solo_graph[lane].layers[i];
+            past->buffer = io->buffers[LANE_PAST_K + kind];
+            past->tensor.data.v1.memory.memory_handle = io->past_handles[kind];
+            memset(past->buffer, 0, past->bytes);
+        }
+    while (state->position < request_count) {
+        if (gui_cancelled()) return 0;
+        u32 count = request_count - state->position;
+        if (count > 128) count = 128;
+        if (!translate_step(api, embedding, header, state->position, request_tokens + state->position, count, 1)) return 0;
+        state->position += count;
+    }
+    if (!translate_pick(api, prompt_tensor(33, "logits")->buffer, prompt_tensor(33, "selected-token"), &state->generated[0]))
+        return 0;
+    state->count = 1;
+    state->stopped = gemma_model_is_stop_token(state->generated[0]);
+    gui_token(lane, state->generated[0]);
+    return 1;
+}
+
+static int gui_pair_step_input(PartitionProbe *graph, const u8 *embedding, const GemmaArtifactHeader *header,
+                               const GuiDecodeLane *state, u32 row) {
+    if (state->position >= LANE_CACHE) return 0;
+    for (u32 partition = 0; partition < 3; ++partition) {
+        u32 begin = partition_bounds[partition];
+        LaneIo *io = &graph->layers[begin];
+        ((float *)io->buffers[LANE_POSITION])[row] = (float)state->position;
+        lane_set_mask(io, row, state->position);
+        lane_set_mask(&graph->layers[begin + PROBE_GLOBAL_OWNER], row, state->position);
+    }
+    return translate_embedding(embedding, header, state->generated[state->count - 1],
+        (u16 *)graph->layers[0].buffers[LANE_HIDDEN] + row * FFN_WIDTH);
+}
+
+static int gui_pair_result(const QnnInterfaceV2 *api, PartitionProbe *graph, GuiDecodeLane *state, u32 row, u32 lane) {
+    for (u32 i = 0; i < 34; ++i) {
+        LaneIo *io = &graph->layers[i];
+        for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind) {
+            const u8 *guard = kind <= LANE_PAST_V ? gui_pair_graph.layers[i].guards[kind] : io->guards[kind];
+            if (guard)
+                for (u32 byte = 0; byte < 4096; ++byte) if (guard[byte] != 0xa5) return 0;
+        }
+        lane_append(io, row, state->position);
+    }
+    ++state->position;
+    u32 *next = &state->generated[state->count++];
+    if (!translate_pick(api, (u16 *)graph->layers[33].buffers[LANE_LOGITS] + row * LANE_VOCAB, 0, next)) return 0;
+    gui_token(lane, *next);
+    state->stopped = gemma_model_is_stop_token(*next);
+    return 1;
+}
+
+static int gui_pair_documents(const QnnInterfaceV2 *api, const u8 *embedding, const GemmaArtifactHeader *header) {
+    int pair = 1;
+    for (u32 lane = 0; lane < 2; ++lane) {
+        source_text = gui_text_for_lane(lane);
+        u32 bytes = length(source_text);
+        if (!bytes || bytes > 128 || !request_prepare() || document_piece(source_text, bytes) != bytes) pair = 0;
+    }
+    GuiDecodeLane states[2] = {0};
+    u32 paired_steps = 0, tail_steps = 0;
+    if (pair) {
+        for (u32 lane = 0; lane < 2; ++lane)
+            if (!gui_pair_prefill(api, embedding, header, &states[lane], lane)) return 0;
+        for (;;) {
+            if (gui_cancelled()) return 0;
+            int live0 = !states[0].stopped && states[0].count < maximum_tokens;
+            int live1 = !states[1].stopped && states[1].count < maximum_tokens;
+            if (!live0 && !live1) break;
+            u32 width = (u32)(live0 + live1), lane = live0 ? 0 : 1;
+            PartitionProbe *graph = width == 2 ? &gui_pair_graph : &gui_solo_graph[lane];
+            if (!gui_pair_step_input(graph, embedding, header, &states[lane], 0) ||
+                (width == 2 && !gui_pair_step_input(graph, embedding, header, &states[1], 1)) ||
+                !partition_probe_execute_arm(api, graph, width) ||
+                !gui_pair_result(api, graph, &states[lane], 0, lane) ||
+                (width == 2 && !gui_pair_result(api, graph, &states[1], 1, 1))) return 0;
+            if (width == 2) ++paired_steps;
+            else ++tail_steps;
+        }
+    }
+    status("GUI paired NPU steps", paired_steps);
+    status("GUI single tail NPU steps", tail_steps);
+    for (u32 lane = 0; lane < 2; ++lane) {
+        gui_output_lane(lane);
+        source_text = gui_text_for_lane(lane);
+        int result;
+        if (states[lane].stopped) {
+            u32 bytes;
+            result = gemma_tokenizer_decode(&tokenizer, states[lane].generated, states[lane].count, 1,
+                translation_output, sizeof(translation_output) - 1, &bytes) && bytes && translation_write(translation_output, bytes);
+        } else result = request_prepare() ? translate_document(api, embedding, header) : -1;
+        gui_lane_done(lane, result);
+        if (!result) return 0;
+    }
+    return 1;
+}
+
+static int gui_pair_bind(const QnnInterfaceV2 *api, i32 fd) {
+    const float *tables[] = {
+        prompt_fixture("local-cos", 2048 * 128), prompt_fixture("local-sin", 2048 * 128),
+        prompt_fixture("global-cos", 2048 * 128), prompt_fixture("global-sin", 2048 * 128)
+    };
+    for (u32 i = 0; i < 4; ++i) if (!tables[i]) return 0;
+    u64 offset = 0;
+    for (u32 partition = 0; partition < 3; ++partition) {
+        QnnContextHandle context = partition_contexts[partition];
+        resident_probe_scope(partition, 2);
+        if (!prompt_bind(api, context, &gui_pair_bundles[partition].graphs[2]) ||
+            !partition_probe_bind(&gui_pair_graph, api, context, fd, &offset, RESIDENT_SHARED_BYTES, 2, partition, 0, 0))
+            return 0;
+        resident_probe_scope(partition, 1);
+        if (!prompt_bind(api, context, &gui_pair_bundles[partition].graphs[1])) return 0;
+        for (u32 lane = 0; lane < 2; ++lane)
+            if (!partition_probe_bind(&gui_solo_graph[lane], api, context, fd, &offset,
+                                      RESIDENT_SHARED_BYTES, 1, partition, &gui_pair_graph, lane)) return 0;
+        for (u32 local = 0; local < 2; ++local) {
+            u32 owner = partition_bounds[partition] + local * PROBE_GLOBAL_OWNER;
+            lane_rope(&gui_pair_graph.layers[owner], tables[2 * local], tables[2 * local + 1]);
+            for (u32 lane = 0; lane < 2; ++lane)
+                lane_rope(&gui_solo_graph[lane].layers[owner], tables[2 * local], tables[2 * local + 1]);
+        }
+    }
+    return 1;
+}
+#endif
+
 static void translate_quiet_finish(void) {
     if (quiet_sink) {
         SetStdHandle((u32)-12, saved_stderr);
@@ -731,6 +914,10 @@ static int translate_release(const QnnInterfaceV2 *api, void (*rpc_free)(void *)
     decode_context = 0;
     if (decode_shared && rpc_free) rpc_free(decode_shared);
     decode_shared = 0;
+#ifdef GEMMA_GUI
+    if (gui_pair_memory && rpc_free) rpc_free(gui_pair_memory);
+    gui_pair_memory = 0;
+#endif
     return ok;
 }
 
@@ -862,11 +1049,26 @@ static int translate_run(const QnnInterfaceV2 *api, QnnBackendHandle backend, Qn
             ok = prompt_buffers(api, prompt_bundle ? context : decode_context, rpc_fd(shared), 512);
         }
         shared = prefill_shared; prompt_shared_bytes = prefill_bytes;
+        if (ok) {
+            decode_state = allocate(0, sizeof(*decode_state));
+            if (!decode_state) ok = 0;
+            else graph_save(decode_state);
+        }
+#ifdef GEMMA_GUI
+        if (ok && gui_pair_assets) {
+            gui_pair_memory = rpc_alloc(25, 1, RESIDENT_SHARED_BYTES);
+            if (!gui_pair_memory || (u64)gui_pair_memory % 4096) ok = 0;
+            else {
+                shared = gui_pair_memory;
+                memset(shared, 0, RESIDENT_SHARED_BYTES);
+                i32 pair_fd = rpc_fd(shared);
+                ok = pair_fd >= 0 && gui_pair_bind(api, pair_fd);
+                shared = prefill_shared;
+            }
+        }
+#endif
         if (!FreeLibrary(rpc)) ok = 0;
         if (!ok) return 0;
-        decode_state = allocate(0, sizeof(*decode_state));
-        if (!decode_state) return 0;
-        graph_save(decode_state);
         PROFILE_END(PROFILE_DECODE_SETUP, decode_setup_started);
     }
     int final_result = 1;
@@ -876,7 +1078,16 @@ static int translate_run(const QnnInterfaceV2 *api, QnnBackendHandle backend, Qn
 #endif
     for (;;) {
 #ifdef GEMMA_GUI
-        if (!gui_next()) return 1;
+        int jobs = gui_next();
+        if (!jobs) return 1;
+        if (jobs == 2) {
+            u32 checkpoint = allocation_count;
+            if (!translate_power_begin()) return 0;
+            int ok = gui_pair_documents(api, embedding, &header);
+            if (!gemma_power_end(&power) || !ok) return 0;
+            while (allocation_count > checkpoint) if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) return 0;
+            continue;
+        }
         if (!request_prepare()) { gui_done(-1); continue; }
 #endif
         u32 checkpoint = allocation_count;
