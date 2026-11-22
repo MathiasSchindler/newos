@@ -1,11 +1,15 @@
 """Small offline tests and a PNG/latent audit for the complete Turbo path."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 from importlib import import_module
 import json
 from pathlib import Path
+import re
+from statistics import median
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -52,6 +56,38 @@ def read_png(path):
 
 
 class ImageTests(unittest.TestCase):
+    def test_native_session_transfers_two_responses_and_keeps_logs_separate(self):
+        child = ("import sys\n"
+                 "for i in range(2):\n"
+                 " data = sys.stdin.buffer.read(4)\n"
+                 " print(f'request {i}', file=sys.stderr, flush=True)\n"
+                 " sys.stdout.buffer.write(data[::-1]); sys.stdout.buffer.flush()\n"
+                 "assert not sys.stdin.buffer.read(1)\n"
+                 "print('closed', file=sys.stderr, flush=True)\n")
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            cwd = Path(directory)
+            runner = IMAGE.NativeSession(stack, (sys.executable, "-c", child), cwd, cwd / "session.log")
+            self.assertEqual(runner.request(b"abcd", 4), (b"dcba", "request 0\n"))
+            self.assertEqual(runner.request(b"ABCD", 4), (b"DCBA", "request 1\n"))
+            runner.finish("closed\n")
+
+    def test_native_session_rejects_truncated_response(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            cwd = Path(directory)
+            child = "import sys; sys.stdin.buffer.read(1); sys.stdout.write('x')"
+            runner = IMAGE.NativeSession(stack, (sys.executable, "-c", child), cwd, cwd / "short.log")
+            with self.assertRaisesRegex(RuntimeError, "Truncated native response"):
+                runner.request(b"!", 2)
+
+    def test_native_session_deadline_terminates_a_blocked_child(self):
+        with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+            cwd = Path(directory)
+            child = "import time; time.sleep(10)"
+            runner = IMAGE.NativeSession(stack, (sys.executable, "-c", child), cwd, cwd / "deadline.log")
+            with self.assertRaisesRegex(TimeoutError, "timed out"):
+                with runner.deadline(0.2):
+                    runner.process.stdout.read(1)
+
     def test_euler_feedback_and_validation(self):
         latent = np.ones((2, 64), dtype="float32")
         first = IMAGE.update(latent, 2 * latent, 1, .75)
@@ -124,6 +160,11 @@ def audit(path):
         log = path.with_suffix(".npu.log").read_text(encoding="utf-8")
         if log.count("Completed NPU step:") != 8 or "PASS eight NPU steps, 32 image layers" not in log:
             raise ValueError("Incomplete NPU evidence")
+        if "partition_execution_us" in metadata:
+            profile = IMAGE.denoise_profile(log, IMAGE.LAYERS // metadata["layers_per_partition"])
+            if (profile != metadata["partition_execution_us"]
+                    or ("Reused resident NPU prefix\n" in log) != metadata["prefix_reused"]):
+                raise ValueError("Denoiser profile or prefix status does not match the image receipt")
     if metadata["vae"] == "qnn-htp-fp16":
         log = path.with_suffix(".vae.log").read_text(encoding="utf-8")
         if log.count("Execute VAE graph: 0\n") != 1 or "PASS native HTP VAE\n" not in log:
@@ -147,15 +188,66 @@ def compare_vae(path, reference):
         raise ValueError("FP16 HTP VAE exceeded saved-latent RGB or alpha tolerance")
 
 
+def benchmark_layouts(builds, data, runtime, report):
+    side, seed = 16, 20261122
+    prompt = data / "official-prompt.npy"
+    noise = IMAGE.half_bytes(np.random.default_rng(seed).standard_normal((side * side, 64), dtype="float32"))
+    layouts = {}
+    for layout, build in zip((4, 8), builds, strict=True):
+        exe, conditioning, _, _ = IMAGE.prepare_native(data, prompt, side, build, runtime, layout, 8 // layout)
+        layouts[layout] = (exe, struct.pack("<4sI", b"QIR1", side * side) + conditioning + noise)
+    samples, activations = {4: [], 8: []}, {}
+    for trial, layout in enumerate((4, 8, 8, 4), 1):
+        exe, payload = layouts[layout]
+        log = report.with_suffix(f".trial{trial}.log")
+        with ExitStack() as stack:
+            runner = IMAGE.NativeSession(stack, (exe, "--benchmark-first-eight"), exe.parent, log)
+            raw, _ = runner.request(payload, 2 * side * side * IMAGE.REF.WIDTH, eof=True)
+            text = runner.finish("PASS image runner closed\n")
+        timing = [int(value) for value in re.findall(r"^First eight graph execute us: (\d+)$", text, re.M)]
+        values = np.frombuffer(raw, dtype="<f2")
+        if len(timing) != 8 or not np.isfinite(values).all():
+            raise ValueError(f"Incomplete layout benchmark; see {log}")
+        if layout in activations and activations[layout] != raw:
+            raise ValueError(f"Layout {layout} is not deterministic; see {log}")
+        activations[layout] = raw
+        samples[layout].append(timing)
+    expected, actual = (np.frombuffer(activations[i], dtype="<f2").astype("float32") for i in (4, 8))
+    if not np.any(expected) or not np.any(actual):
+        raise ValueError("Degenerate first-eight activation")
+    delta = actual - expected
+    medians = {layout: median(us for trial in trials for us in trial[1:]) for layout, trials in samples.items()}
+    record = dict(side=side, seed=seed, median_warm_execute_us=medians, samples_us=samples,
+                  exact=activations[4] == activations[8], max_abs=float(np.abs(delta).max()),
+                  relative_rmse=float(np.linalg.norm(delta) / np.linalg.norm(expected)))
+    with report.open("x", encoding="utf-8") as output:
+        json.dump(record, output, indent=2)
+        output.write("\n")
+    print(f"First eight layers: 2x4 {medians[4] / 1000:.2f} ms; 1x8 {medians[8] / 1000:.2f} ms; "
+          f"exact={record['exact']}, relative RMSE={record['relative_rmse']:.6g}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", type=Path)
     parser.add_argument("--compare-vae", type=Path, nargs=2, metavar=("HTP_PNG", "CPU_PNG"),
                         help="Compare two decodes of the same latent in 8-bit RGBA")
+    parser.add_argument("--benchmark-layouts", type=Path, nargs=2, metavar=("FOUR_LAYER", "EIGHT_LAYER"),
+                        help="Benchmark the first eight layers as 2x4 and 1x8 HTP graphs")
+    parser.add_argument("--benchmark-report", type=Path)
+    parser.add_argument("--data", type=Path, default=IMAGE.DATA)
+    parser.add_argument("--runtime", type=Path, default=IMAGE.NATIVE.ROOT / "build")
     args = parser.parse_args()
+    if bool(args.benchmark_layouts) != bool(args.benchmark_report):
+        parser.error("--benchmark-layouts and --benchmark-report must be used together")
     if args.image:
         audit(args.image)
     if args.compare_vae:
         compare_vae(*args.compare_vae)
-    if not (args.image or args.compare_vae):
+    if args.benchmark_layouts:
+        report = args.benchmark_report.resolve()
+        if report.exists() or any(report.with_suffix(f".trial{i}.log").exists() for i in range(1, 5)):
+            parser.error("Choose a fresh benchmark report basename")
+        benchmark_layouts([p.resolve() for p in args.benchmark_layouts], args.data, args.runtime, report)
+    if not (args.image or args.compare_vae or args.benchmark_layouts):
         unittest.main(argv=[__file__])

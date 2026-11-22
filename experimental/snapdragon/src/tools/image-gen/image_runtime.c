@@ -1,15 +1,20 @@
 /* The image runner uses the same validated HTP block builder as the probe. */
+#define PROBE_LOG_STREAM ((u32)-12)
+#ifndef IMAGE_PARTITION_BLOCKS
 #define IMAGE_PARTITION_BLOCKS 4
+#endif
 #define mainCRTStartup image_block_probe_entry
 #include "block_probe.c"
 #undef mainCRTStartup
 
 __declspec(dllimport) const char *GetCommandLineA(void);
 
-enum { GROUPS = 32 / MAX_BLOCKS, STEPS = 8, LATENT = 64, MOD_BYTES = WIDTH * sizeof(_Float16),
+enum { GROUPS = 32 / MAX_BLOCKS, STEPS = 8, LATENT = 64, MAX_IMAGES = 16, MOD_BYTES = WIDTH * sizeof(_Float16),
        CACHE_BYTES = PREFIX * MOD_BYTES, MAX_DECODE_ARGS = MAX_INPUTS + 1, MAX_PREFIX_OUTPUTS = CACHE_OUTPUTS + 1 };
+_Static_assert(GROUPS % 2 == 0 && GROUPS * MAX_BLOCKS == 32, "Image partitions must return output to the first buffer");
 static const char denoise_graph[] = "image_denoise", prefix_graph[] = "image_prefix";
 static const char pack_context[] = "model.qnnctx";
+static const u64 max_context_bytes = (u64)MAX_BLOCKS << 28;
 static _Float16 stem_weights[WIDTH * LATENT], tail_weights[LATENT * WIDTH];
 static _Float16 step_modulation[STEPS + 1][4][WIDTH], final_gain[STEPS][WIDTH];
 static _Float16 latent[MAX_ROWS * LATENT];
@@ -118,7 +123,7 @@ static int compile_prefix(ProbeDevice *d, ImageHeader *hdr, u32 group) {
 static int serialize(ProbeDevice *d, ImageHeader *hdr) {
     u64 written = 0;
     if (!status("partition binary size", d->api->context_get_binary_size(d->context, &hdr->bytes)) ||
-        !hdr->bytes || hdr->bytes > (1ULL << 30)) { text("Unsupported native image context size\n"); return 0; }
+        !hdr->bytes || hdr->bytes > max_context_bytes) { text("Unsupported native image context size\n"); return 0; }
     void *data = VirtualAlloc(0, hdr->bytes, 0x3000, 4);
     if (!data) { text("Cannot allocate image serialization buffer\n"); return 0; }
     int ok = status("serialize image partition", d->api->context_get_binary(d->context, data, hdr->bytes, &written)) &&
@@ -147,6 +152,7 @@ typedef struct Graphs {
     u32 count;
 } Graphs;
 static Graphs resident[GROUPS];
+static u64 context_read_us, context_restore_us, context_bind_us;
 
 enum { CACHE_OFFSET = 0, CONTROL_OFFSET = 64 * CACHE_BYTES, TAIL_GAIN_OFFSET = CONTROL_OFFSET + 4 * MOD_BYTES,
        PREFIX_OFFSET = TAIL_GAIN_OFFSET + MOD_BYTES, DECODE_OFFSET = PREFIX_OFFSET + 2 * CACHE_BYTES };
@@ -180,6 +186,7 @@ static int unbind(const ProbeDevice *d, Graphs *g) {
 }
 
 static int open_group(const ProbeDevice *d, const RpcMemory *rpc, Graphs *g, u32 group) {
+    u64 started = now();
     char path[] = "part0/model.qnnctx";
     path[4] = (char)('0' + group);
     void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
@@ -188,14 +195,18 @@ static int open_group(const ProbeDevice *d, const RpcMemory *rpc, Graphs *g, u32
     long long total;
     int ok = GetFileSizeEx(file, &total) && transfer(file, &hdr, sizeof(hdr), 0) &&
         hdr.magic == 0x31434951 && hdr.rows == rows && hdr.group == group && !hdr.reserved &&
-        hdr.bytes && hdr.bytes <= (1ULL << 30) && total == (long long)(hdr.bytes + sizeof(hdr));
+        hdr.bytes && hdr.bytes <= max_context_bytes && total == (long long)(hdr.bytes + sizeof(hdr));
     void *data = ok ? VirtualAlloc(0, hdr.bytes, 0x3000, 4) : 0;
     ok = data && transfer(file, data, hdr.bytes, 0);
     if (!CloseHandle(file)) ok = 0;
+    context_read_us += elapsed(started);
+    started = now();
     if (ok) ok = status("restore image context", d->api->context_create_from_binary(d->backend, d->device, 0,
                     data, hdr.bytes, &g->context, 0));
     if (data && !VirtualFree(data, 0, 0x8000)) ok = 0;
+    context_restore_us += elapsed(started);
     if (!ok) { text("Image context restore failed\n"); return 0; }
+    started = now();
     if (!status("retrieve image decoder", d->api->graph_retrieve(g->context, denoise_graph, &g->decode)) ||
         !status("retrieve image prefix", d->api->graph_retrieve(g->context, prefix_graph, &g->prefix))) return 0;
     int last = group == GROUPS - 1;
@@ -220,30 +231,35 @@ static int open_group(const ProbeDevice *d, const RpcMemory *rpc, Graphs *g, u32
         g->p_output[i].data.v1.id = hdr.prefill[PREFIX_INPUTS + i];
         g->p_output[i].data.v1.type = QNN_TENSOR_TYPE_APP_READ;
     }
-    return last ? bind_view(d, g, rpc, g->d_input + MAX_INPUTS, hdr.decode[MAX_INPUTS], QNN_TENSOR_TYPE_APP_WRITE, 2,
+    ok = last ? bind_view(d, g, rpc, g->d_input + MAX_INPUTS, hdr.decode[MAX_INPUTS], QNN_TENSOR_TYPE_APP_WRITE, 2,
                             (u32[]){1, WIDTH}, TAIL_GAIN_OFFSET) :
                   bind_view(d, g, rpc, g->p_output + CACHE_OUTPUTS, hdr.prefill[PREFIX_INPUTS + CACHE_OUTPUTS],
                             QNN_TENSOR_TYPE_APP_READ, 2, (u32[]){PREFIX, WIDTH}, PREFIX_OFFSET + ((group + 1) % 2) * CACHE_BYTES);
+    context_bind_us += elapsed(started);
+    return ok;
 }
 
-static int image_input(void) {
+static int image_input(int session, u32 *count) {
     u32 header[2];
-    if (!probe_read(header, sizeof(header)) || header[0] != 0x31524951 ||
+    if (!probe_read(header, sizeof(header)) || header[0] != (session ? 0x31534951U : 0x31524951U) ||
         (header[1] != 256 && header[1] != 1024)) return 0;
     rows = header[1];
+    if (session && (!probe_read(count, sizeof(*count)) || !*count || *count > MAX_IMAGES)) return 0;
     return probe_read(prompt_hidden, sizeof(prompt_hidden)) && probe_read(step_modulation, sizeof(step_modulation)) &&
-        probe_read(final_gain, sizeof(final_gain)) && probe_read(latent, rows * LATENT * sizeof(*latent)) && probe_input_end();
+        probe_read(final_gain, sizeof(final_gain));
 }
 
-static int graph_pass(const ProbeDevice *d, RpcMemory *rpc, int stream, int causal) {
-    for (u32 group = 0; group < GROUPS; ++group) {
+static int graph_pass(const ProbeDevice *d, RpcMemory *rpc, int stream, int causal, u32 groups, u64 *times) {
+    for (u32 group = 0; group < groups; ++group) {
         Graphs *g = &resident[stream ? 0 : group];
         int ok = !stream || open_group(d, rpc, g, group);
         if (ok) {
             int last = group == GROUPS - 1;
+            u64 started = now();
             u64 code = causal ? d->api->graph_execute(g->prefix, g->p_input, PREFIX_INPUTS, g->p_output,
                     CACHE_OUTPUTS + !last, 0, 0) : d->api->graph_execute(g->decode, g->d_input,
                     MAX_INPUTS + last, &g->d_output, 1, 0, 0);
+            if (times) times[group] = elapsed(started);
             if (code) { status("image graph error", code); status("failed image partition", group); ok = 0; }
         }
         if (stream && !unbind(d, g)) ok = 0;
@@ -252,25 +268,24 @@ static int graph_pass(const ProbeDevice *d, RpcMemory *rpc, int stream, int caus
     return 1;
 }
 
-static int synthesize(ProbeDevice *d, RpcMemory *rpc, int stream) {
+static int synthesize_one(ProbeDevice *d, RpcMemory *rpc, int stream, int prefix) {
     u32 bytes = rows * LATENT * sizeof(*latent);
-    if (!probe_rpc_open(rpc, DECODE_OFFSET + 2 * rows * MOD_BYTES)) return 0;
+    u64 started = now();
     const HtpPerformance *power = performance(d->api);
     if (!power) return 0;
-    u64 started = now();
-    if (!stream)
-        for (u32 group = 0; group < GROUPS; ++group)
-            if (!open_group(d, rpc, &resident[group], group)) return 0;
-    status("Resident load us", elapsed(started));
     u32 power_id = 0;
     if (!status("Create image vote", power->create(0, 0, &power_id))) return 0;
     int ok = vote(power, power_id);
+    status("Denoiser power setup us", elapsed(started));
     u8 *buffer = rpc->buffer;
-    memcpy(buffer + PREFIX_OFFSET, prompt_hidden, sizeof(prompt_hidden));
-    memcpy(buffer + CONTROL_OFFSET, step_modulation[STEPS], sizeof(step_modulation[0]));
-    started = now();
-    if (ok) ok = graph_pass(d, rpc, stream, 1);
-    status("Full 32-layer NPU prefix us", elapsed(started));
+    if (ok && prefix) {
+        memcpy(buffer + PREFIX_OFFSET, prompt_hidden, sizeof(prompt_hidden));
+        memcpy(buffer + CONTROL_OFFSET, step_modulation[STEPS], sizeof(step_modulation[0]));
+        started = now();
+        ok = graph_pass(d, rpc, stream, 1, GROUPS, 0);
+        status("Full 32-layer NPU prefix us", elapsed(started));
+    } else if (ok) text("Reused resident NPU prefix\n");
+    u64 times[STEPS][GROUPS];
     u64 cpu_start = 0, cpu_end;
     if (ok && !cpu_time(&cpu_start)) ok = 0;
     u64 denoise_start = now();
@@ -279,7 +294,7 @@ static int synthesize(ProbeDevice *d, RpcMemory *rpc, int stream) {
         memcpy(buffer + CONTROL_OFFSET, step_modulation[step], sizeof(step_modulation[0]));
         memcpy(buffer + TAIL_GAIN_OFFSET, final_gain[step], sizeof(final_gain[0]));
         memcpy(buffer + DECODE_OFFSET, latent, bytes);
-        if (!graph_pass(d, rpc, stream, 0)) { ok = 0; break; }
+        if (!graph_pass(d, rpc, stream, 0, GROUPS, times[step])) { ok = 0; break; }
         const _Float16 *prediction = (const _Float16 *)(buffer + DECODE_OFFSET);
         float dt = sigmas[step + 1] - sigmas[step];
         for (u32 i = 0; i < rows * LATENT; ++i) {
@@ -292,17 +307,78 @@ static int synthesize(ProbeDevice *d, RpcMemory *rpc, int stream) {
     if (ok && cpu_time(&cpu_end)) {
         status("Eight NPU steps us", elapsed(denoise_start));
         status("Eight steps host CPU us", (cpu_end - cpu_start) / 10);
-    } else ok = 0;
+        for (u32 step = 0; step < STEPS; ++step)
+            for (u32 group = 0; group < GROUPS; ++group) {
+                text("Partition step/group/us: "); number(step + 1); text("/");
+                number(group + 1); text("/"); number(times[step][group]); text("\n");
+            }
+    } else { if (ok) text("Cannot sample image host CPU time\n"); ok = 0; }
     if (!status("Release image vote", power->destroy(power_id))) ok = 0;
-    if (ok) {
-        void *file = CreateFileA("latent.fp16", 0x40000000U, 0, 0, 1, 0x80U, 0);
-        if (file == (void *)(u64)-1) ok = 0;
-        else {
-            ok = transfer(file, latent, bytes, 1);
-            if (!CloseHandle(file)) ok = 0;
-        }
-        if (!ok) text("Cannot save final image latent\n");
+    return ok;
+}
+
+static int synthesize(ProbeDevice *d, RpcMemory *rpc, int stream, int session, u32 count) {
+    u32 bytes = rows * LATENT * sizeof(*latent);
+    u64 started = now();
+    if (!probe_rpc_open(rpc, DECODE_OFFSET + 2 * rows * MOD_BYTES)) return 0;
+    status("Denoiser RPC arena us", elapsed(started));
+    started = now();
+    if (!stream)
+        for (u32 group = 0; group < GROUPS; ++group)
+            if (!open_group(d, rpc, &resident[group], group)) {
+                status("Failed resident partition", group + 1); return 0;
+            }
+    status("Resident load us", elapsed(started));
+    if (!stream) {
+        status("Denoiser context read us", context_read_us);
+        status("Denoiser QNN hydrate us", context_restore_us);
+        status("Denoiser tensor bind us", context_bind_us);
     }
+    for (u32 request = 0; request < count; ++request) {
+        if (!probe_read(latent, bytes) || (!session && !probe_input_end())) {
+            text("Invalid image noise input\n"); return 0;
+        }
+        if (!synthesize_one(d, rpc, stream, request == 0)) return 0;
+        text("PASS eight NPU steps, 32 image layers\n");
+        if (!transfer(GetStdHandle((u32)-11), latent, bytes, 1)) {
+            text("Cannot send final image latent\n"); return 0;
+        }
+    }
+    if (session && !probe_input_end()) {
+        text("Unexpected trailing image input\n"); return 0;
+    }
+    return 1;
+}
+
+static int benchmark_first_eight(ProbeDevice *d, RpcMemory *rpc) {
+    enum { BENCH_GROUPS = 8 / MAX_BLOCKS };
+    u32 input_bytes = rows * LATENT * sizeof(*latent), step_bytes = rows * MOD_BYTES;
+    if (!probe_read(latent, input_bytes) || !probe_input_end()) {
+        text("Invalid benchmark noise input\n"); return 0;
+    }
+    if (!probe_rpc_open(rpc, DECODE_OFFSET + 2 * step_bytes)) return 0;
+    for (u32 group = 0; group < BENCH_GROUPS; ++group)
+        if (!open_group(d, rpc, &resident[group], group)) return 0;
+    const HtpPerformance *power = performance(d->api);
+    u32 id;
+    if (!power || !status("Create benchmark vote", power->create(0, 0, &id))) return 0;
+    u8 *buffer = rpc->buffer;
+    memcpy(buffer + PREFIX_OFFSET, prompt_hidden, sizeof(prompt_hidden));
+    memcpy(buffer + CONTROL_OFFSET, step_modulation[STEPS], sizeof(step_modulation[0]));
+    int ok = vote(power, id) && graph_pass(d, rpc, 0, 1, BENCH_GROUPS, 0);
+    for (u32 step = 0; step < STEPS && ok; ++step) {
+        memcpy(buffer + CONTROL_OFFSET, step_modulation[step], sizeof(step_modulation[0]));
+        memcpy(buffer + DECODE_OFFSET, latent, input_bytes);
+        u64 times[BENCH_GROUPS];
+        ok = graph_pass(d, rpc, 0, 0, BENCH_GROUPS, times);
+        if (!ok) break;
+        u64 total = 0;
+        for (u32 group = 0; group < BENCH_GROUPS; ++group) total += times[group];
+        status("First eight graph execute us", total);
+    }
+    if (!status("Release benchmark vote", power->destroy(id))) ok = 0;
+    if (ok && !transfer(GetStdHandle((u32)-11), buffer + DECODE_OFFSET + (BENCH_GROUPS % 2) * step_bytes,
+                        step_bytes, 1)) { text("Cannot send benchmark activation\n"); ok = 0; }
     return ok;
 }
 
@@ -316,22 +392,27 @@ void mainCRTStartup(void) {
     int quote = 0;
     while (*args && (quote || *args != ' ')) { if (*args == '"') quote = !quote; ++args; }
     while (*args == ' ') ++args;
-    int compile = same(args, "--compile"), stream = same(args, "--stream");
-    if (!compile && !stream && !same(args, "--resident")) {
-        text("Expected --compile, --resident or --stream\n"); ExitProcess(1);
+    int compile = same(args, "--compile"), stream = same(args, "--stream"), session = same(args, "--session");
+    int benchmark = same(args, "--benchmark-first-eight");
+    if (!compile && !stream && !session && !benchmark && !same(args, "--resident")) {
+        text("Expected --compile, --resident, --stream, --session or --benchmark-first-eight\n"); ExitProcess(1);
     }
     ProbeDevice device = {0};
     RpcMemory rpc = {0};
-    u32 group = 0;
-    int ok = compile ? pack_input(&group) : image_input();
+    u32 group = 0, count = 1;
+    int ok = compile ? pack_input(&group) : image_input(session, &count);
     if (!ok) text("Invalid native image input\n");
-    ok = ok && QueryPerformanceFrequency(&frequency) && frequency > 0 && probe_device_open(&device, compile);
+    int timer = QueryPerformanceFrequency(&frequency) && frequency > 0;
+    u64 started = timer ? now() : 0;
+    ok = ok && timer && probe_device_open(&device, compile);
+    if (!compile && ok) status("Denoiser device open us", elapsed(started));
     if (ok && compile) {
         ImageHeader header = {0};
         header.magic = 0x31434951; header.group = group; header.rows = rows;
         ok = compile_denoiser(&device, &header, group) && compile_prefix(&device, &header, group) &&
             serialize(&device, &header);
-    } else if (ok) ok = synthesize(&device, &rpc, stream);
+    } else if (ok) ok = benchmark ? benchmark_first_eight(&device, &rpc) : synthesize(&device, &rpc, stream, session, count);
+    if (timer) started = now();
     if (device.api)
         for (u32 i = 0; i < GROUPS; ++i)
             if (!unbind(&device, &resident[i])) ok = 0;
@@ -339,6 +420,7 @@ void mainCRTStartup(void) {
     for (u32 layer = 0; layer < blocks; ++layer)
         for (u32 i = 0; i < MATRIX_COUNT; ++i)
             if (layers[layer].matrices[i].packed && !VirtualFree(layers[layer].matrices[i].packed, 0, 0x8000)) ok = 0;
-    if (ok) text(compile ? "PASS image partition compiled\n" : "PASS eight NPU steps, 32 image layers\n");
+    if (!compile && timer) status("Denoiser teardown us", elapsed(started));
+    if (ok) text(compile ? "PASS image partition compiled\n" : "PASS image runner closed\n");
     ExitProcess(ok ? 0 : 1);
 }

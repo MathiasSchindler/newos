@@ -4,8 +4,8 @@
 #include "block_probe.c"
 #undef mainCRTStartup
 
-enum { COMPILE_MAGIC = 0x31505651, RUN_MAGIC = 0x31525651, CONTEXT_MAGIC = 0x31435651,
-       CHANNELS = 64, WIDE = 1152, SCALE = 16, MAX_RUNS = 9 };
+enum { COMPILE_MAGIC = 0x31505651, RUN_MAGIC = 0x31525651, SESSION_MAGIC = 0x31425651,
+       CONTEXT_MAGIC = 0x31435651, CHANNELS = 64, WIDE = 1152, SCALE = 16, MAX_RUNS = 9, MAX_IMAGES = 16 };
 static const char graph[] = "image_vae", context_path[] = "vae.qnnctx";
 static u32 strides[] = {1, 1}, pads[][4] = {{0}, {1, 1, 1, 1}};
 static _Float16 factor = 0.02946278255f;
@@ -196,7 +196,26 @@ static int restore_vae(ProbeDevice *d, u32 side) {
     return status("Retrieve VAE graph", d->api->graph_retrieve(d->context, graph, &builder.graph));
 }
 
-static int decode_vae(ProbeDevice *d, RpcMemory *rpc, u32 side, u32 runs) {
+static int execute_vae(const ProbeDevice *d, const HtpPerformance *power, u32 runs) {
+    u32 vote_id = 0;
+    if (!status("Create VAE vote", power->create(0, 0, &vote_id))) return 0;
+    int ok = vote(power, vote_id);
+    u64 cpu_start = 0, cpu_end = 0;
+    if (ok && !cpu_time(&cpu_start)) { text("Cannot sample VAE host CPU time\n"); ok = 0; }
+    for (u32 i = 0; i < runs && ok; ++i) {
+        u64 started = now();
+        u64 code = d->api->graph_execute(builder.graph, builder.tensors, 1, builder.tensors + 1, 1, 0, 0);
+        u64 us = elapsed(started);
+        ok = status("Execute VAE graph", code);
+        status("VAE HTP run us", us);
+    }
+    if (ok && !cpu_time(&cpu_end)) { text("Cannot sample VAE host CPU time\n"); ok = 0; }
+    if (ok) status("VAE HTP runs host CPU us", (cpu_end - cpu_start) / 10);
+    if (!status("Release VAE vote", power->destroy(vote_id))) ok = 0;
+    return ok;
+}
+
+static int decode_vae(ProbeDevice *d, RpcMemory *rpc, u32 side, u32 runs, u32 images, int session) {
     u32 input_bytes = side * side * CHANNELS * sizeof(_Float16);
     u32 output_bytes = side * side * SCALE * SCALE * 4 * sizeof(_Float16);
     u64 started = now();
@@ -205,28 +224,19 @@ static int decode_vae(ProbeDevice *d, RpcMemory *rpc, u32 side, u32 runs) {
     int ok = register_tensor(d->api, d->context, builder.tensors, rpc, 0, handles) &&
         register_tensor(d->api, d->context, builder.tensors + 1, rpc, input_bytes, handles + 1);
     status("VAE restore and bind us", elapsed(started));
-    if (ok && (!probe_read(rpc->buffer, input_bytes) || !probe_input_end())) {
-        text("Invalid VAE latent payload\n"); ok = 0;
-    }
     const HtpPerformance *power = ok ? performance(d->api) : 0;
-    u32 vote_id = 0;
-    int voted = power && status("Create VAE vote", power->create(0, 0, &vote_id));
-    ok = voted && vote(power, vote_id);
-    u64 cpu_start = 0, cpu_end = 0;
-    if (ok && !cpu_time(&cpu_start)) { text("Cannot sample VAE host CPU time\n"); ok = 0; }
-    for (u32 i = 0; i < runs && ok; ++i) {
-        started = now();
-        u64 code = d->api->graph_execute(builder.graph, builder.tensors, 1, builder.tensors + 1, 1, 0, 0);
-        u64 us = elapsed(started);
-        ok = status("Execute VAE graph", code);
-        status("VAE HTP run us", us);
+    ok = power != 0;
+    for (u32 i = 0; i < images && ok; ++i) {
+        if (!probe_read(rpc->buffer, input_bytes) || (!session && !probe_input_end())) {
+            text("Invalid VAE latent payload\n"); ok = 0; break;
+        }
+        if (!execute_vae(d, power, runs)) { ok = 0; break; }
+        text("PASS native HTP VAE\n");
+        if (!transfer(GetStdHandle((u32)-11), (u8 *)rpc->buffer + input_bytes, output_bytes, 1)) {
+            text("Cannot write VAE pixel output\n"); ok = 0;
+        }
     }
-    if (ok && !cpu_time(&cpu_end)) { text("Cannot sample VAE host CPU time\n"); ok = 0; }
-    if (ok) status("VAE HTP runs host CPU us", (cpu_end - cpu_start) / 10);
-    if (voted && !status("Release VAE vote", power->destroy(vote_id))) ok = 0;
-    if (ok && !transfer(GetStdHandle((u32)-11), (u8 *)rpc->buffer + input_bytes, output_bytes, 1)) {
-        text("Cannot write VAE pixel output\n"); ok = 0;
-    }
+    if (ok && session && !probe_input_end()) { text("Unexpected trailing VAE input\n"); ok = 0; }
     for (u32 i = 0; i < 2; ++i)
         if (handles[i] && !status("Release VAE view", d->api->mem_deregister(handles + i, 1))) ok = 0;
     return ok;
@@ -235,17 +245,24 @@ static int decode_vae(ProbeDevice *d, RpcMemory *rpc, u32 side, u32 runs) {
 void mainCRTStartup(void) {
     u32 h[3];
     if (!probe_read(h, sizeof(h)) || (h[1] != 16 && h[1] != 32) ||
-        (h[0] == COMPILE_MAGIC ? h[2] != 0 : h[0] != RUN_MAGIC || !h[2] || h[2] > MAX_RUNS)) {
+        (h[0] == COMPILE_MAGIC ? h[2] != 0 : !h[2] ||
+         (h[0] == RUN_MAGIC ? h[2] > MAX_RUNS : h[0] != SESSION_MAGIC || h[2] > MAX_IMAGES))) {
         text("Invalid VAE input header\n"); ExitProcess(1);
     }
-    int compiling = h[0] == COMPILE_MAGIC;
+    int compiling = h[0] == COMPILE_MAGIC, session = h[0] == SESSION_MAGIC;
     ProbeDevice device = {0};
     RpcMemory rpc = {0};
-    int ok = QueryPerformanceFrequency(&frequency) && frequency > 0 && probe_device_open(&device, 0);
-    if (ok) ok = compiling ? compile_vae(&device, h[1]) : decode_vae(&device, &rpc, h[1], h[2]);
+    int timer = QueryPerformanceFrequency(&frequency) && frequency > 0;
+    u64 started = timer ? now() : 0;
+    int ok = timer && probe_device_open(&device, 0);
+    if (!compiling && ok) status("VAE device open us", elapsed(started));
+    if (ok) ok = compiling ? compile_vae(&device, h[1]) :
+        decode_vae(&device, &rpc, h[1], session ? 1 : h[2], session ? h[2] : 1, session);
+    if (timer) started = now();
     if (!probe_device_close(&device, &rpc)) ok = 0;
     while (weight_count)
         if (!VirtualFree(weights[--weight_count], 0, 0x8000)) ok = 0;
-    text(ok ? (compiling ? "PASS compiled VAE context\n" : "PASS native HTP VAE\n") : "VAE request failed\n");
+    if (!compiling && timer) status("VAE teardown us", elapsed(started));
+    text(ok ? (compiling ? "PASS compiled VAE context\n" : "PASS VAE runner closed\n") : "VAE request failed\n");
     ExitProcess(!ok);
 }

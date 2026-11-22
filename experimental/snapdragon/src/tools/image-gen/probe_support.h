@@ -11,6 +11,7 @@ __declspec(dllimport) int QueryPerformanceFrequency(long long *);
 __declspec(dllimport) void *LoadLibraryA(const char *);
 __declspec(dllimport) void *GetProcAddress(void *, const char *);
 __declspec(dllimport) int FreeLibrary(void *);
+__declspec(dllimport) u32 GetLastError(void);
 __declspec(dllimport) void ExitProcess(u32);
 
 static long long frequency;
@@ -121,7 +122,8 @@ static int probe_read(void *dest, u32 bytes) {
 static int probe_input_end(void) {
     u8 extra;
     u32 count = 0;
-    return ReadFile(GetStdHandle((u32)-10), &extra, 1, &count, 0) && !count;
+    int ok = ReadFile(GetStdHandle((u32)-10), &extra, 1, &count, 0);
+    return ok ? !count : GetLastError() == 109; // Anonymous pipe writer closed.
 }
 
 typedef struct ProbeDevice {

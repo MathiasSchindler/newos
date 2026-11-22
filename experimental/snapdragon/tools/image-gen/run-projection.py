@@ -113,7 +113,7 @@ def run(data_dir, build, runtime, block=None, partition=False, restore_from=None
             output.write("\n")
 
 
-def build_native(build, name, source):
+def build_native(build, name, source, defines=()):
     clang = Path(shutil.which("clang") or "")
     if not clang.is_file():
         raise FileNotFoundError("clang")
@@ -129,6 +129,7 @@ def build_native(build, name, source):
                     "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
                     "-fno-asynchronous-unwind-tables", "-nostdlib", "-fuse-ld=lld",
                     "-Wl,-e,mainCRTStartup", "-Wl,--no-insert-timestamp", "-I" + str(ROOT / "src/shared"),
+                    *("-D" + define for define in defines),
                     str(ROOT / "src/tools/image-gen" / source), str(stack),
                     str(build / "libkernel32.a"), "-o", str(binary)], check=True, timeout=60)
     audit = subprocess.run([str(clang.with_name("llvm-readobj.exe")), "--file-headers", "--coff-imports", str(binary)],

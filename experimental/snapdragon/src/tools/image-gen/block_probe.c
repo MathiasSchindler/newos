@@ -7,7 +7,6 @@ __declspec(dllimport) int VirtualFree(void *, u64, u32);
 __declspec(dllimport) void *CreateFileA(const char *, u32, u32, void *, u32, u32, void *);
 __declspec(dllimport) int CloseHandle(void *);
 __declspec(dllimport) int GetFileSizeEx(void *, long long *);
-__declspec(dllimport) u32 GetLastError(void);
 
 #ifndef IMAGE_PARTITION_BLOCKS
 #define IMAGE_PARTITION_BLOCKS 2

@@ -103,15 +103,29 @@ def verify_vae(data, build, side):
         raise ValueError("VAE context, config, executable or runtime did not match its receipt")
 
 
+def pack_latent(latent, config):
+    x = VAE.denormalize(latent, config).astype("<f2")
+    if not np.isfinite(x).all():
+        raise ValueError("Invalid FP16 VAE input")
+    return x.tobytes()
+
+
+def unpack_pixels(raw, side):
+    if len(raw) != 2 * (side * 16) ** 2 * 4:
+        raise ValueError("Unexpected HTP VAE pixel payload size")
+    shape = (side * 16, side * 16, 4)
+    return VAE.rgba(np.frombuffer(raw, dtype="<f2").reshape(shape).astype("float32"))
+
+
 def decode_vae(data, build, latent, log, runs=1):
     config = json.loads((data / CONFIG).read_text(encoding="utf-8"))
-    x = VAE.denormalize(latent, config).astype("<f2")
-    if not np.isfinite(x).all() or not 1 <= runs <= 9:
+    if not 1 <= runs <= 9:
         raise ValueError("Invalid FP16 VAE input or run count")
-    side = x.shape[0]
+    payload = pack_latent(latent, config)
+    side = latent.shape[0]
     with TemporaryFile() as pack, TemporaryFile() as output, log.open("xb") as report:
         pack.write(struct.pack("<4sII", b"QVR1", side, runs))
-        pack.write(x.tobytes())
+        pack.write(payload)
         pack.seek(0)
         result = subprocess.run([str(build / EXE)], cwd=build, stdin=pack, stdout=output, stderr=report, timeout=180)
         output.seek(0)
@@ -121,10 +135,7 @@ def decode_vae(data, build, latent, log, runs=1):
     times = re.findall(r"^VAE HTP run us: (\d+)$", text, re.M)
     if result.returncode or "PASS native HTP VAE" not in text or len(times) != runs:
         raise RuntimeError(f"HTP VAE inference failed; see {log}")
-    if len(raw) != 2 * (side * 16) ** 2 * 4:
-        raise RuntimeError(f"Unexpected HTP VAE pixel payload size; see {log}")
-    shape = (side * 16, side * 16, 4)
-    return VAE.rgba(np.frombuffer(raw, dtype="<f2").reshape(shape).astype("float32"))
+    return unpack_pixels(raw, side)
 
 
 if __name__ == "__main__":

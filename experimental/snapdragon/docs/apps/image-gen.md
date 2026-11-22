@@ -258,7 +258,7 @@ python -B .\experimental\snapdragon\tools\image-gen\run-projection.py --block 32
 ## Complete-image driver
 
 `generate-image.py` accepts a verified 32-row prompt capture and seeded noise.
-It stages all 32 image-transformer layers in eight four-layer HTP contexts.
+By default it stages all 32 image-transformer layers in eight four-layer HTP contexts.
 Each context has one causal prefix and one target graph with shared weights.
 The first and last target contexts include the latent input and output
 projections. The native runner computes prefix KV once and passes both
@@ -289,6 +289,44 @@ $vae = 'D:\newos-data\image-gen\vae-fp16-256'
 & $py -B .\experimental\snapdragon\tools\image-gen\native-vae.py --side 16 --compile --build $vae
 & $py -B .\experimental\snapdragon\tools\image-gen\generate-image.py --side 16 --vae-build $vae --output D:\newos-data\image-gen\surface-htp-full.png
 & $py -B .\experimental\snapdragon\tools\image-gen\test-image.py --image D:\newos-data\image-gen\surface-htp-full.png
+```
+
+For more than one image from the same prompt, pass one `--seed` and one
+`--output` per image in a single invocation (up to 16); use a VAE context
+compiled with the current runner:
+
+```powershell
+& $py -B .\experimental\snapdragon\tools\image-gen\generate-image.py --side 16 --vae-build $vae `
+  --seed 20261122 --output D:\newos-data\image-gen\resident-cold.png `
+  --seed 20261123 --output D:\newos-data\image-gen\resident-warm.png
+```
+
+The command verifies assets and prepares conditioning once. Both native
+processes stay open across the batch, and the denoiser reuses the prompt
+prefix KV in registered RPC buffers. It writes each PNG before starting
+the next image. This is a bounded CLI batch, not a daemon; a new command
+revalidates and reloads the assets. It cannot mix prompts or use `--stream`
+or `--cpu-reference`. Previously compiled denoiser contexts can be reused
+by rerunning `--compile` to rebuild their runner; use a fresh VAE build
+directory to install the session-capable VAE runner.
+
+The first output's `.session.json` breaks down startup, shutdown, and
+per-image wall time. Each image's receipt includes a step-by-partition
+matrix of host-observed graph execution times in microseconds and the
+logical W8 payload divided by those times. The latter is **not** a
+measurement of physical DDR traffic or NPU utilization.
+
+To isolate graph-boundary cost without compiling the entire eight-layer
+layout, compile just its first context and compare the first eight layers
+in 4/8/8/4 order. The benchmark uses the same prompt, latent, weights and
+step conditioning on both layouts. It compares the last hidden activation
+and reports the median excluding the first execution of each process.
+
+```powershell
+& $py -B .\experimental\snapdragon\tools\image-gen\generate-image.py --side 16 --compile --layers-per-partition 8 --first-eight
+& $py -B .\experimental\snapdragon\tools\image-gen\test-image.py --benchmark-layouts `
+  D:\newos-data\image-gen\image-native-16 D:\newos-data\image-gen\image-native-16-8layer `
+  --benchmark-report D:\newos-data\image-gen\layout-abba.json
 ```
 
 `--side 16` is a 256-square image; use `--side 32` for a separate 512-square
@@ -346,6 +384,48 @@ The 512-square VAE also compiled and produced nondegenerate RGBA on a
 tiled saved latent: **0.83 s** restore/bind and **1.59 s** median HTP
 execution over three runs. That is a decoder smoke test, not a
 512-square generation or FP32 parity result.
-The next targets are denoiser startup and reuse of resident contexts
-across images, followed by an end-to-end 512-square measurement.
-Native text encoding and additional prompt lengths are separate gates.
+
+### Resident batch and startup profile
+
+A 256-square resident batch used seeds `20261122`, `20261123`, and
+`20261122`. The first PNG appeared at **83.61 s**; the next two took
+**12.56 s** and **12.64 s**. The full batch, including shutdown, took
+**113.91 s**. The repeated seed reproduced both the FP16 latent and PNG
+byte-for-byte, including against the previous independent one-shot output.
+The changed seed produced a different latent and PNG, then matched its
+own independent cold run byte-for-byte. That run took **81.80 s** to
+write the PNG, versus **12.56 s** for the same seed inside the batch.
+
+| Cold phase | Wall time |
+| --- | ---: |
+| Runtime staging and verification | 0.78 s |
+| Verify SHA-256 of 6.55 GiB of denoiser contexts | 25.67 s |
+| Prepare timestep conditioning and project saved prompt | 3.44 s |
+| Verify VAE assets | 2.31 s |
+| Read denoiser contexts / hydrate QNN / bind tensors | 4.64 / 6.13 / 0.02 s |
+| Compute prompt prefix | 0.87 s |
+| Denoise first image | 32.90 s |
+| First HTP VAE request and image output | 1.83 s |
+| Final native shutdown after all three images | 5.09 s |
+
+The table lists selected phases, not a sum of first-image wall time.
+Warm denoising took **12.23–12.29 s**, with four-layer partition
+medians around **190–192 ms** and about **0.24 s** for the VAE graph.
+The native denoiser process accrued one Windows accounting tick
+(15.6 ms CPU time) during each warm denoising loop. First-image
+denoising was substantially slower on three partitions; the measurements
+do not establish the cause of that cold-versus-warm execution gap.
+Hash verification was the largest measured startup cost outside
+denoising. The independent cold run attributed another **2.24 s** to
+setting up the first HTP performance vote. Native text encoding and full 512-square generation are
+separate gates.
+
+In a separate 4/8/8/4 hardware comparison of the first eight layers,
+two four-layer calls took **381.79 ms** versus **380.82 ms** for one
+eight-layer call (warm medians over 14 samples per layout).
+The final hidden activation matched byte-for-byte. The roughly **0.3%**
+difference was smaller than the run-to-run spread; four layers remain
+the default. The eight-layer context was roughly twice the size of a
+four-layer context, and the full 32-layer eight-layer layout was not
+benchmarked. Warm full-model denoising processed a logical W8 payload
+at about **4.55 GB/s**; this is not an on-chip memory-traffic counter.
