@@ -7,6 +7,7 @@ param(
     [switch]$TestNumerics,
     [switch]$ExportNumerics,
     [switch]$TestBlocks,
+    [switch]$PrepareFfnBenchmark,
     [switch]$TestPrompt,
     [switch]$RestorePrompt,
     [switch]$Translate,
@@ -129,7 +130,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw 'Native document tests failed' }
         }
     }
-    if ($TestBlocks -or $TestPrompt -or $BuildDecode -or $BuildBundle -or $BuildPartitions -or $PrepareBindings -or $TestEnvelope -or $TestSelection -or $BuildSelection) {
+    if ($TestBlocks -or $PrepareFfnBenchmark -or $TestPrompt -or $BuildDecode -or $BuildBundle -or $BuildPartitions -or $PrepareBindings -or $TestEnvelope -or $TestSelection -or $BuildSelection) {
         $blockDir = Join-Path $BuildDir 'gemma-block'
         New-Item -ItemType Directory -Force -Path $blockDir | Out-Null
         $blockBinary = Join-Path $blockDir 'test-gemma-block.exe'
@@ -148,6 +149,9 @@ try {
         }
         Get-ChildItem -LiteralPath $BuildDir -File | Where-Object { $_.Extension -in '.dll', '.so', '.cat' } |
             Copy-Item -Destination $blockDir -Force
+        if ($PrepareFfnBenchmark) {
+            & "$PSScriptRoot/test-gemma-block.ps1" -Binary $blockBinary -Bits 8 -Layers 0,5 -PrepareOnly
+        }
         if ($PrepareBindings) {
             if ($WeightBits -eq 8 -and [IO.Path]::GetFullPath($BuildDir).TrimEnd('\','/') -eq [IO.Path]::GetFullPath('experimental/snapdragon/build')) {
                 throw 'Prepare a W8 candidate in an isolated -BuildDir before deployment'

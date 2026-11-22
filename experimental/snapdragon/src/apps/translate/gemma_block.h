@@ -32,6 +32,7 @@ typedef struct GemmaBlock {
     u32 tokens;
     u32 cache;
     u32 internal;
+    u32 independent_lanes;
     char prefix[16];
     const QnnTensor *hidden_input;
     const QnnTensor *shared_inputs[4];
@@ -41,9 +42,11 @@ typedef struct GemmaBlock {
 u32 gemma_block_tensor(GemmaBlock *, const char *, u32, u32, const u32 *, u32, void *);
 u32 gemma_block_node(GemmaBlock *, const char *, const char *, const u32 *, u32, u32, QnnParam *, u32);
 u32 gemma_block_projection(GemmaBlock *, u32, const char *, const char *, u32, u32);
+u32 gemma_block_ffn(GemmaBlock *, u32, const char *);
 int gemma_block_build(GemmaBlock *, const QnnInterfaceV2 *, QnnContextHandle, GemmaBlockHost, u32);
 int gemma_block_build_shape(GemmaBlock *, const QnnInterfaceV2 *, QnnContextHandle, GemmaBlockHost, u32, u32, u32);
 int gemma_block_logits(GemmaBlock *);
+int gemma_block_decode_logits(GemmaBlock *);
 int gemma_block_select(GemmaBlock *, u32);
 
 #endif

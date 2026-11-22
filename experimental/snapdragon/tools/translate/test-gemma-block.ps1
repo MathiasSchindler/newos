@@ -7,9 +7,23 @@ param(
 	[switch]$TestCleanup,
 	[ValidateSet(0, 512, 1024, 2048)][int]$PromptBucket = 0,
 	[switch]$RestorePrompt,
-	[switch]$PrepareOnly
+	[switch]$PrepareOnly,
+	[switch]$LaneTail,
+	[switch]$LanePartition
 )
 $ErrorActionPreference = 'Stop'
+if ($LaneTail -and $LanePartition) { throw 'Choose either the lane tail or the final partition' }
+$laneProbe = $LaneTail -or $LanePartition
+if ($laneProbe -and (-not $PrepareOnly -or $PromptBucket -ne 512 -or $Bits.Count -ne 1 -or $Bits[0] -ne 8)) {
+	throw 'Lane probes require -PrepareOnly -PromptBucket 512 -Bits 8'
+}
+$laneLayers = if ($LanePartition) { 24..33 } else { 33 }
+$laneWeights = @('language_model.model.embed_tokens.weight','language_model.model.norm.weight')
+$laneFixtures = @('fixture/prompt/local-cos','fixture/prompt/local-sin','fixture/prompt/input')
+if ($LanePartition) { $laneFixtures += @('fixture/prompt/global-cos','fixture/prompt/global-sin') }
+foreach ($laneLayer in $laneLayers) {
+	$laneFixtures += @("fixture/prompt/layer-$laneLayer/k-rope","fixture/prompt/layer-$laneLayer/v-projection")
+}
 $weights = Get-Content -LiteralPath "$WeightsDir/manifest.json" -Raw | ConvertFrom-Json
 $fixtures = Get-Content -LiteralPath "$FixtureDir/manifest.json" -Raw | ConvertFrom-Json
 $purpose = if ($PromptBucket) { 'stage7-prompt' } else { 'stage6-block-cache' }
@@ -40,18 +54,24 @@ foreach ($bit in $Bits) {
 	foreach ($layer in $selectedLayers) {
 		$entries = @()
 		foreach ($entry in $weights.variants.$variant.artifacts) {
+			if ($laneProbe -and $entry.name -notin $laneWeights -and
+				($entry.name -notmatch '^language_model\.model\.layers\.(\d+)\.' -or [int]$Matches[1] -notin $laneLayers)) { continue }
 			if ($PromptBucket -or $entry.name.StartsWith(('language_model.model.layers.{0}.' -f $layer))) {
 				$entries += @{ Name = $entry.name; Path = (Resolve-Path (Join-Path "$WeightsDir/$variant" $entry.path)).Path }
 			}
 		}
 		foreach ($entry in $fixtures.artifacts) {
-			if ($PrepareOnly -and $PromptBucket -and $entry.name -notin @('fixture/prompt/local-cos','fixture/prompt/local-sin','fixture/prompt/global-cos','fixture/prompt/global-sin')) { continue }
+			if ($laneProbe) {
+				if ($entry.name -notin $laneFixtures) { continue }
+			} elseif ($PrepareOnly -and $PromptBucket -and $entry.name -notin @('fixture/prompt/local-cos','fixture/prompt/local-sin','fixture/prompt/global-cos','fixture/prompt/global-sin')) { continue }
 			if (($PromptBucket -and $entry.name.StartsWith('fixture/prompt/')) -or $entry.name.StartsWith(('fixture/{0}/layer-{1}/' -f $variant, $layer))) {
 				$entries += @{ Name = $entry.name; Path = (Resolve-Path (Join-Path $FixtureDir $entry.path)).Path }
 			}
 		}
 		$bindingPath = Join-Path $outputDir ('{0}-layer-{1}.gmb' -f $variant, $layer)
-		if ($PromptBucket) { $bindingPath = Join-Path $outputDir ('prompt-{0}.gmb' -f $PromptBucket) }
+		if ($LaneTail) { $bindingPath = Join-Path $outputDir 'w8a16-lane-tail.gmb' }
+		elseif ($LanePartition) { $bindingPath = Join-Path $outputDir 'w8a16-lane-partition.gmb' }
+		elseif ($PromptBucket) { $bindingPath = Join-Path $outputDir ('prompt-{0}.gmb' -f $PromptBucket) }
 		$stream = [IO.File]::Create($bindingPath)
 		$writer = New-Object IO.BinaryWriter($stream)
 		try {

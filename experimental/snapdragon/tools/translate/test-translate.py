@@ -59,6 +59,42 @@ def dxcore_adapter_identity(luid_text):
         method(factory, 2, ctypes.c_ulong)(factory)
 
 
+def windows_startup_stats():
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemory(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD),
+                    ("peak_working_set", ctypes.c_size_t), ("working_set", ctypes.c_size_t),
+                    ("peak_paged_pool", ctypes.c_size_t), ("paged_pool", ctypes.c_size_t),
+                    ("peak_nonpaged_pool", ctypes.c_size_t), ("nonpaged_pool", ctypes.c_size_t),
+                    ("pagefile", ctypes.c_size_t), ("peak_pagefile", ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    memory = kernel.K32GetProcessMemoryInfo
+    memory.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemory), wintypes.DWORD)
+    memory.restype = wintypes.BOOL
+    times = kernel.GetProcessTimes
+    times.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    times.restype = wintypes.BOOL
+
+    def memory_stats(process):
+        counters = ProcessMemory()
+        counters.size = ctypes.sizeof(counters)
+        if not memory(int(process._handle), ctypes.byref(counters), counters.size):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return dict(peak_working_set=counters.peak_working_set, peak_pagefile=counters.peak_pagefile)
+
+    def cpu_seconds(process):
+        fields = [wintypes.FILETIME() for _ in range(4)]
+        if not times(int(process._handle), *(ctypes.byref(field) for field in fields)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return sum((field.dwHighDateTime << 32) + field.dwLowDateTime for field in fields[2:]) / 10_000_000
+
+    return memory_stats, cpu_seconds
+
+
+
 def target_profile_requests(record):
     if record.get("exit_code") != 0 or record.get("timed_out"):
         raise ValueError("Failed or timed-out capture")
@@ -379,6 +415,108 @@ def target_profile_selftest():
     print("PASS targeted profiler: warmup exclusion, attribution, 17 corruption checks, 3 offline CLI checks and binding comparison", flush=True)
 
 
+def capture_block_benchmark(binary, binding, mode, record, timeout):
+    started = time.perf_counter()
+    try:
+        run = subprocess.run([str(binary), str(binding), mode], cwd=binary.parent,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        record.update(timed_out=True, output=(error.stdout or b"").decode("utf-8", "replace"))
+        raise
+    finally:
+        record["wall_seconds"] = time.perf_counter() - started
+    text = run.stdout.decode("utf-8", "replace")
+    record.update(exit_code=run.returncode, output=text)
+    return run.returncode, text
+
+
+def graph_benchmark(binary, report, mode):
+    ffn = mode == "benchmark-ffn"
+    tail = mode == "benchmark-lane-tail"
+    schedule = (("tail",),) * 3 if tail else ((0, 5), (5, 0), (0, 5))
+    pattern = r"^FFN four rows us: (\d+) (\d+) (\d+)$" if ffn else r"^Lane pair us: (\d+) (\d+)$"
+    parity = "PASS W8 FFN batched row parity" if ffn else "PASS W8 independent lane parity"
+    sample_key = "four_rows_us" if ffn else "two_rows_us"
+    records = []
+    summary = None
+    with report.open("x", encoding="utf-8") as output:
+        try:
+            for repeat, layers in enumerate(schedule, 1):
+                for layer in layers:
+                    binding = binary.parent / ("w8a16-lane-tail.gmb" if tail else f"w8a16-layer-{layer}.gmb")
+                    expected = "Gemma Stage 7 W8 layer 34" if tail else f"Gemma Stage 6 W8 layer {layer}"
+                    record = dict(layer=layer, repeat=repeat)
+                    records.append(record)
+                    exit_code, text = capture_block_benchmark(binary, binding, mode, record, 120)
+                    samples = [tuple(map(int, values)) for values in re.findall(pattern, text, re.M)]
+                    record[sample_key] = samples
+                    if (exit_code or len(samples) != 36 or any(min(row) <= 0 for row in samples)
+                            or expected + "\n" not in text or parity + "\n" not in text
+                            or "cleanup errors: 0\n" not in text):
+                        raise RuntimeError(f"{mode} failed for layer {layer}, run {repeat}; see {report}")
+                    if not ffn:
+                        cpu = dict(re.findall(r"^Lane (serial|paired) CPU us: (\d+)$", text, re.M))
+                        if len(cpu) != 2 or "PASS bidirectional lane cache isolation and restoration\n" not in text:
+                            raise RuntimeError(f"Missing lane evidence for {layer}, run {repeat}; see {report}")
+                        record["cpu_us"] = {key: int(value) for key, value in cpu.items()}
+                    print(f"PASS {mode}, layer {layer}, run {repeat}", flush=True)
+            summary = {}
+            for layer in schedule[0]:
+                rows = [row for record in records if record["layer"] == layer for row in record[sample_key]]
+                summary[layer] = {
+                    width: dict(median_us=statistics.median(values),
+                                p95_us=sorted(values)[(95 * len(values) + 99) // 100 - 1])
+                    for width, values in zip((1, 2, 4) if ffn else (1, 2), zip(*rows))
+                }
+            print(json.dumps(summary, indent=2))
+        finally:
+            json.dump(dict(runs=records, summary=summary), output, indent=2)
+            output.write("\n")
+
+
+def partition_benchmark(binary, report):
+    records = []
+    reference = None
+    summary = None
+    binding = binary.parent / "w8a16-lane-partition.gmb"
+    with report.open("x", encoding="utf-8") as output:
+        try:
+            for pair, order in enumerate(((1, 2), (2, 1)), 1):
+                for width in order:
+                    record = dict(pair=pair, width=width)
+                    records.append(record)
+                    exit_code, text = capture_block_benchmark(binary, binding, f"benchmark-lane-partition-{width}", record, 240)
+                    samples = [int(value) for value in re.findall(r"^Partition two rows us: (\d+)$", text, re.M)]
+                    digests = re.findall(r"^Partition step ([01]) lane ([01]): ([0-9a-f]{64})$", text, re.M)
+                    cpu = re.findall(r"^Partition host CPU us: (\d+)$", text, re.M)
+                    record.update(two_rows_us=samples, digests=digests)
+                    if (exit_code or f"Partition probe width: {width}\n" not in text
+                            or "PASS W8 final partition probe\n" not in text or "cleanup errors: 0\n" not in text
+                            or (width == 2 and "PASS partition K/V isolation and restoration\n" not in text)
+                            or len(samples) != 36 or min(samples) <= 0 or len(cpu) != 1
+                            or [item[:2] for item in digests] != [("0", "0"), ("0", "1"), ("1", "0"), ("1", "1")]
+                            or len({item[2] for item in digests}) != 4):
+                        raise RuntimeError(f"Partition probe failed for width {width}, pair {pair}; see {report}")
+                    record["cpu_us"] = int(cpu[0])
+                    if reference is None:
+                        reference = digests
+                    elif digests != reference:
+                        raise RuntimeError(f"Partition parity failed for width {width}, pair {pair}; see {report}")
+                    print(f"PASS partition width {width}, pair {pair}, median {statistics.median(samples):.1f} us",
+                          flush=True)
+            summary = {}
+            for width in (1, 2):
+                runs = [record for record in records if record["width"] == width]
+                samples = sorted(sample for record in runs for sample in record["two_rows_us"])
+                summary[width] = dict(median_us=statistics.median(samples),
+                                      p95_us=samples[(95 * len(samples) + 99) // 100 - 1],
+                                      cpu_us_per_campaign=[record["cpu_us"] for record in runs])
+            print(json.dumps(summary, indent=2))
+        finally:
+            json.dump(dict(runs=records, summary=summary), output, indent=2)
+            output.write("\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path(__file__).resolve().parents[2] / "build/translate.exe")
@@ -386,9 +524,19 @@ def main():
     parser.add_argument("--profile", action="store_true", help="Three bounded runs of translate-profile.exe")
     parser.add_argument("--w8-profile", action="store_true", help="Partition timing, resident requests and scoped HTP power comparison")
     parser.add_argument("--report", type=Path, help="Explicit results path, to preserve baseline measurements")
+    benchmarks = parser.add_mutually_exclusive_group()
+    benchmarks.add_argument("--ffn-benchmark", type=Path, metavar="BLOCK_RUNNER",
+                            help="Isolated W8 FFN batch-width benchmark using a prepared block runner")
+    benchmarks.add_argument("--lane-benchmark", type=Path, metavar="BLOCK_RUNNER",
+                            help="Compare serial and independent paired W8 decoder layers")
+    benchmarks.add_argument("--lane-tail-benchmark", type=Path, metavar="BLOCK_RUNNER",
+                            help="Compare serial and paired final-layer/vocabulary-head slices")
+    benchmarks.add_argument("--partition-benchmark", type=Path, metavar="BLOCK_RUNNER",
+                            help="Compare the full ten-layer W8 final partition at widths one and two")
     parser.add_argument("--w8-summary", type=Path, help="Summarize an existing W8 profile report without running inference")
     parser.add_argument("--w8-performance", action="store_true", help="Uninstrumented interleaved W8 latency and vote lifecycle checks")
     parser.add_argument("--embedding-load", action="store_true", help="Interleaved serial/overlapped embedding verification benchmark")
+    parser.add_argument("--prefetch-benchmark", action="store_true", help="Interleaved W8 process startup with and without context prefetch")
     parser.add_argument("--document-profile", choices=("describe", "release", "timing", "basic", "counters", "summary"), help="Resident roughly 200-word translation and accelerator activity profile")
     parser.add_argument("--target-profile", choices=("run", "summary", "selftest"), help="Dependency-free targeted profile, offline report, or parser checks")
     parser.add_argument("--profile-input", type=Path, help="Target profiler German UTF-8 single-line source (default: Hase sentence)")
@@ -407,6 +555,19 @@ def main():
     parser.add_argument("--quality", choices=("smoke", "diagnostic"), help="Bounded NPU candidate evaluation; outputs require semantic review")
     parser.add_argument("--case", action="append", default=[], help="Filter diagnostic case IDs")
     options = parser.parse_args()
+    if options.partition_benchmark:
+        binary = options.partition_benchmark.resolve(strict=True)
+        partition_benchmark(binary, options.report or binary.parent / "partition-benchmark.json")
+        return
+    for path, mode, default_report in (
+        (options.ffn_benchmark, "benchmark-ffn", "ffn-benchmark.json"),
+        (options.lane_benchmark, "benchmark-lanes", "lane-benchmark.json"),
+        (options.lane_tail_benchmark, "benchmark-lane-tail", "lane-tail-benchmark.json"),
+    ):
+        if path:
+            binary = path.resolve(strict=True)
+            graph_benchmark(binary, options.report or binary.parent / default_report, mode)
+            return
     if options.target_profile == "selftest":
         target_profile_selftest()
         return
@@ -588,6 +749,8 @@ def main():
             arguments = ["--partitions", *arguments]
         started = time.perf_counter()
         arrivals = []
+        startup_memory = {}
+        process_cpu_seconds = None
         if observe:
             assert input_bytes is None
             with tempfile.TemporaryFile() as errors:
@@ -600,7 +763,11 @@ def main():
                         while chunk := process.stdout.read(1):
                             chunks.append(chunk)
                             arrivals.append(time.perf_counter() - started)
+                            if len(arrivals) == 1 and options.prefetch_benchmark:
+                                startup_memory = startup_memory_stats(process)
                         code = process.wait(timeout=10)
+                        if options.prefetch_benchmark:
+                            process_cpu_seconds = startup_cpu_seconds(process)
                     finally:
                         watchdog.cancel()
                     errors.seek(0)
@@ -619,6 +786,8 @@ def main():
         diagnostics = result.stderr.decode("utf-8", errors="strict")
         record = dict(name=name, arguments=arguments, exit_code=result.returncode,
                       stdout=output, stderr=diagnostics, wall_seconds=time.perf_counter() - started)
+        if process_cpu_seconds is not None:
+            record.update(cpu_seconds=process_cpu_seconds, **startup_memory)
         results.append(record)
         if arrivals:
             record["first_byte_seconds"] = arrivals[0]
@@ -813,6 +982,29 @@ def main():
             print(json.dumps(dict(source_words=words, output_words=len(outputs[1].split()), requests_us=request_times,
                 translation_words_per_second=words * 1e6 / statistics.median(request_times[1:]), counter_file=str(telemetry))), flush=True)
             print("PASS resident document profile and repeat output parity", flush=True)
+            return
+        if options.prefetch_benchmark:
+            startup_memory_stats, startup_cpu_seconds = windows_startup_stats()
+            common = ["--from", "de", "--to", "en", "--max-tokens", "8"]
+            reference = None
+            for repeat in range(4):
+                for enabled in (False, True) if repeat % 2 == 0 else (True, False):
+                    record = run(f"prefetch-{int(enabled)}-{repeat}",
+                                 [*common, *(["--prefetch-load"] if enabled else []), "Guten Morgen."],
+                                 0, "Good morning.\n", observe=True)
+                    tokens = re.findall(r"^generated token: (\d+)$", record["stderr"], re.M)
+                    assert tokens and (reference is None or reference == tokens)
+                    reference = tokens
+                    assert record["stderr"].count("bundle restore: 0") == 3
+                    assert record["stderr"].count("performance vote: 0") == record["stderr"].count("performance release: 0") == 1
+                    started = re.findall(r"^bundle prefetch started: (\d+)$", record["stderr"], re.M)
+                    assert started == (["1", "2"] if enabled else []), "Context prefetch did not cover both partitions"
+            for enabled in (False, True):
+                runs = [record for record in results if record["name"].startswith(f"prefetch-{int(enabled)}-")]
+                summary = {key: statistics.median(record[key] for record in runs)
+                           for key in ("first_byte_seconds", "wall_seconds", "cpu_seconds", "peak_working_set", "peak_pagefile")}
+                print(json.dumps(dict(prefetch=enabled, **summary)), flush=True)
+            print("PASS context prefetch, all three restores and exact token parity", flush=True)
             return
         if options.embedding_load:
             sentence = "Guten Tag, mein Name ist Hase. Ich wei\u00df von nichts."
@@ -1198,6 +1390,8 @@ def main():
             report = binary.parent / "translate-w8-performance-results.json"
         if options.embedding_load:
             report = binary.parent / "translate-embedding-load-results.json"
+        if options.prefetch_benchmark:
+            report = binary.parent / "translate-context-prefetch-results.json"
         if options.document_profile:
             report = binary.parent / ("translate-document-" + options.document_profile + "-results.json")
         if options.target_profile:

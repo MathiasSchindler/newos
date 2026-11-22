@@ -31,6 +31,7 @@ __declspec(dllimport) int ReleaseSemaphore(void *, i32, i32 *);
 __declspec(dllimport) u32 WaitForSingleObject(void *, u32);
 static int serial_bundle_read;
 static int serial_embedding_read;
+static int prefetch_bundle_read;
 static int transfer_file(void *file, void *data, u64 bytes, int writing);
 static int file_read_hash(void *file, const void *prefix, u64 prefix_size, void *binary, u64 bytes, u8 digest[32]);
 
@@ -247,10 +248,13 @@ static const void *fixture(const char *suffix, u32 step, u32 *size) {
     if (!data || header.kind != GEMMA_ARTIFACT_KIND_FIXTURE) return 0;
     *size = (u32)header.payload_size; return data;
 }
-static GemmaBlockTensor *find_tensor(const char *name) {
-    u32 index; for (index = 0; index < block.count; ++index) if (equal(block.tensors[index].name + length(block.prefix), name)) return &block.tensors[index];
+static GemmaBlockTensor *block_tensor(GemmaBlock *owner, const char *name) {
+    u32 prefix_size = length(owner->prefix);
+    for (u32 index = 0; index < owner->count; ++index)
+        if (equal(owner->tensors[index].name + prefix_size, name)) return &owner->tensors[index];
     return 0;
 }
+static GemmaBlockTensor *find_tensor(const char *name) { return block_tensor(&block, name); }
 static u16 half(float value) { union { _Float16 value; u16 bits; } result; result.value = (_Float16)value; return result.bits; }
 static int fill_fixture(const char *name, u32 step) {
     GemmaBlockTensor *entry = find_tensor(name); u32 bytes, index;
@@ -259,22 +263,29 @@ static int fill_fixture(const char *name, u32 step) {
     for (index = 0; index < bytes / 4; ++index) ((u16 *)entry->buffer)[index] = half(source[index]);
     return 1;
 }
-static int register_tensor(const QnnInterfaceV2 *api, QnnContextHandle context,
-                           const char *name, i32 fd, u64 offset) {
-    GemmaBlockTensor *entry = find_tensor(name);
+static int register_buffer(const QnnInterfaceV2 *api, QnnContextHandle context,
+                           QnnTensor *tensor, const char *name, i32 fd, u64 bytes, u64 offset, u32 size) {
     QnnMemDescriptor descriptor = {0}; QnnHtpMemDescriptor custom = {0}; u64 code;
-    if (!entry || memory_count == 4 || offset % 4096 || offset + entry->bytes > SHARED_BYTES) return 0;
-    descriptor.shape.rank = entry->tensor.data.v1.rank;
-    descriptor.shape.dimensions = entry->dimensions;
+    if (memory_count == sizeof(memory_handles) / sizeof(*memory_handles) || offset % 4096 ||
+        offset > bytes || size > bytes - offset) { text("Invalid shared tensor region\n"); return 0; }
+    descriptor.shape.rank = tensor->data.v1.rank;
+    descriptor.shape.dimensions = tensor->data.v1.dimensions;
     descriptor.data_type = QNN_DATATYPE_FLOAT_16; descriptor.memory_type = QNN_MEM_TYPE_CUSTOM;
     descriptor.memory.custom_info = &custom;
-    custom.type = QNN_HTP_MEM_SHARED_BUFFER; custom.size = SHARED_BYTES;
+    custom.type = QNN_HTP_MEM_SHARED_BUFFER; custom.size = bytes;
     custom.config.shared_buffer.fd = fd; custom.config.shared_buffer.offset = offset;
     code = api->mem_register(context, &descriptor, 1, &memory_handles[memory_count]);
     status(name, code); if (code) return 0;
+    tensor->data.v1.memory_type = QNN_TENSORMEMTYPE_MEMHANDLE;
+    tensor->data.v1.memory.memory_handle = memory_handles[memory_count++];
+    return 1;
+}
+static int register_tensor(const QnnInterfaceV2 *api, QnnContextHandle context,
+                           const char *name, i32 fd, u64 offset) {
+    GemmaBlockTensor *entry = find_tensor(name);
+    if (!entry || memory_count == 4 ||
+        !register_buffer(api, context, &entry->tensor, name, fd, SHARED_BYTES, offset, entry->bytes)) return 0;
     entry->buffer = shared + offset;
-    entry->tensor.data.v1.memory_type = QNN_TENSORMEMTYPE_MEMHANDLE;
-    entry->tensor.data.v1.memory.memory_handle = memory_handles[memory_count++];
     return 1;
 }
 static int prepare_buffers(void) {
@@ -419,6 +430,469 @@ static int fail_at(const char *point) {
 static void timing(const char *name, u64 start) {
     if (frequency > 0) status(name, (now() - start) * 1000000U / (u64)frequency);
 }
+typedef struct GemmaPerformance {
+    u32 type;
+    u64 (*create)(u32, u32, u32 *);
+    u64 (*destroy)(u32);
+    u64 (*set)(u32, const void *const *);
+    void *memory;
+} GemmaPerformance;
+typedef struct GemmaPower {
+    const GemmaPerformance *performance;
+    u32 id;
+    int active;
+} GemmaPower;
+
+static int gemma_power_init(GemmaPower *power, const QnnInterfaceV2 *api) {
+    typedef u64 (*GetInfrastructure)(const GemmaPerformance **);
+    GetInfrastructure get = (GetInfrastructure)api->device_get_infrastructure;
+    return get && !get(&power->performance) && power->performance && power->performance->type == 0 &&
+        power->performance->create && power->performance->destroy && power->performance->set;
+}
+static int gemma_power_begin(GemmaPower *power) {
+    if (power->active || !power->performance || power->performance->create(0, 0, &power->id)) return 0;
+    power->active = 1;
+    struct {
+        u32 option, context_id, set_dcvs, dcvs, mode, set_latency, latency, set_sleep, sleep;
+        u32 set_bus, bus_min, bus_target, bus_max, set_core, core_min, core_target, core_max;
+    } config = {0};
+    _Static_assert(sizeof(config) == 68, "QNN HTP power config ABI");
+    config.option = 1; config.context_id = power->id; config.set_dcvs = 1; config.mode = 0x10;
+    config.set_latency = 1; config.latency = 40; config.set_sleep = 1; config.sleep = 1;
+    config.set_bus = 1; config.bus_min = 0x80; config.bus_target = 0x80; config.bus_max = 0x80;
+    config.set_core = 1; config.core_min = 0x80; config.core_target = 0x80; config.core_max = 0x80;
+    const void *configs[] = {&config, 0};
+    u64 code = power->performance->set(power->id, configs);
+    status("performance vote", code);
+    return code == 0;
+}
+static int gemma_power_end(GemmaPower *power) {
+    if (!power->active) return 1;
+    u64 code = power->performance->destroy(power->id);
+    status("performance release", code);
+    if (code) return 0;
+    power->active = 0;
+    return 1;
+}
+
+#ifndef GEMMA_TRANSLATE
+enum { FFN_WIDTH = GEMMA_TRANSLATEGEMMA_4B_HIDDEN_SIZE, FFN_FIXTURE_ROWS = 6, FFN_BATCH_ROWS = 4,
+       FFN_WARMUPS = 6, FFN_REPEATS = 36 };
+typedef struct FfnGraph {
+    GemmaBlock block;
+    QnnTensor input, output;
+} FfnGraph;
+
+static int ffn_graph_build(FfnGraph *graph, const QnnInterfaceV2 *api, QnnContextHandle context,
+                           GemmaBlockHost host, u32 rows, const char *name) {
+    GemmaBlock *ffn = &graph->block;
+    ffn->api = api; ffn->host = host; ffn->bits = 8; ffn->tokens = rows; ffn->internal = 3;
+    u64 code = api->graph_create(context, name, 0, &ffn->graph);
+    if (code) { status(name, code); return 0; }
+    u32 shape[] = {rows, FFN_WIDTH};
+    u32 input = gemma_block_tensor(ffn, "ffn-input", QNN_TENSOR_TYPE_APP_WRITE,
+                                  QNN_DATATYPE_FLOAT_16, shape, 2, 0);
+    u32 output = gemma_block_ffn(ffn, input, "output");
+    if (ffn->error) { status("FFN construction", ffn->error); return 0; }
+    code = api->graph_finalize(ffn->graph, 0, 0);
+    if (code) { status("FFN finalization", code); return 0; }
+    graph->input = ffn->tensors[input].tensor;
+    graph->output = ffn->tensors[output].tensor;
+    graph->input.data.v1.memory.client_buffer.data_size = ffn->tensors[input].bytes;
+    graph->output.data.v1.memory.client_buffer.data_size = ffn->tensors[output].bytes;
+    return 1;
+}
+
+static int ffn_execute(FfnGraph *graph, u16 *input, u16 *output) {
+    graph->input.data.v1.memory.client_buffer.data = input;
+    graph->output.data.v1.memory.client_buffer.data = output;
+    u64 code = graph->block.api->graph_execute(graph->block.graph, &graph->input, 1, &graph->output, 1, 0, 0);
+    if (code) status("FFN graph execution", code);
+    return code == 0;
+}
+
+static int ffn_measure(FfnGraph *graphs, u16 *input) {
+    static const u32 orders[6][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}};
+    static u16 output[3][FFN_BATCH_ROWS * FFN_WIDTH];
+    u64 times[FFN_REPEATS][3];
+    u32 differences[2] = {0};
+    for (u32 repeat = 0; repeat < FFN_WARMUPS + FFN_REPEATS; ++repeat) {
+        u16 *rows = input + ((repeat / 6) % (FFN_FIXTURE_ROWS - FFN_BATCH_ROWS + 1)) * FFN_WIDTH;
+        for (u32 pass = 0; pass < 3; ++pass) {
+            u32 mode = orders[repeat % 6][pass], width = 1U << mode;
+            u64 started = now();
+            for (u32 row = 0; row < FFN_BATCH_ROWS; row += width)
+                if (!ffn_execute(&graphs[mode], rows + row * FFN_WIDTH, output[mode] + row * FFN_WIDTH)) return 0;
+            if (repeat >= FFN_WARMUPS) times[repeat - FFN_WARMUPS][mode] = now() - started;
+        }
+        u64 hashes[FFN_BATCH_ROWS];
+        for (u32 row = 0; row < FFN_BATCH_ROWS; ++row) {
+            hashes[row] = fingerprint(output[0] + row * FFN_WIDTH, FFN_WIDTH * sizeof(u16));
+            for (u32 previous = 0; previous < row; ++previous)
+                if (hashes[row] == hashes[previous]) {
+                    text("FFN serial outputs do not distinguish the input rows\n"); return 0;
+                }
+        }
+        for (u32 i = 0; i < FFN_BATCH_ROWS * FFN_WIDTH; ++i) {
+            if ((output[0][i] & 0x7c00U) == 0x7c00U || (output[1][i] & 0x7c00U) == 0x7c00U ||
+                (output[2][i] & 0x7c00U) == 0x7c00U) {
+                text("Nonfinite FFN output\n"); return 0;
+            }
+            differences[0] += output[0][i] != output[1][i];
+            differences[1] += output[0][i] != output[2][i];
+        }
+    }
+    for (u32 repeat = 0; repeat < FFN_REPEATS; ++repeat) {
+        text("FFN four rows us:");
+        for (u32 mode = 0; mode < 3; ++mode) {
+            text(" "); number(times[repeat][mode] * 1000000U / (u64)frequency);
+        }
+        text("\n");
+    }
+    status("FFN compared values per batch width", (FFN_WARMUPS + FFN_REPEATS) * FFN_BATCH_ROWS * FFN_WIDTH);
+    status("FFN two-row differing FP16 values", differences[0]);
+    status("FFN four-row differing FP16 values", differences[1]);
+    return !differences[0] && !differences[1];
+}
+
+static int ffn_benchmark(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host) {
+    static FfnGraph graphs[3];
+    static u16 input[FFN_FIXTURE_ROWS * FFN_WIDTH];
+    if (bits != 8 || layer == 34) { text("FFN benchmark requires a W8 layer binding\n"); return 0; }
+    for (u32 step = 0; step < 2; ++step) {
+        u32 bytes = 0;
+        const float *source = fixture("pre-mlp-rmsnorm", step, &bytes);
+        if (!source || bytes != 3 * FFN_WIDTH * sizeof(*source)) {
+            text("Invalid W8 pre-MLP fixture\n"); return 0;
+        }
+        for (u32 i = 0; i < 3 * FFN_WIDTH; ++i)
+            input[step * 3 * FFN_WIDTH + i] = half(source[i]);
+    }
+    if (!ffn_graph_build(&graphs[0], api, context, host, 1, "ffn_single") ||
+        !ffn_graph_build(&graphs[1], api, context, host, 2, "ffn_paired") ||
+        !ffn_graph_build(&graphs[2], api, context, host, 4, "ffn_quad")) return 0;
+    GemmaPower power = {0};
+    int ok = gemma_power_init(&power, api) && gemma_power_begin(&power);
+    if (!ok) text("Cannot acquire W8 FFN performance vote\n");
+    if (ok) ok = ffn_measure(graphs, input);
+    return gemma_power_end(&power) && ok;
+}
+
+enum {
+    LANE_CACHE = 512, LANE_HEAD = 256, LANE_KV_HEADS = 4, LANE_QUERY_HEADS = 8,
+    LANE_VOCAB = GEMMA_TRANSLATEGEMMA_4B_VOCABULARY_SIZE,
+    LANE_CACHE_VALUES = LANE_CACHE * LANE_HEAD * LANE_KV_HEADS,
+    LANE_SHARED_BYTES = 8 * LANE_CACHE_VALUES * sizeof(u16) + 24 * 4096,
+    LANE_WARMUPS = 6, LANE_REPEATS = 36
+};
+enum {
+    LANE_HIDDEN, LANE_POSITION, LANE_COS, LANE_SIN, LANE_MASK, LANE_PAST_K, LANE_PAST_V,
+    LANE_CURRENT_K, LANE_CURRENT_V, LANE_RESULT, LANE_LOGITS, LANE_IO_COUNT
+};
+static const char *const lane_tensor_names[LANE_IO_COUNT] = {
+    "input", "positions", "cos-table", "sin-table", "mask", "past-key", "past-value",
+    "k-rope", "v-projection", "output", "logits"
+};
+typedef struct LaneIo {
+    QnnTensor inputs[LANE_CURRENT_K], outputs[LANE_IO_COUNT - LANE_CURRENT_K];
+    void *buffers[LANE_IO_COUNT];
+    u8 *guards[LANE_IO_COUNT];
+    u32 lanes, output_count;
+} LaneIo;
+
+__declspec(dllimport) void *GetCurrentProcess(void);
+__declspec(dllimport) int GetProcessTimes(void *, u64 *, u64 *, u64 *, u64 *);
+
+static int lane_cpu_time(u64 *cpu) {
+    u64 created, exited, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        text("Cannot measure lane process CPU time\n"); return 0;
+    }
+    *cpu = kernel + user;
+    return 1;
+}
+
+static int lane_graph(GemmaBlock *graph, const QnnInterfaceV2 *api, QnnContextHandle context,
+                      GemmaBlockHost host, u32 lanes, const char *name, int with_head) {
+    u64 code = api->graph_create(context, name, 0, &graph->graph);
+    if (code) { status(name, code); return 0; }
+    graph->internal = 3;
+    graph->independent_lanes = lanes == 2;
+    if (with_head) join(weight_prefix, "language_model.model.layers.33.", "");
+    if (!gemma_block_build_shape(graph, api, context, host, 8, lanes, LANE_CACHE)) return 0;
+    if (with_head) {
+        join(weight_prefix, "language_model.model.", "");
+        if (!gemma_block_decode_logits(graph)) return 0;
+    }
+    code = api->graph_finalize(graph->graph, 0, 0);
+    if (code) status(name, code);
+    return code == 0;
+}
+
+static int lane_bind(LaneIo *io, GemmaBlock *graph, QnnContextHandle context, i32 fd, u64 *offset, int with_head) {
+    io->lanes = graph->tokens;
+    u32 io_count = with_head ? LANE_IO_COUNT : LANE_LOGITS;
+    io->output_count = io_count - LANE_CURRENT_K;
+    for (u32 i = 0; i < io_count; ++i) {
+        const char *name = lane_tensor_names[i];
+        GemmaBlockTensor *entry = block_tensor(graph, name);
+        QnnTensor *tensor = i < LANE_CURRENT_K ? &io->inputs[i] : &io->outputs[i - LANE_CURRENT_K];
+        if (!entry || !entry->bytes ||
+            entry->tensor.data.v1.type != (i < LANE_CURRENT_K ? QNN_TENSOR_TYPE_APP_WRITE : QNN_TENSOR_TYPE_APP_READ)) {
+            text("Invalid lane tensor: "); text(name); text("\n"); return 0;
+        }
+        *tensor = entry->tensor;
+        if (i >= LANE_PAST_K && i <= LANE_CURRENT_V) {
+            if (!register_buffer(graph->api, context, tensor, name, fd, LANE_SHARED_BYTES, *offset, entry->bytes)) return 0;
+            io->buffers[i] = shared + *offset;
+            io->guards[i] = shared + *offset + entry->bytes;
+            *offset += ((entry->bytes + 4095U) & ~4095ULL) + 4096;
+            if (*offset > LANE_SHARED_BYTES) { text("Lane shared arena too small\n"); return 0; }
+            memset(io->guards[i], 0xa5, 4096);
+        } else {
+            io->buffers[i] = allocate(0, entry->bytes);
+            if (!io->buffers[i]) { text("Cannot allocate lane tensor\n"); return 0; }
+            tensor->data.v1.memory.client_buffer.data = io->buffers[i];
+            tensor->data.v1.memory.client_buffer.data_size = entry->bytes;
+        }
+    }
+    return 1;
+}
+
+static const float *lane_fixture(const char *name, u32 step, u32 values) {
+    u32 bytes = 0;
+    const float *data = fixture(name, step, &bytes);
+    if (data && bytes == values * sizeof(float)) return data;
+    text("Invalid lane fixture: "); text(name); text("\n");
+    return 0;
+}
+
+static const float *lane_prompt_fixture(const char *name, u32 values) {
+    char path[80]; GemmaArtifactHeader header;
+    join(path, "fixture/prompt/", name);
+    const void *data = artifact(path, &header);
+    if (data && header.kind == GEMMA_ARTIFACT_KIND_FIXTURE && header.payload_size == values * sizeof(float)) return data;
+    text("Invalid lane prompt fixture: "); text(name); text("\n");
+    return 0;
+}
+
+static void lane_set_mask(LaneIo *io, u32 lane, u32 position) {
+    u16 *mask = (u16 *)io->buffers[LANE_MASK] + lane * LANE_QUERY_HEADS * (LANE_CACHE + 1);
+    for (u32 head = 0; head < LANE_QUERY_HEADS; ++head)
+        for (u32 slot = 0; slot <= LANE_CACHE; ++slot)
+            mask[head * (LANE_CACHE + 1) + slot] = slot < position || slot == LANE_CACHE ? 0 : 0xfbffU;
+}
+
+static void lane_set_row(LaneIo *io, u32 lane, u32 position, const float *hidden) {
+    ((float *)io->buffers[LANE_POSITION])[lane] = (float)position;
+    u16 *input = (u16 *)io->buffers[LANE_HIDDEN] + lane * FFN_WIDTH;
+    for (u32 i = 0; i < FFN_WIDTH; ++i) input[i] = half(hidden[i]);
+    lane_set_mask(io, lane, position);
+}
+
+static const u16 *lane_current(const LaneIo *io, u32 kind, u32 lane, u32 head) {
+    u32 index = kind == LANE_CURRENT_K ? head * io->lanes + lane : lane * LANE_KV_HEADS + head;
+    return (const u16 *)io->buffers[kind] + index * LANE_HEAD;
+}
+
+static u16 *lane_history(const LaneIo *io, u32 kind, u32 lane, u32 head) {
+    return (u16 *)io->buffers[kind] + (lane * LANE_KV_HEADS + head) * LANE_CACHE * LANE_HEAD;
+}
+
+static void lane_rope(LaneIo *io, const float *cosine, const float *sine) {
+    for (u32 i = 0; i < LANE_CACHE * 128; ++i) {
+        ((u16 *)io->buffers[LANE_COS])[i] = half(cosine[i]);
+        ((u16 *)io->buffers[LANE_SIN])[i] = half(sine[i]);
+    }
+}
+
+static void lane_seed_history(LaneIo *io, u32 lane, u32 sequence, u32 position,
+                              const float *keys, const float *values, u32 history_rows) {
+    for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
+        u16 *key = lane_history(io, LANE_PAST_K, lane, head), *value = lane_history(io, LANE_PAST_V, lane, head);
+        for (u32 slot = 0; slot < position; ++slot) {
+            u32 source = (head * history_rows + (slot + sequence) % history_rows) * LANE_HEAD;
+            for (u32 i = 0; i < LANE_HEAD; ++i) {
+                key[slot * LANE_HEAD + i] = half(keys[source + i]);
+                value[slot * LANE_HEAD + i] = half(values[source + i]);
+            }
+        }
+    }
+}
+
+static void lane_seed(LaneIo *io, u32 lane, u32 sequence, u32 position, const float *hidden,
+                      const float *cosine, const float *sine, const float *keys, const float *values, u32 history_rows) {
+    lane_rope(io, cosine, sine);
+    lane_seed_history(io, lane, sequence, position, keys, values, history_rows);
+    lane_set_row(io, lane, position, hidden + sequence * FFN_WIDTH);
+}
+
+static int lane_execute(const GemmaBlock *graph, LaneIo *io) {
+    u64 code = graph->api->graph_execute(graph->graph, io->inputs, LANE_CURRENT_K, io->outputs,
+                                         io->output_count, 0, 0);
+    if (code) status("Lane graph execution", code);
+    return code == 0;
+}
+
+static int lane_compare_values(const u16 *a, const u16 *b, u32 count, u32 *differences) {
+    for (u32 i = 0; i < count; ++i) {
+        if ((a[i] & 0x7c00U) == 0x7c00U || (b[i] & 0x7c00U) == 0x7c00U) {
+            text("Nonfinite lane output\n"); return 0;
+        }
+        *differences += a[i] != b[i];
+    }
+    return 1;
+}
+
+static int lane_compare(const LaneIo *serial, const LaneIo *paired, u32 lane, u32 *differences) {
+    for (u32 kind = LANE_CURRENT_K; kind <= LANE_CURRENT_V; ++kind)
+        for (u32 head = 0; head < LANE_KV_HEADS; ++head)
+            if (!lane_compare_values(lane_current(serial, kind, 0, head), lane_current(paired, kind, lane, head),
+                                     LANE_HEAD, &differences[kind - LANE_CURRENT_K])) return 0;
+    if (!lane_compare_values(serial->buffers[LANE_RESULT], (const u16 *)paired->buffers[LANE_RESULT] + lane * FFN_WIDTH,
+                             FFN_WIDTH, &differences[2])) return 0;
+    return !serial->buffers[LANE_LOGITS] ||
+        lane_compare_values(serial->buffers[LANE_LOGITS], (const u16 *)paired->buffers[LANE_LOGITS] + lane * LANE_VOCAB,
+                            LANE_VOCAB, &differences[3]);
+}
+
+static int lane_isolation(const GemmaBlock *graph, LaneIo *paired, const LaneIo *serial, const u32 *positions) {
+    u16 *result = paired->buffers[LANE_RESULT];
+    u16 baseline[2 * FFN_WIDTH];
+    memcpy(baseline, result, sizeof(baseline));
+    for (u32 changed = 0; changed < 2; ++changed) {
+        u32 count = positions[changed] * LANE_HEAD;
+        for (u32 kind = LANE_PAST_K; kind <= LANE_PAST_V; ++kind) {
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
+                u16 *history = lane_history(paired, kind, changed, head);
+                for (u32 i = 0; i < count; ++i) history[i] = 0x4000U;
+            }
+            if (!lane_execute(graph, paired)) return 0;
+            u32 differences[2] = {0};
+            for (u32 lane = 0; lane < 2; ++lane)
+                if (!lane_compare_values(baseline + lane * FFN_WIDTH, result + lane * FFN_WIDTH, FFN_WIDTH,
+                                         &differences[lane])) return 0;
+            if (!differences[changed] || differences[1 - changed]) { text("FAIL lane isolation\n"); return 0; }
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head)
+                memcpy(lane_history(paired, kind, changed, head), lane_history(&serial[changed], kind, 0, head),
+                       count * sizeof(u16));
+        }
+        for (u32 kind = LANE_PAST_K; kind <= LANE_PAST_V; ++kind)
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
+                u16 *slot = lane_history(paired, kind, changed, head) + count;
+                for (u32 i = 0; i < LANE_HEAD; ++i) slot[i] = 0x4000U;
+            }
+        if (!lane_execute(graph, paired)) return 0;
+        u32 differences = 0;
+        if (!lane_compare_values(baseline, result, 2 * FFN_WIDTH, &differences) || differences) {
+            text("FAIL lane history mask\n"); return 0;
+        }
+        for (u32 kind = LANE_PAST_K; kind <= LANE_PAST_V; ++kind)
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head)
+                memset(lane_history(paired, kind, changed, head) + count, 0, LANE_HEAD * sizeof(u16));
+    }
+    if (!lane_execute(graph, paired)) return 0;
+    u32 differences = 0;
+    if (!lane_compare_values(baseline, result, 2 * FFN_WIDTH, &differences) || differences) {
+        text("FAIL lane cache restoration\n"); return 0;
+    }
+    text("PASS bidirectional lane cache isolation and restoration\n");
+    return 1;
+}
+
+static void lane_append(LaneIo *io, u32 lane, u32 position) {
+    for (u32 head = 0; head < LANE_KV_HEADS; ++head)
+        for (u32 kind = 0; kind < 2; ++kind)
+            memcpy(lane_history(io, LANE_PAST_K + kind, lane, head) + position * LANE_HEAD,
+                   lane_current(io, LANE_CURRENT_K + kind, lane, head), LANE_HEAD * sizeof(u16));
+}
+static void lane_advance(LaneIo *io, u32 lane, u32 position, const float *next) {
+    lane_append(io, lane, position);
+    lane_set_row(io, lane, position + 1, next);
+}
+
+static int lane_measure(GemmaBlock *graphs, LaneIo *io, const u32 *positions, const float *hidden) {
+    u64 times[LANE_REPEATS][2], cpu[2] = {0};
+    u32 differences[4] = {0};
+    if (!lane_execute(&graphs[0], &io[0]) || !lane_execute(&graphs[0], &io[1]) ||
+        !lane_execute(&graphs[1], &io[2]) || !lane_isolation(&graphs[1], &io[2], io, positions)) return 0;
+    for (u32 lane = 0; lane < 2; ++lane) {
+        if (!lane_compare(&io[lane], &io[2], lane, differences)) return 0;
+        lane_advance(&io[lane], 0, positions[lane], hidden + (lane + 1) * FFN_WIDTH);
+        lane_advance(&io[2], lane, positions[lane], hidden + (lane + 1) * FFN_WIDTH);
+    }
+    u32 cached_first_step_differences = differences[0] + differences[1] + differences[2] + differences[3];
+    for (u32 repeat = 0; repeat < LANE_WARMUPS + LANE_REPEATS; ++repeat) {
+        for (u32 pass = 0; pass < 2; ++pass) {
+            u32 mode = (pass + repeat) % 2, measured = repeat >= LANE_WARMUPS;
+            u64 cpu_before, cpu_after;
+            if (measured && !lane_cpu_time(&cpu_before)) return 0;
+            u64 started = now();
+            if (mode ? !lane_execute(&graphs[1], &io[2]) :
+                (!lane_execute(&graphs[0], &io[0]) || !lane_execute(&graphs[0], &io[1]))) return 0;
+            u64 elapsed = now() - started;
+            if (measured) {
+                if (!lane_cpu_time(&cpu_after)) return 0;
+                times[repeat - LANE_WARMUPS][mode] = elapsed;
+                cpu[mode] += cpu_after - cpu_before;
+            }
+        }
+        for (u32 lane = 0; lane < 2; ++lane)
+            if (!lane_compare(&io[lane], &io[2], lane, differences)) return 0;
+    }
+    for (u32 i = 0; i < 3; ++i)
+        for (u32 j = LANE_PAST_K; j <= LANE_CURRENT_V; ++j)
+            for (u32 byte = 0; byte < 4096; ++byte)
+                if (io[i].guards[j][byte] != 0xa5U) { text("FAIL lane buffer guard\n"); return 0; }
+    for (u32 repeat = 0; repeat < LANE_REPEATS; ++repeat) {
+        text("Lane pair us: "); number(times[repeat][0] * 1000000U / (u64)frequency);
+        text(" "); number(times[repeat][1] * 1000000U / (u64)frequency); text("\n");
+    }
+    status("Lane serial CPU us", cpu[0] / 10);
+    status("Lane paired CPU us", cpu[1] / 10);
+    status("Lane first-step differing values", cached_first_step_differences);
+    status("Lane compared FP16 values", (1 + LANE_WARMUPS + LANE_REPEATS) * 2 * (FFN_WIDTH + 2 * LANE_KV_HEADS * LANE_HEAD));
+    status("Lane differing key values", differences[0]);
+    status("Lane differing value values", differences[1]);
+    status("Lane differing hidden values", differences[2]);
+    if (io[2].buffers[LANE_LOGITS]) {
+        status("Lane compared logits", (1 + LANE_WARMUPS + LANE_REPEATS) * 2U * LANE_VOCAB);
+        status("Lane differing logits", differences[3]);
+    }
+    return !differences[0] && !differences[1] && !differences[2] && !differences[3];
+}
+
+static int lane_benchmark(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host, i32 fd, int with_head) {
+    u32 history_rows = with_head ? 256 : 3, history_values = LANE_KV_HEADS * history_rows * LANE_HEAD;
+    const float *cosine = with_head ? lane_prompt_fixture("local-cos", GEMMA_BLOCK_CACHE * 128) :
+        lane_fixture("cos-table", 2, GEMMA_BLOCK_CACHE * 128);
+    const float *sine = with_head ? lane_prompt_fixture("local-sin", GEMMA_BLOCK_CACHE * 128) :
+        lane_fixture("sin-table", 2, GEMMA_BLOCK_CACHE * 128);
+    const float *keys = with_head ? lane_prompt_fixture("layer-33/k-rope", history_values) : lane_fixture("k-rope", 0, history_values);
+    const float *values = with_head ? lane_prompt_fixture("layer-33/v-projection", history_values) : lane_fixture("v-projection", 0, history_values);
+    const float *hidden = with_head ? lane_prompt_fixture("input", 256 * FFN_WIDTH) : lane_fixture("input", 1, 3 * FFN_WIDTH);
+    if (!cosine || !sine || !keys || !values || !hidden) return 0;
+    static GemmaBlock graphs[2];
+    LaneIo io[3] = {0};
+    u64 offset = 0;
+    if (!lane_graph(&graphs[0], api, context, host, 1, "lane_serial", with_head) ||
+        !lane_graph(&graphs[1], api, context, host, 2, "lane_paired", with_head)) return 0;
+    for (u32 i = 0; i < 3; ++i)
+        if (!lane_bind(&io[i], &graphs[i == 2], context, fd, &offset, with_head)) return 0;
+    if (with_head) hidden += 64 * FFN_WIDTH;
+    const u32 positions[2] = {32, 113};
+    for (u32 lane = 0; lane < 2; ++lane) {
+        lane_seed(&io[lane], 0, lane, positions[lane], hidden, cosine, sine, keys, values, history_rows);
+        lane_seed(&io[2], lane, lane, positions[lane], hidden, cosine, sine, keys, values, history_rows);
+    }
+    GemmaPower power = {0};
+    int ok = gemma_power_init(&power, api) && gemma_power_begin(&power);
+    if (!ok) text("Cannot acquire W8 lane performance vote\n");
+    if (ok) ok = lane_measure(graphs, io, positions, hidden);
+    return gemma_power_end(&power) && ok;
+}
+#endif
+
 static void log_callback(const char *format, u32 level, u64 timestamp, va_list args) {
     (void)timestamp;
     if (level <= QNN_LOG_LEVEL_ERROR) {
@@ -563,7 +1037,7 @@ static const char *bundle_suffix(void) {
     return prompt_partitioned ? partition_suffixes[prompt_partition] : ".bundle.context";
 }
 
-static int prompt_build(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host, u32 bucket) {
+static int prompt_build(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host, u32 bucket, int independent) {
     QnnGraphHandle graph = 0; u32 index; u64 started = now(), code;
     code = api->graph_create(context, prompt_graph_name, 0, &graph);
     status("prompt graphCreate", code); if (code) return 0;
@@ -575,6 +1049,7 @@ static int prompt_build(const QnnInterfaceV2 *api, QnnContextHandle context, Gem
         join(weight_prefix, "language_model.model.layers.", layer_text);
         join(current->prefix, "layer-", suffix);
         current->graph = graph; current->internal = index + 1 == prompt_layer_end && prompt_layer_end != 34 ? 3 : 1;
+        current->independent_lanes = independent;
         if (index != prompt_layer_begin && index != prompt_layer_begin + 5) {
             u32 owner = prompt_layer_begin + ((index + 1) % 6 ? 0 : 5), tensor_index;
             static const char *names[4] = {"positions", "cos-table", "sin-table", "mask"};
@@ -592,12 +1067,259 @@ static int prompt_build(const QnnInterfaceV2 *api, QnnContextHandle context, Gem
         status("prompt layer built", index);
     }
     join(weight_prefix, "language_model.model.", "");
-    if (prompt_layer_end == 34 && !gemma_block_logits(&prompt_blocks[33])) return 0;
+    if (prompt_layer_end == 34 &&
+        !(independent ? gemma_block_decode_logits(&prompt_blocks[33]) : gemma_block_logits(&prompt_blocks[33]))) return 0;
     timing("prompt construction us", started);
     started = now(); code = api->graph_finalize(graph, 0, 0);
     status("prompt graphFinalize", code); timing("prompt finalization us", started);
     return code == 0;
 }
+
+#ifndef GEMMA_TRANSLATE
+enum {
+    PROBE_FIRST_LAYER = 24, PROBE_LAYERS = GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS - PROBE_FIRST_LAYER,
+    PROBE_GLOBAL_OWNER = 5, PROBE_FIXTURE_ROWS = 256,
+    PROBE_SHARED_BYTES = PROBE_LAYERS * (4 * LANE_CACHE_VALUES * sizeof(u16) + 16 * 4096)
+};
+typedef struct PartitionProbe {
+    LaneIo layers[PROBE_LAYERS];
+    QnnTensor inputs[32], outputs[24];
+    u32 input_count, output_count;
+} PartitionProbe;
+
+static int partition_probe_bind(PartitionProbe *probe, const QnnInterfaceV2 *api, QnnContextHandle context,
+                                i32 fd, u64 *offset, u32 width) {
+    for (u32 index = 0; index < PROBE_LAYERS; ++index) {
+        GemmaBlock *layer_block = &prompt_blocks[PROBE_FIRST_LAYER + index];
+        LaneIo *io = &probe->layers[index];
+        io->lanes = width;
+        for (u32 j = 0; j < layer_block->count; ++j) {
+            GemmaBlockTensor *entry = &layer_block->tensors[j];
+            u32 type = entry->tensor.data.v1.type;
+            if (entry->borrowed || (type != QNN_TENSOR_TYPE_APP_WRITE && type != QNN_TENSOR_TYPE_APP_READ)) continue;
+            const char *name = entry->name + length(layer_block->prefix);
+            u32 kind = 0;
+            while (kind < LANE_IO_COUNT && !equal(name, lane_tensor_names[kind])) ++kind;
+            if (!entry->bytes || (kind == LANE_IO_COUNT && !equal(name, "last-token"))) {
+                text("Unexpected partition tensor: "); text(name); text("\n"); return 0;
+            }
+            QnnTensor *tensor;
+            if (type == QNN_TENSOR_TYPE_APP_WRITE) {
+                if (probe->input_count == sizeof(probe->inputs) / sizeof(*probe->inputs)) {
+                    text("Partition input table full\n"); return 0;
+                }
+                tensor = &probe->inputs[probe->input_count++];
+            } else {
+                if (probe->output_count == sizeof(probe->outputs) / sizeof(*probe->outputs)) {
+                    text("Partition output table full\n"); return 0;
+                }
+                tensor = &probe->outputs[probe->output_count++];
+            }
+            *tensor = entry->tensor;
+            void *buffer;
+            if (kind >= LANE_PAST_K && kind <= LANE_CURRENT_V) {
+                u64 next = *offset + ((entry->bytes + 4095U) & ~4095ULL) + 4096;
+                if (next > PROBE_SHARED_BYTES) { text("Partition shared arena exhausted\n"); return 0; }
+                if (!register_buffer(api, context, tensor, name, fd, PROBE_SHARED_BYTES, *offset, entry->bytes)) return 0;
+                buffer = shared + *offset;
+                io->guards[kind] = shared + *offset + entry->bytes;
+                memset(io->guards[kind], 0xa5, 4096);
+                *offset = next;
+            } else {
+                buffer = allocate(0, entry->bytes);
+                if (!buffer) { text("Cannot allocate partition I/O\n"); return 0; }
+                tensor->data.v1.memory.client_buffer.data = buffer;
+                tensor->data.v1.memory.client_buffer.data_size = entry->bytes;
+            }
+            if (kind < LANE_IO_COUNT) io->buffers[kind] = buffer;
+        }
+        for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind)
+            if (!io->buffers[kind]) { text("Missing partition KV view\n"); return 0; }
+    }
+    if (probe->input_count != 28U + (width == 1) || probe->output_count != 21) {
+        status("Partition input count", probe->input_count); status("Partition output count", probe->output_count);
+        return 0;
+    }
+    return 1;
+}
+
+static int partition_probe_execute(const QnnInterfaceV2 *api, PartitionProbe *probes, u32 width) {
+    for (u32 arm = 0; arm < 3 - width; ++arm) {
+        PartitionProbe *p = &probes[arm];
+        u64 code = api->graph_execute(prompt_blocks[PROBE_FIRST_LAYER].graph, p->inputs, p->input_count,
+                                      p->outputs, p->output_count, 0, 0);
+        if (code) { status("Partition execute", code); return 0; }
+    }
+    return 1;
+}
+
+static int partition_probe_hash(PartitionProbe *probes, u32 width, u32 lane, u8 digest[32]) {
+    PartitionProbe *probe = &probes[width == 1 ? lane : 0];
+    u32 row = lane % width;
+    CryptoSha256Context hash;
+    crypto_sha256_init(&hash);
+    for (u32 index = 0; index < PROBE_LAYERS; ++index)
+        for (u32 kind = LANE_CURRENT_K; kind <= LANE_CURRENT_V; ++kind)
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
+                const u16 *data = lane_current(&probe->layers[index], kind, row, head);
+                for (u32 i = 0; i < LANE_HEAD; ++i)
+                    if ((data[i] & 0x7c00U) == 0x7c00U) { text("Nonfinite partition KV output\n"); return 0; }
+                crypto_sha256_update(&hash, (const u8 *)data, LANE_HEAD * sizeof(u16));
+            }
+    const u16 *logits = (const u16 *)probe->layers[PROBE_LAYERS - 1].buffers[LANE_LOGITS] + row * LANE_VOCAB;
+    for (u32 i = 0; i < LANE_VOCAB; ++i)
+        if ((logits[i] & 0x7c00U) == 0x7c00U) { text("Nonfinite partition logit\n"); return 0; }
+    crypto_sha256_update(&hash, (const u8 *)logits, LANE_VOCAB * sizeof(u16));
+    crypto_sha256_final(&hash, digest);
+    return 1;
+}
+
+static void partition_probe_log_hash(u32 step, u32 lane, const u8 digest[32]) {
+    static const char digits[] = "0123456789abcdef";
+    char output[65];
+    for (u32 i = 0; i < 32; ++i) {
+        output[2 * i] = digits[digest[i] >> 4]; output[2 * i + 1] = digits[digest[i] & 15];
+    }
+    output[64] = 0;
+    text("Partition step "); number(step); text(" lane "); number(lane); text(": "); text(output); text("\n");
+}
+
+static int partition_digest_equal(const u8 *left, const u8 *right) {
+    for (u32 i = 0; i < 32; ++i) if (left[i] != right[i]) return 0;
+    return 1;
+}
+
+static int partition_probe_isolation(const QnnInterfaceV2 *api, PartitionProbe *probe, const u32 positions[2],
+                                     const u8 baseline[2][32]) {
+    u16 *saved = allocate(0, LANE_CACHE_VALUES * sizeof(u16));
+    if (!saved) { text("Cannot allocate partition isolation scratch\n"); return 0; }
+    for (u32 changed = 0; changed < 2; ++changed) {
+        LaneIo *io = &probe->layers[changed ? PROBE_LAYERS - 1 : 0];
+        u32 values = positions[changed] * LANE_HEAD;
+        for (u32 kind = LANE_PAST_K; kind <= LANE_PAST_V; ++kind) {
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
+                u16 *history = lane_history(io, kind, changed, head);
+                memcpy(saved + head * values, history, values * sizeof(u16));
+                for (u32 i = 0; i < values; ++i) history[i] = 0x4000U;
+            }
+            if (!partition_probe_execute(api, probe, 2)) return 0;
+            for (u32 lane = 0; lane < 2; ++lane) {
+                u8 digest[32];
+                if (!partition_probe_hash(probe, 2, lane, digest) ||
+                    partition_digest_equal(digest, baseline[lane]) != (lane != changed)) {
+                    text("FAIL partition lane isolation\n"); return 0;
+                }
+            }
+            for (u32 head = 0; head < LANE_KV_HEADS; ++head)
+                memcpy(lane_history(io, kind, changed, head), saved + head * values, values * sizeof(u16));
+        }
+    }
+    if (!partition_probe_execute(api, probe, 2)) return 0;
+    for (u32 lane = 0; lane < 2; ++lane) {
+        u8 digest[32];
+        if (!partition_probe_hash(probe, 2, lane, digest) || !partition_digest_equal(digest, baseline[lane])) {
+            text("FAIL partition cache restoration\n"); return 0;
+        }
+    }
+    text("PASS partition K/V isolation and restoration\n");
+    return 1;
+}
+
+static void partition_probe_rows(PartitionProbe *probes, u32 width, const u32 positions[2], const float *hidden, u32 step) {
+    for (u32 lane = 0; lane < 2; ++lane) {
+        PartitionProbe *probe = &probes[width == 1 ? lane : 0];
+        u32 row = lane % width, position = positions[lane];
+        if (step)
+            for (u32 index = 0; index < PROBE_LAYERS; ++index) lane_append(&probe->layers[index], row, position);
+        lane_set_row(&probe->layers[0], row, position + step, hidden + (lane * 2 + step) * FFN_WIDTH);
+        lane_set_mask(&probe->layers[PROBE_GLOBAL_OWNER], row, position + step);
+    }
+}
+
+static int partition_probe_measure(const QnnInterfaceV2 *api, PartitionProbe *probes, u32 width,
+                                   const u32 positions[2], const float *hidden) {
+    u8 baseline[2][32];
+    for (u32 step = 0; step < 2; ++step) {
+        partition_probe_rows(probes, width, positions, hidden, step);
+        if (!partition_probe_execute(api, probes, width)) return 0;
+        for (u32 lane = 0; lane < 2; ++lane) {
+            if (!partition_probe_hash(probes, width, lane, baseline[lane])) return 0;
+            partition_probe_log_hash(step, lane, baseline[lane]);
+        }
+        if (!step && width == 2 && !partition_probe_isolation(api, probes, positions, baseline)) return 0;
+    }
+    for (u32 repeat = 0; repeat < LANE_WARMUPS; ++repeat)
+        if (!partition_probe_execute(api, probes, width)) return 0;
+    u64 times[LANE_REPEATS], cpu_before, cpu_after;
+    if (!lane_cpu_time(&cpu_before)) return 0;
+    for (u32 repeat = 0; repeat < LANE_REPEATS; ++repeat) {
+        u64 started = now();
+        if (!partition_probe_execute(api, probes, width)) return 0;
+        times[repeat] = now() - started;
+    }
+    if (!lane_cpu_time(&cpu_after)) return 0;
+    for (u32 lane = 0; lane < 2; ++lane) {
+        u8 digest[32];
+        if (!partition_probe_hash(probes, width, lane, digest) || !partition_digest_equal(digest, baseline[lane])) {
+            text("FAIL partition warm replay digest\n"); return 0;
+        }
+    }
+    for (u32 arm = 0; arm < 3 - width; ++arm)
+        for (u32 index = 0; index < PROBE_LAYERS; ++index)
+            for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind)
+                for (u32 i = 0; i < 4096; ++i)
+                    if (probes[arm].layers[index].guards[kind][i] != 0xa5U) { text("FAIL partition buffer guard\n"); return 0; }
+    for (u32 repeat = 0; repeat < LANE_REPEATS; ++repeat)
+        status("Partition two rows us", times[repeat] * 1000000U / (u64)frequency);
+    status("Partition host CPU us", (cpu_after - cpu_before) / 10);
+    text("PASS partition carry, finite outputs, replay and buffer guards\n");
+    return 1;
+}
+
+static int partition_probe_replay(const QnnInterfaceV2 *api, QnnContextHandle context, i32 fd, u32 width) {
+    const float *hidden = lane_prompt_fixture("input", PROBE_FIXTURE_ROWS * FFN_WIDTH);
+    if (!hidden) return 0;
+    static PartitionProbe probes[2];
+    u64 offset = 0;
+    for (u32 arm = 0; arm < 3 - width; ++arm)
+        if (!partition_probe_bind(&probes[arm], api, context, fd, &offset, width)) return 0;
+    const u32 positions[] = {32, 113};
+    for (u32 index = 0; index < PROBE_LAYERS; ++index) {
+        u32 layer_index = PROBE_FIRST_LAYER + index;
+        char path[48], stem[] = "layer-00/";
+        stem[6] = (char)('0' + layer_index / 10); stem[7] = (char)('0' + layer_index % 10);
+        join(path, stem, "k-rope");
+        const float *keys = lane_prompt_fixture(path, LANE_KV_HEADS * PROBE_FIXTURE_ROWS * LANE_HEAD);
+        join(path, stem, "v-projection");
+        const float *values = lane_prompt_fixture(path, LANE_KV_HEADS * PROBE_FIXTURE_ROWS * LANE_HEAD);
+        if (!keys || !values) return 0;
+        for (u32 lane = 0; lane < 2; ++lane)
+            lane_seed_history(&probes[width == 1 ? lane : 0].layers[index], lane % width, lane,
+                              positions[lane], keys, values, PROBE_FIXTURE_ROWS);
+        if (!index || index == PROBE_GLOBAL_OWNER) {
+            const float *cosine = lane_prompt_fixture(index ? "global-cos" : "local-cos", GEMMA_BLOCK_CACHE * 128);
+            const float *sine = lane_prompt_fixture(index ? "global-sin" : "local-sin", GEMMA_BLOCK_CACHE * 128);
+            if (!cosine || !sine) return 0;
+            for (u32 arm = 0; arm < 3 - width; ++arm) lane_rope(&probes[arm].layers[index], cosine, sine);
+        }
+    }
+    GemmaPower power = {0};
+    int ok = gemma_power_init(&power, api) && gemma_power_begin(&power);
+    if (ok) ok = partition_probe_measure(api, probes, width, positions, hidden + 64 * FFN_WIDTH);
+    else text("Cannot acquire W8 partition performance vote\n");
+    return gemma_power_end(&power) && ok;
+}
+
+static int partition_probe_run(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host, i32 fd, u32 width) {
+    prompt_layer_begin = PROBE_FIRST_LAYER; prompt_layer_end = PROBE_FIRST_LAYER + PROBE_LAYERS;
+    prompt_rows = width; prompt_graph_name = "gemma_partition_probe";
+    status("Partition probe width", width);
+    if (!prompt_build(api, context, host, LANE_CACHE, width == 2)) return 0;
+    while (allocation_count)
+        if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) { text("Cannot release partition construction buffers\n"); return 0; }
+    return partition_probe_replay(api, context, fd, width);
+}
+#endif
 
 typedef struct PromptIo {
     u32 layer, id, type, dtype, rank, dimensions[4];
@@ -1087,21 +1809,79 @@ static int bundle_regression(void) {
     return 1;
 }
 
-static int bundle_build(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
-                         QnnContextHandle *context, GemmaBlockHost host) {
+static int bundle_create_shared(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                                 QnnContextHandle *context) {
     struct { u32 option; union { u8 enabled; u64 reserved[2]; } value; } sharing = {1, {.enabled = 1}};
     struct { u32 option; const void *custom; } config = {0, &sharing};
     const QnnContextConfig *configs[] = {(const QnnContextConfig *)&config, 0};
-    if (api->context_free(*context, 0)) return 0;
+    if (*context && api->context_free(*context, 0)) return 0;
     *context = 0;
-    if (api->context_create(backend, device, configs, context)) return 0;
+    u64 code = api->context_create(backend, device, configs, context);
+    if (code) status("shared-weight context create", code);
+    return !code;
+}
+
+#ifndef GEMMA_TRANSLATE
+static int partition_probe_sharing(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                                    QnnContextHandle *context, GemmaBlockHost host) {
+    static const char paired_graph[] = "gemma_decode_pair_p2";
+    if (!bundle_create_shared(api, backend, device, context)) return 0;
+    prompt_partitioned = 1;
+    partition_scope(2);
+    for (u32 graph = 0; graph < 3; ++graph) {
+        prompt_rows = graph == 0 ? 128 : graph;
+        prompt_graph_name = graph == 2 ? paired_graph : bundle_graph_name(graph);
+        memset(prompt_blocks, 0, sizeof(prompt_blocks));
+        if (!prompt_build(api, *context, host, LANE_CACHE, graph == 2)) return 0;
+        while (allocation_count)
+            if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) {
+                text("Cannot release shared-weight construction buffers\n"); return 0;
+            }
+    }
+    u64 bytes = 0, code = api->context_get_binary_size(*context, &bytes);
+    if (code || !bytes || bytes > 2ULL * 1024 * 1024 * 1024) {
+        status("shared-weight binary size query", code);
+        status("shared-weight binary size rejected", bytes);
+        return 0;
+    }
+    status("Partition prefill, serial and paired shared-weight binary bytes", bytes);
+    status("Deployed bundle envelope bytes", sizeof(PromptBundle));
+    void *binary = VirtualAlloc(0, bytes, 0x3000U, 4U);
+    if (!binary) { text("Cannot allocate shared-weight serialization buffer\n"); return 0; }
+    u64 written = 0;
+    code = api->context_get_binary(*context, binary, bytes, &written);
+    status("Partition shared-weight serialize", code);
+    int ok = !code && bytes == written;
+    if (ok && api->context_free(*context, 0)) {
+        text("Cannot release compiled shared-weight context before restore\n"); ok = 0;
+    } else if (ok) {
+        *context = 0;
+        code = api->context_create_from_binary(backend, device, 0, binary, bytes, context, 0);
+        status("Partition shared-weight restore", code);
+        ok = !code;
+    }
+    if (!VirtualFree(binary, 0, 0x8000U)) { text("Cannot release shared-weight serialization buffer\n"); ok = 0; }
+    if (!ok) return 0;
+    for (u32 graph = 0; graph < 3; ++graph) {
+        QnnGraphHandle restored = 0;
+        code = api->graph_retrieve(*context, graph == 2 ? paired_graph : bundle_graph_name(graph), &restored);
+        if (code || !restored) { status("Partition shared-weight graph retrieve", code); return 0; }
+        if (graph == 2) prompt_blocks[PROBE_FIRST_LAYER].graph = restored;
+    }
+    return 1;
+}
+#endif
+
+static int bundle_build(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                         QnnContextHandle *context, GemmaBlockHost host) {
+    if (!bundle_create_shared(api, backend, device, context)) return 0;
     PromptBundle *header = &prompt_bundle_header;
     memset(header, 0, sizeof(*header)); header->magic = 0x38424d47; header->version = 1;
     for (u32 graph = 0; graph < 2; ++graph) {
         prompt_rows = graph ? 1 : 128;
         prompt_graph_name = bundle_graph_name(graph);
         memset(prompt_blocks, 0, sizeof(prompt_blocks));
-        if (!prompt_build(api, *context, host, 512)) return 0;
+        if (!prompt_build(api, *context, host, 512, 0)) return 0;
         bundle_capture(&header->graphs[graph]);
         while (allocation_count) if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) return 0;
     }
@@ -1251,43 +2031,125 @@ static int artifact_reader_regression(void) {
     return 1;
 }
 
+typedef struct BundleStage {
+    PromptBundle *header;
+    void *file, *binary, *thread;
+    int read_ok;
+} BundleStage;
+
+static int bundle_stage_open(BundleStage *stage, PromptBundle *header) {
+    char path[1100]; long long file_size = 0;
+    join(path, binding_path, bundle_suffix());
+    stage->header = header;
+    void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
+    if (file == (void *)(u64)-1) { text("Cannot open QNN bundle: "); text(path); text("\n"); return 0; }
+    stage->file = file;
+    if (!SetFilePointerEx(file, 0, &file_size, 2) || !SetFilePointerEx(file, 0, 0, 0) ||
+        !transfer_file(file, header, sizeof(*header), 0) || !bundle_valid(header, (u64)file_size)) {
+        text("Invalid QNN bundle header: "); text(path); text("\n"); return 0;
+    }
+    return 1;
+}
+
+static int bundle_stage_allocate(BundleStage *stage) {
+    stage->binary = VirtualAlloc(0, stage->header->graphs[0].binary_size, 0x3000U, 4U);
+    if (!stage->binary) text("Cannot allocate verified QNN bundle buffer\n");
+    return stage->binary != 0;
+}
+
+static u32 bundle_stage_read(void *argument) {
+    BundleStage *stage = argument;
+    u8 digest[32];
+    const PromptBundle *header = stage->header;
+    if (!bundle_read_hash(stage->file, header, stage->binary, digest)) return 0;
+    for (u32 index = 0; index < 32; ++index)
+        if (digest[index] != header->digest[index]) return 0;
+    stage->read_ok = 1;
+    return 0;
+}
+
+static int bundle_stage_wait(BundleStage *stage) {
+    if (!stage->thread) return 1;
+    if (WaitForSingleObject(stage->thread, 0xffffffffU) != 0) ExitProcess(1);
+    int ok = CloseHandle(stage->thread);
+    stage->thread = 0;
+    return ok;
+}
+
+static int bundle_stage_discard(BundleStage *stage) {
+    int ok = bundle_stage_wait(stage);
+    if (stage->file && !CloseHandle(stage->file)) ok = 0;
+    if (stage->binary && !VirtualFree(stage->binary, 0, 0x8000U)) ok = 0;
+    if (!ok) text("Cannot release QNN bundle staging resources\n");
+    memset(stage, 0, sizeof(*stage));
+    return ok;
+}
+
+static int bundle_stage_restore(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                                  QnnContextHandle *context, BundleStage *stage) {
+    if (!stage->read_ok) {
+        text("QNN bundle read or SHA-256 verification failed\n");
+        return 0;
+    }
+    PROFILE_START(context_create_started);
+    if (*context && api->context_free(*context, 0)) return 0;
+    *context = 0;
+    u64 code = api->context_create_from_binary(backend, device, 0, stage->binary,
+                                              stage->header->graphs[0].binary_size, context, 0);
+    status("bundle restore", code);
+    int ok = !code && prompt_bind(api, *context, &stage->header->graphs[0]);
+    PROFILE_END(PROFILE_CONTEXT_CREATE, context_create_started);
+    return ok;
+}
+
+static int bundle_stage_sync(BundleStage *stage, PromptBundle *header) {
+    PROFILE_START(context_read_started);
+    u64 load_started = now();
+    int ok = bundle_stage_open(stage, header) && bundle_stage_allocate(stage);
+    if (ok) {
+        if (!serial_bundle_read) {
+            bundle_stage_read(stage);
+            text("bundle context_read includes overlapped SHA-256\n");
+        } else {
+            u64 bytes = header->graphs[0].binary_size;
+            ok = transfer_file(stage->file, stage->binary, bytes, 0);
+            PROFILE_END(PROFILE_CONTEXT_READ, context_read_started);
+            PROFILE_START(context_hash_started);
+            if (ok) {
+                u8 digest[32];
+                bundle_digest(header, stage->binary, digest);
+                stage->read_ok = 1;
+                for (u32 index = 0; index < 32; ++index)
+                    if (digest[index] != header->digest[index]) stage->read_ok = 0;
+            }
+            PROFILE_END(PROFILE_CONTEXT_HASH, context_hash_started);
+            timing("bundle read/hash us", load_started);
+            return ok;
+        }
+    }
+    PROFILE_END(PROFILE_CONTEXT_READ, context_read_started);
+    timing("bundle read/hash us", load_started);
+    return ok;
+}
+
 static int bundle_restore(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
                            QnnContextHandle *context) {
-    PROFILE_START(context_read_started);
-    PromptBundle *header = &prompt_bundle_header;
-    char path[1100]; long long file_size = 0; u8 digest[32];
-    join(path, binding_path, bundle_suffix());
-    void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
-    if (file == (void *)(u64)-1) return 0;
-    int ok = SetFilePointerEx(file, 0, &file_size, 2) && SetFilePointerEx(file, 0, 0, 0) &&
-        transfer_file(file, header, sizeof(*header), 0) && bundle_valid(header, (u64)file_size);
-    u64 bytes = ok ? header->graphs[0].binary_size : 0;
-    void *binary = ok ? VirtualAlloc(0, bytes, 0x3000U, 4U) : 0;
-    u64 load_started = now();
-    if (!binary || (serial_bundle_read ? !transfer_file(file, binary, bytes, 0) : !bundle_read_hash(file, header, binary, digest))) ok = 0;
-    if (!CloseHandle(file)) ok = 0;
-    PROFILE_END(PROFILE_CONTEXT_READ, context_read_started);
-    if (ok) {
-        PROFILE_START(context_hash_started);
-        if (serial_bundle_read) bundle_digest(header, binary, digest);
-        for (u32 index = 0; index < 32; ++index) if (digest[index] != header->digest[index]) ok = 0;
-        PROFILE_END(PROFILE_CONTEXT_HASH, context_hash_started);
-    }
-    if (!serial_bundle_read) text("bundle context_read includes overlapped SHA-256\n");
-    timing("bundle read/hash us", load_started);
-    if (ok) {
-        PROFILE_START(context_create_started);
-        if (*context && api->context_free(*context, 0)) ok = 0;
-        else {
-            *context = 0;
-            u64 code = api->context_create_from_binary(backend, device, 0, binary, bytes, context, 0);
-            status("bundle restore", code);
-            ok = !code && prompt_bind(api, *context, &header->graphs[0]);
-        }
-        PROFILE_END(PROFILE_CONTEXT_CREATE, context_create_started);
-    }
-    if (binary && !VirtualFree(binary, 0, 0x8000U)) ok = 0;
-    return ok;
+    BundleStage stage = {0};
+    int ok = bundle_stage_sync(&stage, &prompt_bundle_header) &&
+        bundle_stage_restore(api, backend, device, context, &stage);
+    return bundle_stage_discard(&stage) && ok;
+}
+
+__declspec(dllimport) int GlobalMemoryStatusEx(void *);
+static int bundle_prefetch_budget(u64 next_bytes) {
+    struct {
+        u32 size, load;
+        u64 physical, available, pagefile, available_pagefile, virtual_bytes, available_virtual, extended;
+    } memory = {0};
+    const u64 reserve = 2ULL * 1024 * 1024 * 1024;
+    memory.size = sizeof(memory);
+    return next_bytes <= reserve && GlobalMemoryStatusEx(&memory) &&
+        memory.available >= next_bytes + reserve && memory.available_pagefile >= next_bytes + reserve;
 }
 
 static int partitions_bind(const QnnInterfaceV2 *api, u32 decode) {
@@ -1304,6 +2166,49 @@ static int partitions_restore(const QnnInterfaceV2 *api, QnnBackendHandle backen
                               QnnContextHandle *context) {
     if (*context && api->context_free(*context, 0)) return 0;
     *context = 0;
+    if (prefetch_bundle_read) {
+        BundleStage current = {0}, next = {0};
+        int ok = 1;
+        for (u32 partition = 0; ok && partition < 3; ++partition) {
+            partition_scope(partition); status("restoring partition", partition);
+            if (!current.header && !bundle_stage_sync(&current, &partition_headers[partition])) { ok = 0; break; }
+            if (!current.read_ok) { text("QNN bundle read or SHA-256 verification failed\n"); ok = 0; break; }
+            if (partition + 1 < 3) {
+                partition_scope(partition + 1);
+                ok = bundle_stage_open(&next, &partition_headers[partition + 1]);
+                if (!ok) break;
+                if (bundle_prefetch_budget(next.header->graphs[0].binary_size)) {
+                    ok = bundle_stage_allocate(&next);
+                    if (!ok) break;
+                    next.thread = CreateThread(0, 0, bundle_stage_read, &next, 0, 0);
+                    if (!next.thread) { text("Cannot start QNN bundle prefetch\n"); ok = 0; break; }
+                    status("bundle prefetch started", partition + 1);
+                } else {
+                    status("bundle prefetch skipped by memory budget", partition + 1);
+                    if (!bundle_stage_discard(&next)) { ok = 0; break; }
+                }
+                partition_scope(partition);
+            }
+            ok = bundle_stage_restore(api, backend, device, &partition_contexts[partition], &current);
+            if (!bundle_stage_discard(&current)) ok = 0;
+            // The worker owns &next until it is joined; don't move its argument while it is live.
+            if (next.thread) {
+                PROFILE_START(wait_started);
+                u64 started = now();
+                if (!bundle_stage_wait(&next)) ok = 0;
+                PROFILE_END(PROFILE_CONTEXT_READ, wait_started);
+                timing("bundle prefetch wait us", started);
+                if (!next.read_ok) { text("QNN prefetch read or SHA-256 verification failed\n"); ok = 0; }
+            }
+            current = next;
+            memset(&next, 0, sizeof(next));
+        }
+        if (!bundle_stage_discard(&current)) ok = 0;
+        if (!bundle_stage_discard(&next)) ok = 0;
+        if (!ok) return 0;
+        memcpy(&prompt_bundle_header, &partition_headers[2], sizeof(prompt_bundle_header));
+        return partitions_bind(api, 0);
+    }
     for (u32 partition = 0; partition < 3; ++partition) {
         partition_scope(partition); status("restoring partition", partition);
         if (!bundle_restore(api, backend, device, &partition_contexts[partition])) return 0;
@@ -1461,6 +2366,7 @@ void mainCRTStartup(void) {
     QnnLogHandle log = 0; QnnBackendHandle backend = 0; QnnDeviceHandle device = 0; QnnContextHandle context = 0;
     Providers get_providers; RpcAlloc rpc_alloc; RpcFd rpc_fd; u32 count, index, step, result = 1, cleanup_errors = 0, prompt_bucket = 0;
     u64 code, started; GemmaBlockHost host = {0, allocate, weight, status};
+    int lane_probe = 0;
     if (!read_bindings() || !QueryPerformanceFrequency(&frequency)) {
 #ifdef GEMMA_TRANSLATE
         text("Invalid request or assets; run translate.exe --help\n");
@@ -1500,6 +2406,19 @@ void mainCRTStartup(void) {
     code = api->device_create(log, 0, &device); if (code) goto cleanup;
     code = api->context_create(backend, device, 0, &context); if (code) goto cleanup;
     PROFILE_END(PROFILE_QNN_INIT, qnn_init_started);
+#ifndef GEMMA_TRANSLATE
+    if (equal(failure_point, "benchmark-ffn")) {
+        result = ffn_benchmark(api, context, host) ? 0 : 1;
+        goto cleanup;
+    }
+    lane_probe = equal(failure_point, "benchmark-partition-sharing") ? 5 :
+        equal(failure_point, "benchmark-lane-partition-1") ? 3 :
+        equal(failure_point, "benchmark-lane-partition-2") ? 4 :
+        equal(failure_point, "benchmark-lane-tail") ? 2 : equal(failure_point, "benchmark-lanes");
+    if (lane_probe && (bits != 8 || (layer == 34) != (lane_probe >= 2))) {
+        text("Lane benchmark requires the matching W8 layer, tail or partition binding\n"); goto cleanup;
+    }
+#endif
     if (layer == 34 && (equal(failure_point, "selection-regression") || equal(failure_point, "build-selection"))) {
         result = selection_regression(api, context, host) ? 0 : 1;
         goto cleanup;
@@ -1523,14 +2442,14 @@ void mainCRTStartup(void) {
         result = 0; text("PASS partition bundles built and individually restored; execution remains required\n");
         goto cleanup;
     }
-    if (layer == 34) {
+    if (layer == 34 && !lane_probe) {
         int restore_only = failure_point[0] == 'r';
         if (equal(failure_point, "build-decode-512")) prompt_rows = 1;
         if (equal(failure_point, "decode-check-512")) { restore_only = 1; prompt_chunk = 1; }
         prompt_bucket = equal(failure_point, "build-decode-512") || equal(failure_point, "prompt-512") || equal(failure_point, "restore-512") || equal(failure_point, "decode-check-512") ? 512 :
             equal(failure_point, "prompt-1024") || equal(failure_point, "restore-1024") ? 1024 :
             equal(failure_point, "prompt-2048") || equal(failure_point, "restore-2048") ? 2048 : 0;
-        if (!prompt_bucket || (!restore_only && !prompt_build(api, context, host, prompt_bucket))) goto cleanup;
+        if (!prompt_bucket || (!restore_only && !prompt_build(api, context, host, prompt_bucket, 0))) goto cleanup;
 #ifndef GEMMA_TRANSLATE
         while (allocation_count) if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) ++cleanup_errors;
         text("Released construction weight buffers\n");
@@ -1541,7 +2460,7 @@ void mainCRTStartup(void) {
             prompt_restore(api, backend, device, &context, prompt_bucket))) goto cleanup;
         PROFILE_END(PROFILE_RESTORE, restore_started);
         if (equal(failure_point, "build-decode-512")) { text("PASS decode context built and restored\n"); result = 0; goto cleanup; }
-    } else {
+    } else if (!lane_probe) {
     if (fail_at("context")) goto cleanup;
     started = now(); if (!gemma_block_build(&block, api, context, host, bits)) goto cleanup;
     timing("graph construction us", started); status("tensors", block.count);
@@ -1557,6 +2476,24 @@ void mainCRTStartup(void) {
     rpc_free = (RpcFree)GetProcAddress(rpc_module, "rpcmem_free");
     rpc_fd = (RpcFd)GetProcAddress(rpc_module, "rpcmem_to_fd");
     if (!rpc_alloc || !rpc_free || !rpc_fd) goto cleanup;
+#ifndef GEMMA_TRANSLATE
+    if (lane_probe) {
+        u32 bytes = lane_probe >= 3 ? PROBE_SHARED_BYTES : LANE_SHARED_BYTES;
+        shared = rpc_alloc(25, 1, (i32)bytes);
+        if (!shared || (u64)shared % 4096U) { text("Cannot allocate aligned lane arena\n"); goto cleanup; }
+        i32 fd = rpc_fd(shared);
+        if (fd < 0) { text("Cannot map lane arena\n"); goto cleanup; }
+        memset(shared, 0, bytes);
+        if (lane_probe == 5) {
+            result = partition_probe_sharing(api, backend, device, &context, host) &&
+                partition_probe_replay(api, context, fd, 2) ? 0 : 1;
+            if (!result) text("PASS final partition shared-weight restore and replay\n");
+        } else
+            result = (lane_probe >= 3 ? partition_probe_run(api, context, host, fd, (u32)lane_probe - 2) :
+                      lane_benchmark(api, context, host, fd, lane_probe == 2)) ? 0 : 1;
+        goto cleanup;
+    }
+#endif
     if (prompt_bucket) {
         u64 elapsed, runs[3], swap; u32 repeat;
         prompt_shared_bytes = 34ULL * (2U * (4U * prompt_bucket * 512U + 4096U) + 2U * (4U * 128U * 512U + 4096U));
@@ -1683,8 +2620,12 @@ cleanup:
 #endif
     status("cleanup errors", cleanup_errors);
     if (cleanup_errors) result = 1;
-    if (!result && layer != 34) text("PASS block intermediates, cached rows, guard regions and warm determinism\n");
-    if (!result && layer == 34)
+    if (!result && lane_probe)
+        text(lane_probe >= 3 ? "PASS W8 final partition probe\n" : "PASS W8 independent lane parity\n");
+    if (!result && !lane_probe && layer != 34)
+        text(equal(failure_point, "benchmark-ffn") ? "PASS W8 FFN batched row parity\n" :
+            "PASS block intermediates, cached rows, guard regions and warm determinism\n");
+    if (!result && !lane_probe && layer == 34)
 #ifndef GEMMA_TRANSLATE
     text(prompt_chunk == 1 ? "PASS incremental decode cleanup\n" : equal(failure_point, "envelope-regression") ? "PASS envelope regression cleanup\n" :
         equal(failure_point, "position-regression") ? "PASS position regression cleanup\n" :

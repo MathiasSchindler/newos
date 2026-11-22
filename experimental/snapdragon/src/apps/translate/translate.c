@@ -33,16 +33,8 @@ static int batch_mode, padded_decode, force_decode;
 static int qnn_profile_requested;
 static int verify_decode;
 static int no_stream;
-static int performance_requested, power_active;
-static u32 power_id;
-typedef struct TranslatePerformance {
-    u32 type;
-    u64 (*create)(u32, u32, u32 *);
-    u64 (*destroy)(u32);
-    u64 (*set)(u32, const void *const *);
-    void *memory;
-} TranslatePerformance;
-static const TranslatePerformance *performance;
+static int performance_requested;
+static GemmaPower power;
 static QnnContextHandle selection_context;
 static QnnTensor selection_input, selection_outputs[2];
 static u32 selected_token;
@@ -254,6 +246,7 @@ static int translate_arguments(void) {
              "Output: --quiet suppresses all diagnostics; --no-stream buffers until complete.\n"
              "Shared-weight bundles and partitions are automatic when installed; --bundle or --partitions requires them.\n"
              "W8 uses request-scoped HTP performance votes; --balanced opts out. --performance forces a vote.\n"
+             "Startup: --prefetch-load overlaps verification of one upcoming partition with QNN restore.\n"
              "Diagnostics: --cpu-selection --compile-selection --serial-load --serial-embedding-load.\n"
              "Use --qnn-profile-detailed for per-operation events.\n"
              "Use --batch instead of TEXT for UTF-8 lines on stdin; languages stay fixed.\n"
@@ -288,6 +281,7 @@ static int translate_arguments(void) {
         if (equal(option, "--cpu-selection")) { cpu_selection = 1; continue; }
         if (equal(option, "--compile-selection")) { compile_selection = 1; continue; }
         if (equal(option, "--serial-load")) { serial_bundle_read = 1; continue; }
+        if (equal(option, "--prefetch-load")) { prefetch_bundle_read = 1; continue; }
         if (equal(option, "--serial-embedding-load")) { serial_embedding_read = 1; continue; }
         if (equal(option, "--batch")) { batch_mode = 1; continue; }
         if (equal(option, "--stdin")) { stdin_document = 1; continue; }
@@ -329,6 +323,10 @@ static int translate_arguments(void) {
         if (!SetStdHandle((u32)-12, quiet_sink)) return 0;
     }
     if (!translate_detect_partitions() || (force_decode && padded_decode)) return 0;
+    if (prefetch_bundle_read && (!prompt_partitioned || serial_bundle_read)) {
+        text("--prefetch-load requires partitioned contexts and cannot be combined with --serial-load\n");
+        return 0;
+    }
     if (!force_decode && !padded_decode && maximum_tokens > 1) {
         char path[1100]; join(path, binding_path, ".bundle.context");
         void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
@@ -715,38 +713,14 @@ static void translate_quiet_finish(void) {
 }
 
 static int translate_power_begin(void) {
-    if (performance_requested <= 0) return 1;
-    if (power_active || !performance || performance->create(0, 0, &power_id)) return 0;
-    power_active = 1;
-    struct {
-        u32 option, context_id, set_dcvs, dcvs, mode, set_latency, latency, set_sleep, sleep;
-        u32 set_bus, bus_min, bus_target, bus_max, set_core, core_min, core_target, core_max;
-    } config = {0};
-    _Static_assert(sizeof(config) == 68, "QNN HTP power config ABI");
-    config.option = 1; config.context_id = power_id; config.set_dcvs = 1; config.mode = 0x10;
-    config.set_latency = 1; config.latency = 40; config.set_sleep = 1; config.sleep = 1;
-    config.set_bus = 1; config.bus_min = 0x80; config.bus_target = 0x80; config.bus_max = 0x80;
-    config.set_core = 1; config.core_min = 0x80; config.core_target = 0x80; config.core_max = 0x80;
-    const void *configs[] = {&config, 0};
-    u64 code = performance->set(power_id, configs);
-    status("performance vote", code);
-    return code == 0;
-}
-
-static int translate_power_end(void) {
-    if (!power_active) return 1;
-    u64 code = performance->destroy(power_id);
-    status("performance release", code);
-    if (code) return 0;
-    power_active = 0;
-    return 1;
+    return performance_requested <= 0 || gemma_power_begin(&power);
 }
 
 static int translate_release(const QnnInterfaceV2 *api, void (*rpc_free)(void *)) {
     int ok = !decode_context || !api->context_free(decode_context, 0);
     if (selection_context && api->context_free(selection_context, 0)) ok = 0;
     selection_context = 0;
-    if (!translate_power_end()) ok = 0;
+    if (!gemma_power_end(&power)) ok = 0;
     if (execution_profile && api->profile_free(execution_profile)) ok = 0;
     execution_profile = 0;
     decode_context = 0;
@@ -833,12 +807,7 @@ static int translate_run(const QnnInterfaceV2 *api, QnnBackendHandle backend, Qn
         timing("selection setup us", selection_started);
         PROFILE_END(PROFILE_DECODE_SETUP, selection_setup_started);
     }
-    if (performance_requested > 0) {
-        typedef u64 (*GetInfrastructure)(const TranslatePerformance **);
-        GetInfrastructure get_infrastructure = (GetInfrastructure)api->device_get_infrastructure;
-        if (!get_infrastructure || get_infrastructure(&performance) || !performance || performance->type != 0 ||
-            !performance->create || !performance->destroy || !performance->set) return 0;
-    }
+    if (performance_requested > 0 && !gemma_power_init(&power, api)) return 0;
     if (qnn_profile_requested && (!api->profile_create || !api->profile_free || !api->profile_get_events ||
         !api->profile_get_sub_events || !api->profile_get_event_data || api->profile_create(backend, (u32)qnn_profile_requested, &execution_profile))) return 0;
     PROFILE_START(embedding_started);
@@ -916,7 +885,7 @@ static int translate_run(const QnnInterfaceV2 *api, QnnBackendHandle backend, Qn
     #endif
         if (!translate_power_begin()) return 0;
         int result = translate_document(api, embedding, &header);
-        if (!translate_power_end()) return 0;
+        if (!gemma_power_end(&power)) return 0;
         timing("request us", started);
     #ifdef GEMMA_TRANSLATE_PROFILE
         u64 request_elapsed = profile_clock() - profile_request_started;

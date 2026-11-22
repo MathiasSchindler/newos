@@ -208,6 +208,15 @@ static u32 binary(GemmaBlock *block, const char *name, const char *operation, u3
     return gemma_block_node(block, name, operation, inputs, 2, output, 0, 0);
 }
 
+u32 gemma_block_ffn(GemmaBlock *block, u32 input, const char *output) {
+    u32 shape[] = {block->tokens, 10240};
+    u32 gate = gemma_block_projection(block, input, "mlp.gate_proj.weight", "gate-projection", 2560, 10240);
+    u32 up = gemma_block_projection(block, input, "mlp.up_proj.weight", "up-projection", 2560, 10240);
+    gate = unary(block, "gelu", "Gelu", gate, shape, 2);
+    gate = binary(block, "gated-gelu", "ElementWiseMultiply", gate, up, shape, 2);
+    return gemma_block_projection(block, gate, "mlp.down_proj.weight", output, 10240, 2560);
+}
+
 static QnnParam scalar(const char *name, u32 dtype, u32 value) {
     QnnParam parameter = {0};
     parameter.type = QNN_PARAMTYPE_SCALAR; parameter.name = name;
@@ -274,20 +283,27 @@ static u32 rotary(GemmaBlock *block, const char *name, u32 input, u32 heads, u32
     return gemma_block_node(block, name, "RotaryEmbedding", inputs, 4, output, parameters, 2);
 }
 
-static u32 concat(GemmaBlock *block, const char *name, u32 past, u32 current) {
-    u32 shape[3] = {4, block->cache + block->tokens, 256};
+static u32 concat(GemmaBlock *block, const char *name, u32 past, u32 current, u32 heads, u32 length) {
+    u32 shape[3] = {heads, length, 256};
     u32 inputs[2] = {past, current};
     QnnParam axis = scalar("axis", QNN_DATATYPE_UINT_32, 1);
     u32 output = tensor(block, name, QNN_TENSOR_TYPE_NATIVE, shape, 3);
     return gemma_block_node(block, name, "Concat", inputs, 2, output, &axis, 1);
 }
 
-static u32 expand_heads(GemmaBlock *block, const char *name, u32 input, u32 indices) {
-    u32 shape[3] = {8, block->cache + block->tokens, 256};
+static u32 expand_heads(GemmaBlock *block, const char *name, u32 input, u32 indices, u32 heads, u32 length) {
+    u32 shape[3] = {heads, length, 256};
     u32 inputs[2] = {input, indices};
     QnnParam axis = scalar("axis", QNN_DATATYPE_INT_32, 0);
     u32 output = tensor(block, name, QNN_TENSOR_TYPE_NATIVE, shape, 3);
     return gemma_block_node(block, name, "Gather", inputs, 2, output, &axis, 1);
+}
+
+static u32 rotary_lane_heads(GemmaBlock *block, const char *name, const char *perm_name,
+                             const char *flat_name, u32 input, u32 lanes, u32 heads, const u32 *flat_shape) {
+    const u32 shape[] = {1, lanes, heads, 256}, perm[] = {0, 2, 1, 3};
+    input = transpose(block, name, perm_name, input, shape, perm, 4);
+    return unary(block, flat_name, "Reshape", input, flat_shape, 3);
 }
 
 int gemma_block_build(GemmaBlock *block, const QnnInterfaceV2 *api, QnnContextHandle context,
@@ -297,21 +313,24 @@ int gemma_block_build(GemmaBlock *block, const QnnInterfaceV2 *api, QnnContextHa
 
 int gemma_block_build_shape(GemmaBlock *block, const QnnInterfaceV2 *api, QnnContextHandle context,
                             GemmaBlockHost host, u32 bits, u32 tokens, u32 cache) {
+    u32 lanes = block->independent_lanes ? 2 : 1, steps = block->independent_lanes ? 1 : tokens;
+    u32 length = cache + steps;
     const u32 hidden_shape[2] = {tokens, 2560}, qflat_shape[3] = {tokens, 8, 256};
     const u32 kvflat_shape[3] = {tokens, 4, 256}, qshape[3] = {8, tokens, 256}, kvshape[3] = {4, tokens, 256};
     const u32 q4shape[4] = {1, 8, tokens, 256}, k4shape[4] = {1, 4, tokens, 256};
+    const u32 query_heads[3] = {lanes * 8, steps, 256}, kv_heads[3] = {lanes * 4, steps, 256};
     const u32 perm[3] = {1, 0, 2}, key_perm[3] = {0, 2, 1};
-    const u32 cached_shape[3] = {4, cache, 256}, key_shape[3] = {8, 256, cache + tokens};
-    const u32 scores_shape[3] = {8, tokens, cache + tokens}, attention_shape[2] = {tokens, 2048};
-    const u32 rope_shape[2] = {cache, 128}, position_shape[2] = {1, tokens}, mlp_shape[2] = {tokens, 10240};
-    const u32 indices_shape[1] = {8}, scale_shape[1] = {1};
-    static u32 head_indices[8] = {0, 0, 1, 1, 2, 2, 3, 3};
+    const u32 cached_shape[3] = {lanes * 4, cache, 256}, key_shape[3] = {lanes * 8, 256, length};
+    const u32 scores_shape[3] = {lanes * 8, steps, length}, attention_shape[2] = {tokens, 2048};
+    const u32 rope_shape[2] = {cache, 128}, position_shape[2] = {1, tokens};
+    const u32 indices_shape[1] = {lanes * 8}, scale_shape[1] = {1};
+    static u32 head_indices[] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7};
     static u16 attention_scale = 0x2c00U;
     u32 hidden, position, cosine, sine, mask, past_key, past_value, indices, scale;
-    u32 normalized, query, key, value, scores, attention, projected, residual, gate, up, down;
+    u32 normalized, query, key, value, scores, attention, projected, residual, down;
     block->api = api; block->host = host; block->bits = bits;
     block->tokens = tokens; block->cache = cache;
-    if ((bits != 4 && bits != 8) || !tokens || tokens > 128 ||
+    if ((bits != 4 && bits != 8) || !tokens || tokens > 128 || (block->independent_lanes && tokens != 2) ||
         (cache != 512 && cache != 1024 && cache != 2048)) return 0;
     if (!block->graph) block->error = api->graph_create(context, "gemma_decoder_block", 0, &block->graph);
     if (block->error) { host.status("graphCreate", block->error); return 0; }
@@ -341,37 +360,43 @@ int gemma_block_build_shape(GemmaBlock *block, const QnnInterfaceV2 *api, QnnCon
     key = unary(block, "key-shaped", "Reshape", key, kvflat_shape, 3);
     key = transpose(block, "k-projection", "key-perm", key, kvshape, perm, 3);
     value = gemma_block_projection(block, normalized, "self_attn.v_proj.weight", "value-flat", 2560, 1024);
-    value = unary(block, "value-shaped", "Reshape", value, kvflat_shape, 3);
-    value = transpose(block, "v-projection", "value-perm", value, kvshape, perm, 3);
+    if (block->independent_lanes) value = unary(block, "v-projection", "Reshape", value, kv_heads, 3);
+    else {
+        value = unary(block, "value-shaped", "Reshape", value, kvflat_shape, 3);
+        value = transpose(block, "v-projection", "value-perm", value, kvshape, perm, 3);
+    }
     query = norm(block, "q-rmsnorm", "self_attn.q_norm.weight", "q-axes", query, qshape, 3, 1e-6f, 1);
     key = norm(block, "k-rmsnorm", "self_attn.k_norm.weight", "k-axes", key, kvshape, 3, 1e-6f, 1);
     query = unary(block, "query-4d", "Reshape", query, q4shape, 4);
     key = unary(block, "key-4d", "Reshape", key, k4shape, 4);
     query = rotary(block, "q-rope", query, 8, cosine, sine, position);
     key = rotary(block, "k-rope", key, 4, cosine, sine, position);
-    query = unary(block, "query-3d", "Reshape", query, qshape, 3);
-    key = unary(block, "key-3d", "Reshape", key, kvshape, 3);
-    key = concat(block, "joined-key", past_key, key);
-    value = concat(block, "joined-value", past_value, value);
-    key = expand_heads(block, "expanded-key", key, indices);
-    value = expand_heads(block, "expanded-value", value, indices);
+    if (block->independent_lanes) {
+        // Flatten lane and head together so each attention matrix sees only its own KV history.
+        query = rotary_lane_heads(block, "query-lanes", "query-lane-perm", "query-3d", query, lanes, 8, query_heads);
+        key = rotary_lane_heads(block, "key-lanes", "key-lane-perm", "key-3d", key, lanes, 4, kv_heads);
+    } else {
+        query = unary(block, "query-3d", "Reshape", query, qshape, 3);
+        key = unary(block, "key-3d", "Reshape", key, kvshape, 3);
+    }
+    key = concat(block, "joined-key", past_key, key, lanes * 4, length);
+    value = concat(block, "joined-value", past_value, value, lanes * 4, length);
+    key = expand_heads(block, "expanded-key", key, indices, lanes * 8, length);
+    value = expand_heads(block, "expanded-value", value, indices, lanes * 8, length);
     key = transpose(block, "transposed-key", "attention-key-perm", key, key_shape, key_perm, 3);
     scores = binary(block, "qk-dot", "MatMul", query, key, scores_shape, 3);
     scores = binary(block, "scaled-scores", "ElementWiseMultiply", scores, scale, scores_shape, 3);
     scores = binary(block, "attention-scores", "ElementWiseAdd", scores, mask, scores_shape, 3);
     scores = unary(block, "attention-softmax", "Softmax", scores, scores_shape, 3);
-    attention = binary(block, "attention-heads", "MatMul", scores, value, qshape, 3);
-    attention = transpose(block, "attention-transposed", "attention-perm", attention, qflat_shape, perm, 3);
+    attention = binary(block, "attention-heads", "MatMul", scores, value, query_heads, 3);
+    if (!block->independent_lanes)
+        attention = transpose(block, "attention-transposed", "attention-perm", attention, qflat_shape, perm, 3);
     attention = unary(block, "gqa", "Reshape", attention, attention_shape, 2);
     projected = gemma_block_projection(block, attention, "self_attn.o_proj.weight", "attention-output", 2048, 2560);
     projected = norm(block, "post-attention-norm", "post_attention_layernorm.weight", "post-attention-axes", projected, hidden_shape, 2, 1e-6f, 32);
     residual = binary(block, "attention-residual", "ElementWiseAdd", hidden, projected, hidden_shape, 2);
     normalized = norm(block, "pre-mlp-rmsnorm", "pre_feedforward_layernorm.weight", "pre-mlp-axes", residual, hidden_shape, 2, 9.765625e-10f, 1);
-    gate = gemma_block_projection(block, normalized, "mlp.gate_proj.weight", "gate-projection", 2560, 10240);
-    up = gemma_block_projection(block, normalized, "mlp.up_proj.weight", "up-projection", 2560, 10240);
-    gate = unary(block, "gelu", "Gelu", gate, mlp_shape, 2);
-    gate = binary(block, "gated-gelu", "ElementWiseMultiply", gate, up, mlp_shape, 2);
-    down = gemma_block_projection(block, gate, "mlp.down_proj.weight", "mlp", 10240, 2560);
+    down = gemma_block_ffn(block, normalized, "mlp");
     down = norm(block, "post-mlp-norm", "post_feedforward_layernorm.weight", "post-mlp-axes", down, hidden_shape, 2, 1e-6f, 32);
     (void)binary(block, "output", "ElementWiseAdd", residual, down, hidden_shape, 2);
     return block->error == 0;
@@ -418,6 +443,19 @@ int gemma_block_select(GemmaBlock *block, u32 logits) {
     return block->error == 0;
 }
 
+static u32 project_logits(GemmaBlock *block, u32 input, u32 rows) {
+    const u32 shape[] = {rows, 2560};
+    input = norm(block, "final-rmsnorm", "norm.weight", "final-axes", input,
+                 shape, 2, 9.765625e-10f, 1);
+    block->tokens = rows;
+    return gemma_block_projection(block, input, "embed_tokens.weight", "logits", 2560, 262208);
+}
+
+int gemma_block_decode_logits(GemmaBlock *block) {
+    (void)project_logits(block, block->count - 1, block->tokens);
+    return block->error == 0;
+}
+
 int gemma_block_logits(GemmaBlock *block) {
     u32 input = block->count - 1, last, selected, logits;
     const u32 index_shape[1] = {1}, hidden_shape[2] = {1, 2560};
@@ -431,10 +469,7 @@ int gemma_block_logits(GemmaBlock *block) {
     selected = tensor(block, "last-hidden", QNN_TENSOR_TYPE_NATIVE, hidden_shape, 2);
     inputs[0] = input; inputs[1] = last;
     gemma_block_node(block, "last-hidden", "Gather", inputs, 2, selected, &axis, 1);
-    selected = norm(block, "final-rmsnorm", "norm.weight", "final-axes", selected,
-                      hidden_shape, 2, 9.765625e-10f, 1);
-    block->tokens = 1;
-    logits = gemma_block_projection(block, selected, "embed_tokens.weight", "logits", 2560, 262208);
+    logits = project_logits(block, selected, 1);
     (void)logits;
 #ifdef GEMMA_NPU_SELECTION
     return gemma_block_select(block, logits);

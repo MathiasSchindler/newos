@@ -190,11 +190,7 @@ The next opportunities, in priority order:
 1. Use the existing resident GUI or `--batch` for repeated work. This amortizes
    context loading, embedding loading and teardown; the representative resident
    request remains about 3.5 s instead of a roughly 10 s fresh process.
-2. Try bounded read/hash prefetch of the next partition during the current
-   partition's QNN context creation. Keep QNN calls serial and verify each
-   payload before restore. This targets the roughly 2 s read/hash component,
-   but increases peak RAM by a serialized partition on a 16 GiB machine and
-   must be benchmarked for memory pressure. It is not implemented yet.
+2. For fresh CLI processes, try the opt-in verified context prefetch below.
 3. Benchmark feed-forward projection layout/fusion changes at block level,
    then the output head. Preserve numerical parity before rebuilding contexts.
    These dominate decode; prior full-model FullyConnected construction stalled,
@@ -218,6 +214,43 @@ invalid handle and short-read tests. Native tokenizer/numerical/document tests,
 1,200 prompt and 30 bundle corruptions, decode parity and no-CRT audits passed.
 Previous main/package binaries and manifest are retained in
 `data/w8-load-before-20260921-143145/`. Model assets were unchanged.
+
+### Verified Context Prefetch (2026-11-22)
+
+`--prefetch-load` overlaps one upcoming partition's read and SHA-256 with
+QNN restore of the current partition. Only the calling thread restores QNN
+contexts. The worker must finish, and the full envelope and digest must pass,
+before its payload is handed to QNN. The loader skips prefetch, not
+verification, if the next payload exceeds 2 GiB or available physical memory
+or commitment cannot fit it while leaving 2 GiB of headroom.
+
+Four alternating release pairs on the Surface ran the same short German
+request from a fresh CLI process using the existing W8 contexts. Filesystem
+cache was not flushed. All eight matched text and token IDs exactly.
+
+| Median | Normal load | `--prefetch-load` |
+| --- | ---: | ---: |
+| First output from launch | 5.763 s | 4.531 s |
+| Whole process | 7.683 s | 6.378 s |
+| Process CPU | 6.633 CPU-s | 6.594 CPU-s |
+| Peak working set through first output | 5.388 GiB | 5.388 GiB |
+| Peak process commitment through first output | 1.574 GiB | 2.632 GiB |
+
+A separate four-pair instrumented campaign measured **4.525 → 3.359 s**
+for the complete restore phase. The roughly 1.1 GiB peak commitment
+increase is why this remains opt-in; unchanged release CPU time does not
+mean CPU work was eliminated. This does not change resident decode speed,
+context size, NPU placement, or the runtime package. No default, installed
+binary or GUI behavior is changed. `--prefetch-load` requires partitioned
+contexts and cannot be combined with `--serial-load`.
+
+Truncating a copied envelope fails validation; a payload altered after the
+header causes SHA-256 rejection before that partition reaches QNN. Decode
+parity with the original contexts still passes after the negative tests.
+Use `test-translate.py --prefetch-benchmark --binary ... --bindings ...
+--tokenizer ... --partitions --report ...` to repeat the release or
+instrumented comparison; the harness reports first output, wall and CPU
+time, memory peaks and exact token parity.
 
 ### Resident Document Profile (2026-09-21)
 
@@ -323,6 +356,184 @@ Evidence: `data/w8-document-profile/summary.json`, four raw run reports and four
 engine-counter JSONL files. Profile-only request/piece instrumentation passes
 the strict ARM64/no-CRT build. Release timing and cross-run token parity protect
 against mistaking profiling overhead or changed translation output for speed.
+
+### W8 Feed-Forward Batching (2026-11-22)
+
+An isolated block runner uses the production row-major W8/FP16 gate, up,
+GELU, multiply and down operators with the shipped request-scoped HTP power
+vote. Only the feed-forward result is read back. It feeds real pre-MLP
+activations from the frozen layer 0 and layer 5 fixtures. Four serial
+one-row calls, two two-row calls and one four-row call process the same four
+rows in every comparison. The runner cycles through all six execution orders,
+warms each width, and checks that all results are finite, that different rows
+produce distinct serial results, and that both wider outputs are bit-identical
+to their corresponding serial outputs.
+
+On the X1E80100 with QAIRT 2.50.0.260828, AC power and Windows Balanced, the
+harness ran three fresh processes per layer with 36 timed groups per process.
+Times below are warm host-observed graph-call times per four rows, excluding
+graph construction, output verification and teardown.
+
+| Layer | Four one-row calls median / p95 | Two two-row calls median / p95 | One four-row call median / p95 |
+| --- | ---: | ---: | ---: |
+| 0 | 19.445 / 26.337 ms | 9.350 / 15.864 ms | 4.714 / 8.479 ms |
+| 5 | 19.895 / 28.679 ms | 9.635 / 15.214 ms | 4.735 / 8.899 ms |
+
+Four-row calls delivered **4.1–4.2×** the median serial FFN throughput, with
+zero differences across 1,290,240 FP16 comparisons per layer and wider mode,
+including warmups. This does not identify the lowered kernels, measure HMX
+occupancy or CPU time, or establish end-to-end translation speedup. It does
+not exercise attention, independent KV state, the vocabulary head or unequal
+sequence lengths. The full-layer and vocabulary-head follow-up below exercises
+the first three of those boundaries. The shipped model, executable and contexts
+were not replaced.
+
+To reproduce, stage the five pinned QNN build/runtime files listed above in an
+isolated directory and run from the repository root:
+
+```powershell
+$candidate = 'experimental\snapdragon\build\gemma-ffn-benchmark'
+.\experimental\snapdragon\tools\translate\build-gemma.ps1 -BuildDir $candidate -RowMajorProjections -PrepareFfnBenchmark
+python -B .\experimental\snapdragon\tools\translate\test-translate.py --ffn-benchmark "$candidate\gemma-block\test-gemma-block.exe"
+```
+
+The harness bounds each process to 120 seconds and saves raw output, samples
+and median/p95 to `gemma-block/ffn-benchmark.json`. Use `--report` with a new
+path for subsequent runs; existing evidence is never overwritten.
+
+### W8 Independent Decode Lanes (2026-11-22)
+
+The diagnostic runner compares two one-token calls to one two-lane call.
+Projections share their W8 weights across rows. Attention keeps each lane's
+heads, 512-slot KV buffers, mask, and rotary position distinct. The probe uses
+the existing request-scoped HTP vote and RPC-mapped KV buffers for both modes.
+Layer 0 (local) and layer 5 (global) use frozen layer inputs; histories start
+at positions 32 and 113 and are seeded from fixture KV values. Each lane
+appends its own new key/value and advances once before timed replay.
+
+The tail slice runs layer 33, final RMSNorm, and all **262,208** vocabulary
+logits per lane in one QNN graph. It uses pinned prompt fixture data to
+exercise the geometry, not a captured W8 final-partition input. The harness
+reads back all logits for exact comparison; it does not time NPU token
+selection or implement a document scheduler.
+
+| Workload | Two serial calls median / p95 | One paired call median / p95 | Median throughput |
+| --- | ---: | ---: | ---: |
+| Layer 0 | 15.359 / 22.921 ms | 7.958 / 12.710 ms | 1.93x |
+| Layer 5 | 15.969 / 23.242 ms | 7.975 / 11.743 ms | 2.00x |
+| Layer 33 and full vocabulary head | 65.852 / 74.369 ms | 33.233 / 38.435 ms | 1.98x |
+
+Each row pools 108 warm pairs from three fresh processes on the same Surface.
+All hidden and current KV values match bit-for-bit before and after carry;
+the tail additionally matches **67,649,664 logits** across the three runs.
+Separate controls overwrite visible K and V for each lane in turn and require
+that only that lane's hidden output changes. Overwriting a masked slot must
+change neither lane. Restoring the cache restores the exact output, and the
+mapped-buffer guards remain intact.
+
+These are host-observed graph-call times, not accelerator occupancy or
+end-to-end translation throughput. Process CPU snapshots were too coarse and
+variable to establish a CPU saving in this microbenchmark. The full-partition
+follow-up below still does not establish resident document scheduling or
+time to first text.
+
+After building the block runner in an isolated directory as above:
+
+```powershell
+$runner = "$candidate\gemma-block\test-gemma-block.exe"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experimental\snapdragon\tools\translate\test-gemma-block.ps1 -Binary $runner -PrepareOnly -PromptBucket 512 -Bits 8 -LaneTail -FixtureDir experimental\snapdragon\models\translategemma-4b-stage7
+python -B .\experimental\snapdragon\tools\translate\test-translate.py --lane-benchmark $runner
+python -B .\experimental\snapdragon\tools\translate\test-translate.py --lane-tail-benchmark $runner
+```
+
+The separate tail binding does not overwrite the normal prompt binding. The
+harness preserves the raw output, warm samples and process CPU snapshots in
+`lane-benchmark.json` and `lane-tail-benchmark.json` beside the block runner.
+
+### W8 Full Final Partition (2026-11-22)
+
+The diagnostic runs the full layers **24–33**, final RMSNorm and the
+262,208-logit W8 head as one QNN graph. Width one uses the normal decode
+graph builder and two serial calls; width two uses independent per-lane
+KV state and one call. The two graph widths build and run in separate
+processes to bound construction memory. Both use the pinned W8 weights,
+the same Stage 7 fixture-derived input and histories, 512-slot caches
+and the same request-scoped HTP vote. These are deterministic probe
+inputs, not a capture at the W8 partition boundary of a real document.
+
+| Same two output rows | Median | p95 |
+| --- | ---: | ---: |
+| Two serial calls | 158.019 ms | 166.707 ms |
+| One paired call | 98.534 ms | 105.335 ms |
+
+Two alternating comparisons on AC and Windows Balanced contributed
+72 timed groups per width. The paired graph achieved **1.60x throughput**,
+37.6% less median time for two rows, but took about 25% longer than the
+average time per single-row call in a serial pair. Graph construction,
+token selection, transfers between partitions, prefill and scheduling
+are excluded. CPU snapshots had 15.625-ms granularity and varied enough
+that these runs do not demonstrate a CPU saving. Host timings do not
+measure HMX occupancy.
+
+For both lanes at both steps, the SHA-256 digest covers current keys and
+values from **every** layer and every final FP16 logit: 1,130,752 values
+per graph width across the four compared outputs. All digests match
+exactly across both widths and both comparisons. The paired graph passes
+independent K/V mutation and restoration controls. Both widths pass
+cache carry, finite-output, warm replay and mapped-buffer guard checks.
+
+The timing favors a scheduler that uses width one for the first piece
+and whenever only one piece is active, and width two for overlapping
+decode. A simple replay of the archived 237 decode steps, keeping the first
+piece serial and pairing later adjacent pieces, predicts **18.73 → 13.49 s**
+for final-partition graph calls alone; it omits prefill, lane transitions
+and the other partitions and is not a real document timing. The next gate
+is a resident runtime with the other two paired partitions, then exact
+token/document-order checks and measurements of completion, first text
+and CPU-seconds on unequal-length pieces. No deployed context was replaced.
+
+Reproduce with the same isolated row-major block runner:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experimental\snapdragon\tools\translate\test-gemma-block.ps1 -Binary $runner -PrepareOnly -PromptBucket 512 -Bits 8 -LanePartition -FixtureDir experimental\snapdragon\models\translategemma-4b-stage7
+python -B .\experimental\snapdragon\tools\translate\test-translate.py --partition-benchmark $runner
+```
+
+Each child is bounded to 240 seconds. `partition-benchmark.json` next to
+the runner retains raw logs, per-call samples, digests and host CPU snapshots.
+
+### Shared-Weight Paired Context (2026-11-22)
+
+The final partition can be compiled with the 128-row prefill, one-row
+serial decode, and two-lane decode graphs in one QNN shared-weight
+context. The native size query reports **1,637,707,776 bytes** for all
+three graphs versus **1,631,838,208 bytes** for the deployed two-graph
+payload: **5.60 MiB (+0.36%)** more, not a second copy of the weights.
+The diagnostic does not install a bundle or change the production format.
+
+QNN logged an NSP weight-buffer mapping error during compilation, even
+though `graphFinalize` returned success. After serializing the context,
+freeing the builder context and restoring it from the binary, all three
+graphs could be retrieved. The paired graph then executed and matched all
+four standalone serial digests, passed KV isolation and carry, and took
+**97.97 ms median** per two rows (36 samples). Only the paired graph was
+executed after this restore. This does not establish stable construction,
+co-residency with the other model partitions, or document speed.
+
+Run the same isolated runner and partition binding with
+`benchmark-partition-sharing` in a child process bounded to 360 seconds.
+Check the serialize/restore statuses, require an executable paired
+graph, and compare its output digests against the standalone
+`partition-benchmark.json` serial run. Size and a successful graph
+finalization alone are not execution evidence.
+
+The next test is restore and execution of all three partitions together.
+For startup, a separate opportunity is to benchmark read-only,
+file-backed staging in place of the extra committed buffer, without
+skipping the full SHA-256 check or changing when QNN consumes the bytes.
+The separate CPU embedding artifact is a smaller target: removing its
+read requires proving that an exact embedding lookup can reuse the
+tied, quantized weights already loaded for the NPU vocabulary head.
 
 ### Decode Tuning Experiments (2026-09-21)
 
