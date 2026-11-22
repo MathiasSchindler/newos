@@ -56,6 +56,25 @@ def read_png(path):
 
 
 class ImageTests(unittest.TestCase):
+    def test_context_digests_distinguish_resident_and_streaming_checks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            part = build / "part0"
+            part.mkdir()
+            binary = part / "model.qnnctx"
+            model = part / "model.json"
+            payload = b"context file"
+            digest = hashlib.sha256(payload)
+            model.write_text(json.dumps(dict(IMAGE.partition_identity(0, 16, {}, 4), sha256=digest.hexdigest())))
+            self.assertEqual(IMAGE.context_digests(build, 16, {}, 4, 1, False), digest.digest())
+            binary.write_bytes(payload)
+            self.assertEqual(IMAGE.context_digests(build, 16, {}, 4, 1, True), b"")
+            binary.write_bytes(payload + b"x")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                IMAGE.context_digests(build, 16, {}, 4, 1, True)
+            with self.assertRaisesRegex(ValueError, "certificate"):
+                IMAGE.context_digests(build, 32, {}, 4, 1, False)
+
     def test_native_session_transfers_two_responses_and_keeps_logs_separate(self):
         child = ("import sys\n"
                  "for i in range(2):\n"
@@ -195,7 +214,7 @@ def benchmark_layouts(builds, data, runtime, report):
     layouts = {}
     for layout, build in zip((4, 8), builds, strict=True):
         exe, conditioning, _, _ = IMAGE.prepare_native(data, prompt, side, build, runtime, layout, 8 // layout)
-        layouts[layout] = (exe, struct.pack("<4sI", b"QIR1", side * side) + conditioning + noise)
+        layouts[layout] = (exe, struct.pack("<4sI", b"QIR2", side * side) + conditioning + noise)
     samples, activations = {4: [], 8: []}, {}
     for trial, layout in enumerate((4, 8, 8, 4), 1):
         exe, payload = layouts[layout]

@@ -429,3 +429,56 @@ the default. The eight-layer context was roughly twice the size of a
 four-layer context, and the full 32-layer eight-layer layout was not
 benchmarked. Warm full-model denoising processed a logical W8 payload
 at about **4.55 GB/s**; this is not an on-chip memory-traffic counter.
+
+### Verify context buffers during restore
+
+The resident runner now reads each context once, hashes its header and
+payload using the shared ARMv8 SHA-256 implementation, and passes the
+same verified payload buffer to QNN. Python still validates the model,
+shape and runtime receipts. A SHA-256 mismatch stops the load before
+that partition reaches QNN. Streaming retains its initial Python
+verification pass rather than rehashing every partition on every step.
+Rebuild the denoiser runner with `--compile` to use this protocol;
+the existing compiled context files do not need to be regenerated.
+
+For seed `20261123`, the time to first PNG fell from **81.80 s to
+62.01 s**, with byte-identical latent and PNG. Verification took
+**3.59 s** inside the loader, down from **25.04 s** in Python.
+Total read, verify, restore and bind took **14.59 s**. The second image
+took **12.63 s**, and the first-image denoising loop still took
+**33.31 s**. Eight-way Python hashing took about **3.00 s** in an
+isolated cached-file test but used **23.47 CPU-seconds** and would
+still require a separate read for QNN; the fused native loader avoids
+the extra pass. The fused resident load as a whole used **9.56
+native-process CPU-seconds**.
+
+`--profile-first-step` records QNN timing events for the first denoising
+step of each resident image. In the diagnostic run, accelerator time was
+**189–190 ms** across all eight partitions, but host RPC time for
+partitions 1, 4 and 7 was **1.47 s**, **0.80 s** and **0.47 s** in the
+first step. A denoiser-only run (without a VAE process) also stayed
+slow on its second request. This places the extra time on the host/RPC
+side rather than in the model's NPU compute. Do not use profiling mode
+for ordinary throughput measurements.
+
+### Experimental VAE pulse after the first step
+
+Restoring the VAE early, or executing it before the first denoising
+step, did not clear the stalls. In the verified configuration, finishing
+one real denoising step, releasing its vote, and executing a zero-latent
+VAE call before resuming cleared them for the remaining seven steps.
+The priming image is discarded; the real sampler keeps its latent,
+prefix, and eight-step schedule. No graphs execute concurrently.
+
+Add `--vae-prime` to a 256-square, four-layer resident run with
+`--vae-build` to try this. It uses one slot in the VAE session, so a
+primed batch can contain at most 15 actual images. The option remains
+off by default because the behavior depends on the measured QNN/Windows
+transport and is not verified at other sizes or on other systems.
+
+With `--vae-prime`, the same first PNG took **42.59 s**, down from
+**62.01 s** with fused verification alone, and **81.80 s** before both
+changes. Step one took **3.88 s**, the pause cost **3.77 s**, and steps
+two through eight took **1.53 s each**. The second PNG took **12.61 s**.
+Both latents and PNGs exactly matched independent non-primed outputs for
+their respective seeds.

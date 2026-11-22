@@ -166,30 +166,41 @@ def compile_model(data, build, side, runtime, wait_seconds=0, layers_per_part=4,
     print(f"PASS {selected} native {layers_per_part}-layer partitions built", flush=True)
 
 
-def prepare_native(data, prompt, side, build, runtime, layers_per_part, group_limit=None):
+def context_digests(build, side, sdk, layers_per_part, groups, preverify):
+    digests = bytearray()
+    for part in range(groups):
+        directory = build / f"part{part}"
+        meta = json.loads((directory / "model.json").read_text(encoding="utf-8"))
+        digest = meta.get("sha256") if isinstance(meta, dict) else None
+        if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                or meta != dict(partition_identity(part, side, sdk, layers_per_part), sha256=digest)):
+            raise ValueError(f"Partition {part} certificate does not match model, shape or runtime")
+        if preverify and NATIVE.checksum(directory / "model.qnnctx") != digest:
+            raise ValueError(f"Partition {part} SHA-256 did not match its certificate")
+        if not preverify:
+            digests.extend(bytes.fromhex(digest))
+    return bytes(digests)
+
+
+def prepare_native(data, prompt, side, build, runtime, layers_per_part, group_limit=None, *, preverify=False):
     timings = {}
     started = time.perf_counter()
     sdk = stage_runtime(build, runtime)
     timings["runtime_staging_verify"] = time.perf_counter() - started
-    exe = (build / "image-native.exe")
+    exe = build / "image-native.exe"
     if not exe.is_file():
         raise FileNotFoundError("Run --compile before native generation")
     started = time.perf_counter()
-    for part in range(LAYERS // layers_per_part if group_limit is None else group_limit):
-        directory = build / f"part{part}"
-        meta = json.loads((directory / "model.json").read_text(encoding="utf-8"))
-        expected = dict(partition_identity(part, side, sdk, layers_per_part),
-                        sha256=NATIVE.checksum(directory / "model.qnnctx"))
-        if meta != expected:
-            raise ValueError(f"Partition {part} certificate does not match model, shape or runtime")
-    timings["denoiser_context_verify"] = time.perf_counter() - started
+    groups = LAYERS // layers_per_part if group_limit is None else group_limit
+    digests = context_digests(build, side, sdk, layers_per_part, groups, preverify)
+    timings["denoiser_context_verify" if preverify else "denoiser_receipts"] = time.perf_counter() - started
     started = time.perf_counter()
     _, _, modulation, final_gain = boundary(data, schedule(data))
     timings["timestep_conditioning"] = time.perf_counter() - started
     started = time.perf_counter()
     prefix, digest = REF.project_prompt(data, prompt)
     timings["prompt_projection"] = time.perf_counter() - started
-    return exe, b"".join(half_bytes(value) for value in (prefix, modulation, final_gain)), digest, timings
+    return exe, digests + b"".join(half_bytes(value) for value in (prefix, modulation, final_gain)), digest, timings
 
 
 def half_bytes(values):
@@ -317,6 +328,15 @@ def save_image(output, latent, pixels, seed, digest, denoiser, vae, timings, **d
     print(f"Generated {output}", flush=True)
 
 
+def request_vae(runner, latent, config, header=b""):
+    side = latent.shape[0]
+    packed = header + NATIVE_VAE.pack_latent(latent, config)
+    raw, text = runner.request(packed, 2 * (side * 16) ** 2 * 4)
+    if text.count("PASS native HTP VAE\n") != 1 or text.count("Execute VAE graph: 0\n") != 1:
+        raise RuntimeError(f"Incomplete HTP VAE request; see {runner.log}")
+    return NATIVE_VAE.unpack_pixels(raw, side), text
+
+
 def generate_native(args, build, seeds, outputs, vae_build):
     started = time.perf_counter()
     cpu_started = time.process_time()
@@ -326,18 +346,26 @@ def generate_native(args, build, seeds, outputs, vae_build):
         config = json.loads((args.data / NATIVE_VAE.CONFIG).read_text(encoding="utf-8"))
         vae_verify_seconds = time.perf_counter() - started
     side, layout = args.side, args.layers_per_partition
-    exe, conditioning, digest, phases = prepare_native(args.data, args.prompt, side, build, args.runtime, layout)
+    exe, conditioning, digest, phases = prepare_native(args.data, args.prompt, side, build, args.runtime, layout,
+                                                       preverify=args.stream)
     phases["vae_verify"] = vae_verify_seconds
     count = len(outputs)
     session_path = outputs[0].with_suffix(".session.json")
     denoise_log = outputs[0].with_suffix(".session.npu.log")
     vae_log = outputs[0].with_suffix(".session.vae.log")
     native_header = (struct.pack("<4sI", b"QIR1", side * side) if args.stream
-                     else struct.pack("<4sII", b"QIS1", side * side, count))
-    vae_header = struct.pack("<4sII", b"QVB1", side, count)
+                     else struct.pack("<4sII", b"QIS2", side * side, count))
+    vae_header = struct.pack("<4sII", b"QVB1", side, count + int(args.vae_prime))
     image_seconds = []
-    mode = "--stream" if args.stream else "--session"
+    mode = ("--stream" if args.stream else "--session-profile" if args.profile_first_step
+            else "--session-vae-prime" if args.vae_prime else "--session")
     with ExitStack() as stack:
+        def start_vae():
+            launch = time.perf_counter()
+            runner = NativeSession(stack, (vae_build / NATIVE_VAE.EXE,), vae_build, vae_log)
+            phases["vae_launch"] = time.perf_counter() - launch
+            return runner
+
         launch = time.perf_counter()
         denoise = NativeSession(stack, (exe, mode), build, denoise_log)
         phases["denoiser_launch"] = time.perf_counter() - launch
@@ -348,7 +376,19 @@ def generate_native(args, build, seeds, outputs, vae_build):
             request_start = time.perf_counter()
             noise = np.random.default_rng(seed).standard_normal((side * side, 64), dtype="float32")
             payload = (native_header + conditioning if i == 0 else b"") + half_bytes(noise)
+            prefix_log = ""
+            if args.vae_prime and i == 0:
+                marker, prefix_log = denoise.request(payload, 4)
+                if marker != b"STEP":
+                    raise RuntimeError(f"Missing denoiser VAE prime handshake; see {denoise_log}")
+                prime_start = time.perf_counter()
+                vae_runner = start_vae()
+                # Release the first denoiser vote, run a real HTP VAE call, then resume the same latent.
+                request_vae(vae_runner, np.zeros((side, side, 64), dtype="<f2"), config, vae_header)
+                timings["vae_prime_request"] = time.perf_counter() - prime_start
+                payload = b"GO!!"
             raw, text = denoise.request(payload, side * side * 64 * 2, eof=args.stream)
+            text = prefix_log + text
             timings["denoise_request"] = time.perf_counter() - request_start
             _, _, log, image_vae_log = output_paths(output)
             with log.open("x", encoding="utf-8", newline="\n") as file:
@@ -361,6 +401,9 @@ def generate_native(args, build, seeds, outputs, vae_build):
                 "denoiser_device_open": "Denoiser device open us", "denoiser_restore_bind": "Resident load us",
                 "denoiser_rpc_arena": "Denoiser RPC arena us", "denoiser_power_setup": "Denoiser power setup us",
                 "denoiser_context_read": "Denoiser context read us", "denoiser_qnn_hydrate": "Denoiser QNN hydrate us",
+                "denoiser_context_verify": "Denoiser context SHA-256 us",
+                "denoiser_context_load_host_cpu": "Denoiser context load host CPU us",
+                "denoiser_vae_prime_pause": "Denoiser VAE prime pause us",
                 "denoiser_tensor_bind": "Denoiser tensor bind us",
                 "denoiser_prefix": "Full 32-layer NPU prefix us", "denoising": "Eight NPU steps us",
                 "denoising_host_cpu": "Eight steps host CPU us"}))
@@ -372,20 +415,16 @@ def generate_native(args, build, seeds, outputs, vae_build):
                 raise ValueError(f"Nonfinite final latent; see {log}")
             request_start = time.perf_counter()
             if vae_build:
+                header = b""
                 if vae_runner is None:
-                    launch = time.perf_counter()
-                    vae_runner = NativeSession(stack, (vae_build / NATIVE_VAE.EXE,), vae_build, vae_log)
-                    phases["vae_launch"] = time.perf_counter() - launch
-                packed = (vae_header if i == 0 else b"") + NATIVE_VAE.pack_latent(latent, config)
-                raw, text = vae_runner.request(packed, 2 * (side * 16) ** 2 * 4)
+                    vae_runner = start_vae()
+                    header = vae_header
+                pixels, text = request_vae(vae_runner, latent, config, header)
                 with image_vae_log.open("x", encoding="utf-8", newline="\n") as file:
                     file.write(text)
-                if text.count("PASS native HTP VAE\n") != 1 or text.count("Execute VAE graph: 0\n") != 1:
-                    raise RuntimeError(f"Incomplete HTP VAE request; see {image_vae_log}")
                 timings.update(timings_from_log(text, {
                     "vae_device_open": "VAE device open us", "vae_restore_bind": "VAE restore and bind us",
                     "vae_htp": "VAE HTP run us", "vae_host_cpu": "VAE HTP runs host CPU us"}))
-                pixels = NATIVE_VAE.unpack_pixels(raw, side)
             else:
                 pixels = VAE.Decoder(args.data).decode(latent)
             timings["vae_request"] = time.perf_counter() - request_start
@@ -404,7 +443,7 @@ def generate_native(args, build, seeds, outputs, vae_build):
             phases.update(timings_from_log(text, {"vae_teardown": "VAE teardown us"}))
         phases["shutdown_wall"] = time.perf_counter() - shutdown
     with session_path.open("x", encoding="utf-8") as file:
-        json.dump(dict(phases_seconds=phases, images_seconds=image_seconds,
+        json.dump(dict(phases_seconds=phases, images_seconds=image_seconds, vae_prime=args.vae_prime,
                        python_cpu_seconds=time.process_time() - cpu_started,
                        total_seconds=time.perf_counter() - started), file, indent=2)
         file.write("\n")
@@ -426,17 +465,23 @@ def main():
     parser.add_argument("--layers-per-partition", type=int, choices=(4, 8), default=4)
     parser.add_argument("--wait-for-assets", type=int, default=0, help="Maximum seconds to wait for already running downloads")
     parser.add_argument("--stream", action="store_true", help="Prefer lower resident NPU memory over speed")
+    parser.add_argument("--profile-first-step", action="store_true", help="Capture QNN events for the first step (resident only)")
+    parser.add_argument("--vae-prime", action="store_true", help="Experimentally prime HTP after step one (256px resident VAE)")
     args = parser.parse_args()
     layout = "" if args.layers_per_partition == 4 else "-8layer"
     build = (args.build or args.data / f"image-native-{args.side}{layout}").resolve()
     if args.compile:
-        if args.output or args.seed or args.cpu_reference or args.stream or args.vae_build or not 0 <= args.wait_for_assets <= 1800:
+        if (args.output or args.seed or args.cpu_reference or args.stream or args.vae_build or args.profile_first_step
+                or args.vae_prime
+                or not 0 <= args.wait_for_assets <= 1800):
             parser.error("--compile only builds the denoiser; do not pass generation options")
         compile_model(args.data.resolve(), build, args.side, args.runtime.resolve(), args.wait_for_assets,
                       args.layers_per_partition, args.first_eight)
         return
     if args.first_eight:
         parser.error("--first-eight requires --compile")
+    if args.profile_first_step and (args.stream or args.cpu_reference):
+        parser.error("--profile-first-step requires resident NPU denoising")
     if not args.output or args.wait_for_assets or (args.cpu_reference and (args.stream or args.vae_build)):
         parser.error("Generation requires --output; --stream and --vae-build apply only to native inference")
     seeds = args.seed or [20261122]
@@ -445,6 +490,9 @@ def main():
         parser.error(f"Provide one nonnegative seed per output (maximum {MAX_IMAGES})")
     if len(outputs) > 1 and (args.cpu_reference or args.stream or not args.vae_build):
         parser.error("Multiple images require resident denoising and --vae-build")
+    if args.vae_prime and (args.side != 16 or args.layers_per_partition != 4 or not args.vae_build
+                           or args.stream or args.profile_first_step or len(outputs) == MAX_IMAGES):
+        parser.error("--vae-prime requires 256px, four-layer resident denoising, --vae-build, and at most 15 outputs")
     reserved = [p for out in outputs for p in (out, *output_paths(out))]
     if not args.cpu_reference:
         reserved.extend(outputs[0].with_suffix(suffix) for suffix in (".session.json", ".session.npu.log", ".session.vae.log"))

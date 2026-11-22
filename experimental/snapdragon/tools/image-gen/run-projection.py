@@ -125,12 +125,15 @@ def build_native(build, name, source, defines=()):
     subprocess.run([str(clang), target, "-c", str(REPO / "src/arch/aarch64/windows/chkstk.S"), "-o", str(stack)],
                    check=True, timeout=30)
     binary = build / f"{name}.exe"
+    shared = ["-I" + str(REPO / "src/shared"), "-march=armv8-a+crypto",
+              "-DNEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA=1", str(REPO / "src/shared/crypto/sha256.c")] \
+        if source == "image_runtime.c" else []
     subprocess.run([str(clang), target, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2",
                     "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
                     "-fno-asynchronous-unwind-tables", "-nostdlib", "-fuse-ld=lld",
                     "-Wl,-e,mainCRTStartup", "-Wl,--no-insert-timestamp", "-I" + str(ROOT / "src/shared"),
                     *("-D" + define for define in defines),
-                    str(ROOT / "src/tools/image-gen" / source), str(stack),
+                    str(ROOT / "src/tools/image-gen" / source), *shared, str(stack),
                     str(build / "libkernel32.a"), "-o", str(binary)], check=True, timeout=60)
     audit = subprocess.run([str(clang.with_name("llvm-readobj.exe")), "--file-headers", "--coff-imports", str(binary)],
                            capture_output=True, text=True, check=True, timeout=30).stdout
