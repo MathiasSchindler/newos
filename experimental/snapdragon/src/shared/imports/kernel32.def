@@ -2,6 +2,13 @@ LIBRARY KERNEL32.dll
 EXPORTS
     CreateDirectoryW
     CreateProcessW
+    CreateJobObjectW
+    AssignProcessToJobObject
+    SetInformationJobObject
+    TerminateJobObject
+    ResumeThread
+    CopyFileW
+    GetModuleHandleW
     CreatePipe
     SetHandleInformation
     GetCurrentProcessId
@@ -16,6 +23,7 @@ EXPORTS
     CreateFileA
     CreateFileW
     GetFileSizeEx
+    GetFileAttributesW
     ExitProcess
     FreeLibrary
     GetCommandLineA

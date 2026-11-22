@@ -363,6 +363,7 @@ static int synthesize_one(ProbeDevice *d, RpcMemory *rpc, int stream, int prefix
             char ready[] = "STEP";
             if (!status("Pause denoiser performance vote", power->destroy(power_id))) return 0;
             if (!transfer(GetStdHandle((u32)-11), ready, 4, 1) ||
+                (vae_prime == 2 && !transfer(GetStdHandle((u32)-11), latent, bytes, 1)) ||
                 !probe_read(&go, sizeof(go)) || go != 0x21214f47U) {
                 text("Invalid VAE prime handshake\n"); return 0;
             }
@@ -410,7 +411,7 @@ static int synthesize(ProbeDevice *d, RpcMemory *rpc, int stream, int session, u
         if (!probe_read(latent, bytes) || (!session && !probe_input_end())) {
             text("Invalid image noise input\n"); return 0;
         }
-        if (!synthesize_one(d, rpc, stream, request == 0, profile_first_step, vae_prime && request == 0)) return 0;
+        if (!synthesize_one(d, rpc, stream, request == 0, profile_first_step, request == 0 ? vae_prime : 0)) return 0;
         text("PASS eight NPU steps, 32 image layers\n");
         if (!transfer(GetStdHandle((u32)-11), latent, bytes, 1)) {
             text("Cannot send final image latent\n"); return 0;
@@ -465,7 +466,7 @@ void mainCRTStartup(void) {
     while (*args && (quote || *args != ' ')) { if (*args == '"') quote = !quote; ++args; }
     while (*args == ' ') ++args;
     int profile = same(args, "--session-profile");
-    int prime = same(args, "--session-vae-prime");
+    int prime = same(args, "--session-preview") ? 2 : same(args, "--session-vae-prime");
     int compile = same(args, "--compile"), stream = same(args, "--stream");
     int session = prime || profile || same(args, "--session");
     int benchmark = same(args, "--benchmark-first-eight");

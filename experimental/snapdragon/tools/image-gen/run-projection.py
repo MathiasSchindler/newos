@@ -117,28 +117,39 @@ def build_native(build, name, source, defines=()):
     clang = Path(shutil.which("clang") or "")
     if not clang.is_file():
         raise FileNotFoundError("clang")
-    subprocess.run([str(clang.with_name("llvm-dlltool.exe")), "-m", "arm64", "-d",
-                    str(ROOT / "src/shared/imports/kernel32.def"), "-l", str(build / "libkernel32.a")],
-                   check=True, timeout=30)
+    gui = source == "image_gui.c"
+    imports = ("kernel32", "user32", "gdi32", "comdlg32") if gui else ("kernel32",)
+    libraries = []
+    for library in imports:
+        path = build / f"lib{library}.a"
+        subprocess.run([str(clang.with_name("llvm-dlltool.exe")), "-m", "arm64", "-d",
+                        str(ROOT / f"src/shared/imports/{library}.def"), "-l", str(path)], check=True, timeout=30)
+        libraries.append(str(path))
     target = "--target=aarch64-w64-windows-gnu"
     stack = build / "chkstk.obj"
     subprocess.run([str(clang), target, "-c", str(REPO / "src/arch/aarch64/windows/chkstk.S"), "-o", str(stack)],
                    check=True, timeout=30)
     binary = build / f"{name}.exe"
-    shared = ["-I" + str(REPO / "src/shared"), "-march=armv8-a+crypto",
-              "-DNEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA=1", str(REPO / "src/shared/crypto/sha256.c")] \
-        if source == "image_runtime.c" else []
+    shared = []
+    if gui or source == "image_runtime.c":
+        shared = ["-I" + str(REPO / "src/shared"), "-march=armv8-a+crypto",
+                  "-DNEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA=1", str(REPO / "src/shared/crypto/sha256.c")]
+    if gui:
+        shared += ["-mwindows", "-ffp-contract=off",
+                   *(str(REPO / "src/shared" / file) for file in
+                     ("math/math.c", "compression/zlib.c", "compression/crc32.c"))]
     subprocess.run([str(clang), target, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-O2",
                     "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
                     "-fno-asynchronous-unwind-tables", "-nostdlib", "-fuse-ld=lld",
                     "-Wl,-e,mainCRTStartup", "-Wl,--no-insert-timestamp", "-I" + str(ROOT / "src/shared"),
                     *("-D" + define for define in defines),
                     str(ROOT / "src/tools/image-gen" / source), *shared, str(stack),
-                    str(build / "libkernel32.a"), "-o", str(binary)], check=True, timeout=60)
+                    *libraries, "-o", str(binary)], check=True, timeout=60)
     audit = subprocess.run([str(clang.with_name("llvm-readobj.exe")), "--file-headers", "--coff-imports", str(binary)],
                            capture_output=True, text=True, check=True, timeout=30).stdout
     if ("IMAGE_FILE_MACHINE_ARM64" not in audit
-            or re.findall(r"^\s*Name: (.+\.dll)\s*$", audit, re.M) != ["KERNEL32.dll"]
+            or {dll.lower() for dll in re.findall(r"^\s*Name: (.+\.dll)\s*$", audit, re.M)}
+            != {library + ".dll" for library in imports}
             or not re.search(r"^\s*ExceptionTableRVA: 0x0\s*$", audit, re.M)
             or not re.search(r"^\s*CLRRuntimeHeaderRVA: 0x0\s*$", audit, re.M)):
         raise RuntimeError(f"Native binary failed ARM64/no-CRT audit\n{audit}")

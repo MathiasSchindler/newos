@@ -482,3 +482,41 @@ changes. Step one took **3.88 s**, the pause cost **3.77 s**, and steps
 two through eight took **1.53 s each**. The second PNG took **12.61 s**.
 Both latents and PNGs exactly matched independent non-primed outputs for
 their respective seeds.
+
+### Native Windows viewer
+
+The ARM64 Win32 GUI shows the prepared prompt, elapsed time and sampler
+step, a noisy preview after step 1, and the completed image side by side.
+It uses the first preview in place of the CLI's dummy VAE prime. **Cancel**
+stops both native workers. Successful runs save `step-1.png`, `image.png`
+and the two native logs under `runs\` beside the viewer. **Save copy**
+copies the final RGBA PNG to a chosen location.
+
+Build the eight four-layer 256px denoiser contexts and a session-capable
+256px VAE first. Then, from the repository root:
+
+```powershell
+$py = '.\experimental\snapdragon\build\calibration-venv\Scripts\python.exe'
+& $py -B .\experimental\snapdragon\tools\image-gen\prepare-gui.py --vae-build D:\newos-data\image-gen\vae-session-256
+& D:\newos-data\image-gen\image-gui\image-gui.exe
+```
+
+Preparation rebuilds the denoiser runner and creates `default.qip` with
+the sailboat prompt's projected embeddings, the fixed time conditioning,
+the reference seed's noise, and the local installation's digests. This
+step uses Python/NumPy, but the GUI and both inference workers have no
+CRT or Python dependency. They still require the compiled model contexts,
+QAIRT HTP libraries, and the Surface's OEM cDSP transport.
+
+Use `--prompt path\to\capture.npy --label "Prompt text" --bundle path\to\prompt.qip`
+with the preparation command to add another already captured prompt.
+Only bundles matching the trusted local `default.qip` installation can
+be opened. The viewer is not a text encoder. Editing the seed uses a
+native Gaussian generator; the stored seed uses the prepared NumPy
+noise for exact CLI replay. Each Generate click currently starts a fresh
+native session. The viewer is verified at **256×256**, not 512×512.
+
+The Surface integration test drove the actual window, cancelled a
+started run, observed live step progress, and verified that the final
+PNG's RGBA pixels exactly matched the CLI reference. The native GUI
+executable was 64,000 bytes and imported only Windows system DLLs.

@@ -10,6 +10,9 @@ denoiser layers and eight sampling steps use HTP. An optional FP16 HTP VAE
 decodes the latent to RGBA; the CPU reference remains available. Multi-seed
 batches reuse the loaded denoiser, VAE, and same-prompt prefix. Prompt encoding
 is still a separate offline step.
+The [native image viewer](docs/apps/image-gen.md#native-windows-viewer) shows
+live sampler progress, a first-step preview, and the finished PNG without
+Python or a GUI framework at runtime.
 
 The deployed Whisper, GLM-OCR and TranslateGemma applications use QNN. A separate
 QNN-free Whisper Tiny/Base CLI now transcribes WAVs with all four Tiny or six
