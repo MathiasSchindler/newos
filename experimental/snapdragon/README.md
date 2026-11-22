@@ -4,6 +4,12 @@ Freestanding Windows ARM64 applications and experiments for Snapdragon X Elite.
 Native builds use Clang/LLD without CRT or libc. Python and PowerShell are
 development tools, not application runtime dependencies.
 
+The [image-generation experiment](docs/apps/image-gen.md#complete-image-driver)
+generates 256-square Qwen-Image-2.1-Turbo images from a saved prompt. All 32
+denoiser layers and eight sampling steps use HTP. An optional FP16 HTP VAE
+decodes the latent to RGBA; the CPU reference remains available. Prompt
+encoding is still a separate offline step.
+
 The deployed Whisper, GLM-OCR and TranslateGemma applications use QNN. A separate
 QNN-free Whisper Tiny/Base CLI now transcribes WAVs with all four Tiny or six
 Base encoder layers' dense projections on our signed Hexagon V73 HMX module via OEM FastRPC. The
