@@ -266,6 +266,7 @@ static int translate_arguments(void) {
 #ifdef GEMMA_GUI
     translate_quiet = 1; prompt_bundle = 1; force_decode = 1;
     if (!translate_detect_partitions()) return 0;
+    prefetch_bundle_read = prompt_partitioned;
     u32 bytes; u8 *data = read_file(tokenizer_path, &bytes);
     tokenizer_work = allocate(0, sizeof(*tokenizer_work));
     if (!data || !tokenizer_work || !gemma_tokenizer_open(&tokenizer, data, bytes)) return 0;
@@ -701,7 +702,11 @@ static int translate_document(const QnnInterfaceV2 *api, const u8 *embedding, co
         status("translated source bytes", position);
     }
     if (no_stream && !translation_write(document_output, document_output_size)) return 0;
+#ifdef GEMMA_GUI
+    return 1;
+#else
     return translation_write((const u8 *)"\n", 1) ? 1 : 0;
+#endif
 }
 
 static void translate_quiet_finish(void) {

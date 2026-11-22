@@ -67,7 +67,11 @@ static GemmaBlock block;
 static char prefix[96], weight_prefix[96];
 static QnnTensor runtime_inputs[16], runtime_outputs[128];
 static u32 input_count, output_count;
+#ifdef GEMMA_TRANSLATE
 static QnnMemHandle memory_handles[272];
+#else
+static QnnMemHandle memory_handles[4 * GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS * 3];
+#endif
 static u32 memory_count;
 static u8 *shared;
 static u32 cache_positions[2048];
@@ -1079,48 +1083,74 @@ static int prompt_build(const QnnInterfaceV2 *api, QnnContextHandle context, Gem
 enum {
     PROBE_FIRST_LAYER = 24, PROBE_LAYERS = GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS - PROBE_FIRST_LAYER,
     PROBE_GLOBAL_OWNER = 5, PROBE_FIXTURE_ROWS = 256,
-    PROBE_SHARED_BYTES = PROBE_LAYERS * (4 * LANE_CACHE_VALUES * sizeof(u16) + 16 * 4096)
+    PROBE_LAYER_BYTES = 4 * LANE_CACHE_VALUES * sizeof(u16) + 16 * 4096,
+    PROBE_SHARED_BYTES = PROBE_LAYERS * PROBE_LAYER_BYTES,
+    RESIDENT_SHARED_BYTES = GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS * PROBE_LAYER_BYTES
 };
-typedef struct PartitionProbe {
-    LaneIo layers[PROBE_LAYERS];
-    QnnTensor inputs[32], outputs[24];
+typedef struct ProbeGraph {
+    QnnGraphHandle graph;
+    QnnTensor inputs[32], outputs[25];
+    u32 dimensions[32 + 25][4];
+    char names[32 + 25][80];
     u32 input_count, output_count;
+} ProbeGraph;
+typedef struct PartitionProbe {
+    LaneIo layers[GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS];
+    ProbeGraph graphs[3];
+    u32 first_partition;
 } PartitionProbe;
 
 static int partition_probe_bind(PartitionProbe *probe, const QnnInterfaceV2 *api, QnnContextHandle context,
-                                i32 fd, u64 *offset, u32 width) {
-    for (u32 index = 0; index < PROBE_LAYERS; ++index) {
-        GemmaBlock *layer_block = &prompt_blocks[PROBE_FIRST_LAYER + index];
+                                i32 fd, u64 *offset, u64 bytes, u32 width, u32 partition,
+                                const PartitionProbe *paired, u32 lane) {
+    u32 begin = partition_bounds[partition], end = partition_bounds[partition + 1];
+    ProbeGraph *graph = &probe->graphs[partition];
+    graph->graph = prompt_blocks[begin].graph;
+    for (u32 index = begin; index < end; ++index) {
+        GemmaBlock *layer_block = &prompt_blocks[index];
         LaneIo *io = &probe->layers[index];
         io->lanes = width;
         for (u32 j = 0; j < layer_block->count; ++j) {
             GemmaBlockTensor *entry = &layer_block->tensors[j];
             u32 type = entry->tensor.data.v1.type;
             if (entry->borrowed || (type != QNN_TENSOR_TYPE_APP_WRITE && type != QNN_TENSOR_TYPE_APP_READ)) continue;
-            const char *name = entry->name + length(layer_block->prefix);
+            const char *name = entry->name + 9;
             u32 kind = 0;
             while (kind < LANE_IO_COUNT && !equal(name, lane_tensor_names[kind])) ++kind;
             if (!entry->bytes || (kind == LANE_IO_COUNT && !equal(name, "last-token"))) {
                 text("Unexpected partition tensor: "); text(name); text("\n"); return 0;
             }
             QnnTensor *tensor;
+            u32 slot;
             if (type == QNN_TENSOR_TYPE_APP_WRITE) {
-                if (probe->input_count == sizeof(probe->inputs) / sizeof(*probe->inputs)) {
+                if (graph->input_count == sizeof(graph->inputs) / sizeof(*graph->inputs)) {
                     text("Partition input table full\n"); return 0;
                 }
-                tensor = &probe->inputs[probe->input_count++];
+                slot = graph->input_count;
+                tensor = &graph->inputs[graph->input_count++];
             } else {
-                if (probe->output_count == sizeof(probe->outputs) / sizeof(*probe->outputs)) {
+                if (graph->output_count == sizeof(graph->outputs) / sizeof(*graph->outputs)) {
                     text("Partition output table full\n"); return 0;
                 }
-                tensor = &probe->outputs[probe->output_count++];
+                slot = sizeof(graph->inputs) / sizeof(*graph->inputs) + graph->output_count;
+                tensor = &graph->outputs[graph->output_count++];
             }
             *tensor = entry->tensor;
+            // Binding the other width replaces prompt_blocks; live descriptors own their shapes and names.
+            memcpy(graph->dimensions[slot], entry->dimensions, sizeof(entry->dimensions));
+            memcpy(graph->names[slot], entry->name, sizeof(entry->name));
+            tensor->data.v1.dimensions = graph->dimensions[slot];
+            tensor->data.v1.name = graph->names[slot];
             void *buffer;
-            if (kind >= LANE_PAST_K && kind <= LANE_CURRENT_V) {
+            if (paired && (kind == LANE_PAST_K || kind == LANE_PAST_V)) {
+                if (!paired->layers[index].buffers[kind]) { text("Missing paired cache for serial binding\n"); return 0; }
+                u8 *alias = (u8 *)paired->layers[index].buffers[kind] + lane * LANE_CACHE_VALUES * sizeof(u16);
+                if (!register_buffer(api, context, tensor, name, fd, bytes, (u64)(alias - shared), entry->bytes)) return 0;
+                buffer = alias;
+            } else if (kind >= LANE_PAST_K && kind <= LANE_CURRENT_V) {
                 u64 next = *offset + ((entry->bytes + 4095U) & ~4095ULL) + 4096;
-                if (next > PROBE_SHARED_BYTES) { text("Partition shared arena exhausted\n"); return 0; }
-                if (!register_buffer(api, context, tensor, name, fd, PROBE_SHARED_BYTES, *offset, entry->bytes)) return 0;
+                if (next > bytes) { text("Partition shared arena exhausted\n"); return 0; }
+                if (!register_buffer(api, context, tensor, name, fd, bytes, *offset, entry->bytes)) return 0;
                 buffer = shared + *offset;
                 io->guards[kind] = shared + *offset + entry->bytes;
                 memset(io->guards[kind], 0xa5, 4096);
@@ -1136,29 +1166,39 @@ static int partition_probe_bind(PartitionProbe *probe, const QnnInterfaceV2 *api
         for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind)
             if (!io->buffers[kind]) { text("Missing partition KV view\n"); return 0; }
     }
-    if (probe->input_count != 28U + (width == 1) || probe->output_count != 21) {
-        status("Partition input count", probe->input_count); status("Partition output count", probe->output_count);
+    if (graph->input_count != 2 * (end - begin) + 8U + (partition == 2 && width == 1) ||
+        graph->output_count != 2 * (end - begin) + 1U) {
+        status("Partition input count", graph->input_count); status("Partition output count", graph->output_count);
         return 0;
     }
     return 1;
 }
 
-static int partition_probe_execute(const QnnInterfaceV2 *api, PartitionProbe *probes, u32 width) {
-    for (u32 arm = 0; arm < 3 - width; ++arm) {
-        PartitionProbe *p = &probes[arm];
-        u64 code = api->graph_execute(prompt_blocks[PROBE_FIRST_LAYER].graph, p->inputs, p->input_count,
-                                      p->outputs, p->output_count, 0, 0);
-        if (code) { status("Partition execute", code); return 0; }
+static int partition_probe_execute_arm(const QnnInterfaceV2 *api, PartitionProbe *probe, u32 width) {
+    for (u32 partition = probe->first_partition; partition < 3; ++partition) {
+        ProbeGraph *graph = &probe->graphs[partition];
+        u64 code = api->graph_execute(graph->graph, graph->inputs, graph->input_count, graph->outputs,
+                                      graph->output_count, 0, 0);
+        if (code) { status("Partition execute", code); status("Failed probe partition", partition); return 0; }
+        if (partition < 2) {
+            u32 boundary = partition_bounds[partition + 1];
+            memcpy(probe->layers[boundary].buffers[LANE_HIDDEN], probe->layers[boundary - 1].buffers[LANE_RESULT],
+                   width * FFN_WIDTH * sizeof(u16));
+        }
     }
     return 1;
 }
 
-static int partition_probe_hash(PartitionProbe *probes, u32 width, u32 lane, u8 digest[32]) {
-    PartitionProbe *probe = &probes[width == 1 ? lane : 0];
-    u32 row = lane % width;
+static int partition_probe_execute(const QnnInterfaceV2 *api, PartitionProbe *probes, u32 width) {
+    for (u32 arm = 0; arm < 3 - width; ++arm)
+        if (!partition_probe_execute_arm(api, &probes[arm], width)) return 0;
+    return 1;
+}
+
+static int partition_probe_hash_arm(PartitionProbe *probe, u32 row, u8 digest[32]) {
     CryptoSha256Context hash;
     crypto_sha256_init(&hash);
-    for (u32 index = 0; index < PROBE_LAYERS; ++index)
+    for (u32 index = partition_bounds[probe->first_partition]; index < GEMMA_TRANSLATEGEMMA_4B_DECODER_LAYERS; ++index)
         for (u32 kind = LANE_CURRENT_K; kind <= LANE_CURRENT_V; ++kind)
             for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
                 const u16 *data = lane_current(&probe->layers[index], kind, row, head);
@@ -1166,12 +1206,16 @@ static int partition_probe_hash(PartitionProbe *probes, u32 width, u32 lane, u8 
                     if ((data[i] & 0x7c00U) == 0x7c00U) { text("Nonfinite partition KV output\n"); return 0; }
                 crypto_sha256_update(&hash, (const u8 *)data, LANE_HEAD * sizeof(u16));
             }
-    const u16 *logits = (const u16 *)probe->layers[PROBE_LAYERS - 1].buffers[LANE_LOGITS] + row * LANE_VOCAB;
+    const u16 *logits = (const u16 *)probe->layers[33].buffers[LANE_LOGITS] + row * LANE_VOCAB;
     for (u32 i = 0; i < LANE_VOCAB; ++i)
         if ((logits[i] & 0x7c00U) == 0x7c00U) { text("Nonfinite partition logit\n"); return 0; }
     crypto_sha256_update(&hash, (const u8 *)logits, LANE_VOCAB * sizeof(u16));
     crypto_sha256_final(&hash, digest);
     return 1;
+}
+
+static int partition_probe_hash(PartitionProbe *probes, u32 width, u32 lane, u8 digest[32]) {
+    return partition_probe_hash_arm(&probes[width == 1 ? lane : 0], lane % width, digest);
 }
 
 static void partition_probe_log_hash(u32 step, u32 lane, const u8 digest[32]) {
@@ -1194,7 +1238,7 @@ static int partition_probe_isolation(const QnnInterfaceV2 *api, PartitionProbe *
     u16 *saved = allocate(0, LANE_CACHE_VALUES * sizeof(u16));
     if (!saved) { text("Cannot allocate partition isolation scratch\n"); return 0; }
     for (u32 changed = 0; changed < 2; ++changed) {
-        LaneIo *io = &probe->layers[changed ? PROBE_LAYERS - 1 : 0];
+        LaneIo *io = &probe->layers[changed ? 33 : partition_bounds[probe->first_partition]];
         u32 values = positions[changed] * LANE_HEAD;
         for (u32 kind = LANE_PAST_K; kind <= LANE_PAST_V; ++kind) {
             for (u32 head = 0; head < LANE_KV_HEADS; ++head) {
@@ -1225,14 +1269,22 @@ static int partition_probe_isolation(const QnnInterfaceV2 *api, PartitionProbe *
     return 1;
 }
 
+static void partition_probe_set_row(PartitionProbe *probe, u32 row, u32 position, const float *hidden) {
+    for (u32 partition = probe->first_partition; partition < 3; ++partition) {
+        u32 begin = partition_bounds[partition];
+        lane_set_row(&probe->layers[begin], row, position, hidden);
+        lane_set_mask(&probe->layers[begin + PROBE_GLOBAL_OWNER], row, position);
+    }
+}
+
 static void partition_probe_rows(PartitionProbe *probes, u32 width, const u32 positions[2], const float *hidden, u32 step) {
     for (u32 lane = 0; lane < 2; ++lane) {
         PartitionProbe *probe = &probes[width == 1 ? lane : 0];
         u32 row = lane % width, position = positions[lane];
         if (step)
-            for (u32 index = 0; index < PROBE_LAYERS; ++index) lane_append(&probe->layers[index], row, position);
-        lane_set_row(&probe->layers[0], row, position + step, hidden + (lane * 2 + step) * FFN_WIDTH);
-        lane_set_mask(&probe->layers[PROBE_GLOBAL_OWNER], row, position + step);
+            for (u32 index = partition_bounds[probe->first_partition]; index < 34; ++index)
+                lane_append(&probe->layers[index], row, position);
+        partition_probe_set_row(probe, row, position + step, hidden + (lane * 2 + step) * FFN_WIDTH);
     }
 }
 
@@ -1265,7 +1317,7 @@ static int partition_probe_measure(const QnnInterfaceV2 *api, PartitionProbe *pr
         }
     }
     for (u32 arm = 0; arm < 3 - width; ++arm)
-        for (u32 index = 0; index < PROBE_LAYERS; ++index)
+        for (u32 index = partition_bounds[probes[arm].first_partition]; index < 34; ++index)
             for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind)
                 for (u32 i = 0; i < 4096; ++i)
                     if (probes[arm].layers[index].guards[kind][i] != 0xa5U) { text("FAIL partition buffer guard\n"); return 0; }
@@ -1276,38 +1328,49 @@ static int partition_probe_measure(const QnnInterfaceV2 *api, PartitionProbe *pr
     return 1;
 }
 
-static int partition_probe_replay(const QnnInterfaceV2 *api, QnnContextHandle context, i32 fd, u32 width) {
-    const float *hidden = lane_prompt_fixture("input", PROBE_FIXTURE_ROWS * FFN_WIDTH);
-    if (!hidden) return 0;
-    static PartitionProbe probes[2];
-    u64 offset = 0;
-    for (u32 arm = 0; arm < 3 - width; ++arm)
-        if (!partition_probe_bind(&probes[arm], api, context, fd, &offset, width)) return 0;
-    const u32 positions[] = {32, 113};
-    for (u32 index = 0; index < PROBE_LAYERS; ++index) {
-        u32 layer_index = PROBE_FIRST_LAYER + index;
-        char path[48], stem[] = "layer-00/";
-        stem[6] = (char)('0' + layer_index / 10); stem[7] = (char)('0' + layer_index % 10);
+static int partition_probe_seed(PartitionProbe *probes, u32 width, const u32 positions[2], int histories) {
+    for (u32 layer_index = partition_bounds[probes[0].first_partition]; histories && layer_index < 34; ++layer_index) {
+        char path[48], stem[16], digits[] = {(char)('0' + layer_index / 10), (char)('0' + layer_index % 10), '/', 0};
+        join(stem, "layer-", layer_index < 10 ? digits + 1 : digits);
         join(path, stem, "k-rope");
         const float *keys = lane_prompt_fixture(path, LANE_KV_HEADS * PROBE_FIXTURE_ROWS * LANE_HEAD);
         join(path, stem, "v-projection");
         const float *values = lane_prompt_fixture(path, LANE_KV_HEADS * PROBE_FIXTURE_ROWS * LANE_HEAD);
         if (!keys || !values) return 0;
         for (u32 lane = 0; lane < 2; ++lane)
-            lane_seed_history(&probes[width == 1 ? lane : 0].layers[index], lane % width, lane,
+            lane_seed_history(&probes[width == 1 ? lane : 0].layers[layer_index], lane % width, lane,
                               positions[lane], keys, values, PROBE_FIXTURE_ROWS);
-        if (!index || index == PROBE_GLOBAL_OWNER) {
-            const float *cosine = lane_prompt_fixture(index ? "global-cos" : "local-cos", GEMMA_BLOCK_CACHE * 128);
-            const float *sine = lane_prompt_fixture(index ? "global-sin" : "local-sin", GEMMA_BLOCK_CACHE * 128);
-            if (!cosine || !sine) return 0;
-            for (u32 arm = 0; arm < 3 - width; ++arm) lane_rope(&probes[arm].layers[index], cosine, sine);
-        }
     }
+    for (u32 kind = 0; kind < 2; ++kind) {
+        const float *cosine = lane_prompt_fixture(kind ? "global-cos" : "local-cos", GEMMA_BLOCK_CACHE * 128);
+        const float *sine = lane_prompt_fixture(kind ? "global-sin" : "local-sin", GEMMA_BLOCK_CACHE * 128);
+        if (!cosine || !sine) return 0;
+        for (u32 arm = 0; arm < 3 - width; ++arm)
+            for (u32 partition = probes[0].first_partition; partition < 3; ++partition)
+                lane_rope(&probes[arm].layers[partition_bounds[partition] + kind * PROBE_GLOBAL_OWNER], cosine, sine);
+    }
+    return 1;
+}
+
+static int partition_probe_seed_and_measure(const QnnInterfaceV2 *api, PartitionProbe *probes, u32 width) {
+    const float *hidden = lane_prompt_fixture("input", PROBE_FIXTURE_ROWS * FFN_WIDTH);
+    const u32 positions[] = {32, 113};
+    if (!hidden || !partition_probe_seed(probes, width, positions, 1)) return 0;
     GemmaPower power = {0};
     int ok = gemma_power_init(&power, api) && gemma_power_begin(&power);
     if (ok) ok = partition_probe_measure(api, probes, width, positions, hidden + 64 * FFN_WIDTH);
     else text("Cannot acquire W8 partition performance vote\n");
     return gemma_power_end(&power) && ok;
+}
+
+static int partition_probe_replay(const QnnInterfaceV2 *api, QnnContextHandle context, i32 fd, u32 width) {
+    static PartitionProbe probes[2];
+    u64 offset = 0;
+    for (u32 arm = 0; arm < 3 - width; ++arm) {
+        probes[arm].first_partition = 2;
+        if (!partition_probe_bind(&probes[arm], api, context, fd, &offset, PROBE_SHARED_BYTES, width, 2, 0, 0)) return 0;
+    }
+    return partition_probe_seed_and_measure(api, probes, width);
 }
 
 static int partition_probe_run(const QnnInterfaceV2 *api, QnnContextHandle context, GemmaBlockHost host, i32 fd, u32 width) {
@@ -1404,6 +1467,14 @@ static int prompt_io_schema(u32 layer_index, u32 kind, u32 bucket, PromptIo *ent
         if (kind == 11) entry->dtype = QNN_DATATYPE_INT_32;
     }
     if (kind == 13) { entry->dimensions[0] = prompt_rows; entry->dimensions[1] = 2560; }
+    if (prompt_rows == 2) {
+        if (kind == 4) {
+            entry->dimensions[0] = 16; entry->dimensions[1] = 1; entry->dimensions[2] = bucket + 1;
+        } else if (kind == 5 || kind == 6) entry->dimensions[0] = 8;
+        else if (kind == 8) { entry->dimensions[0] = 8; entry->dimensions[1] = 1; }
+        else if (kind == 10) entry->dimensions[0] = 2;
+        else if (kind == 9) return 0;
+    }
     return 1;
 }
 
@@ -1411,7 +1482,8 @@ static int prompt_header_valid(const PromptHeader *header, u32 bucket, u64 file_
     u32 index, previous, layer_index, kind, dimension, expected_count = 0;
     PromptIo expected;
     if ((bucket != 512 && bucket != 1024 && bucket != 2048) || header->magic != 0x37504d47 ||
-        (header->version != 4 && header->version != 5) || header->bucket != bucket || header->tokens != prompt_rows ||
+        (prompt_rows == 2 ? header->version != 6 : (header->version != 4 && header->version != 5)) ||
+        header->bucket != bucket || header->tokens != prompt_rows ||
         (bits != 4 && bits != 8) || header->bits != bits ||
         header->count > 320 || !header->binary_size || header->binary_size > 8589934592ULL ||
         file_size != sizeof(*header) + header->binary_size || header->repository[63] || header->revision[47] || header->graph[31] ||
@@ -1646,6 +1718,7 @@ static void bundle_capture(PromptHeader *header) {
 #ifdef GEMMA_NPU_SELECTION
     header->version = 5;
 #endif
+    if (prompt_rows == 2) header->version = 6;
     join(header->repository, gemma_model_translategemma_4b()->repository, "");
     join(header->revision, gemma_model_translategemma_4b()->revision, "");
     join(header->graph, prompt_graph_name, "");
@@ -1822,6 +1895,81 @@ static int bundle_create_shared(const QnnInterfaceV2 *api, QnnBackendHandle back
 }
 
 #ifndef GEMMA_TRANSLATE
+typedef struct ResidentProbeBundle {
+    u32 magic, partition;
+    PromptHeader graphs[3];
+    u8 digest[32];
+} ResidentProbeBundle;
+static ResidentProbeBundle resident_probe_bundle;
+static const char *const resident_paired_names[] = {
+    "gemma_decode_pair_p0", "gemma_decode_pair_p1", "gemma_decode_pair_p2"
+};
+static const char *const resident_probe_suffixes[] = {".p0.paired-probe", ".p1.paired-probe", ".p2.paired-probe"};
+
+static void resident_probe_scope(u32 partition, u32 graph) {
+    prompt_partitioned = 1;
+    partition_scope(partition);
+    prompt_rows = graph == 0 ? 128 : graph;
+    prompt_graph_name = graph == 2 ? resident_paired_names[partition] : bundle_graph_name(graph);
+}
+
+static int resident_probe_header_valid(const ResidentProbeBundle *header, u32 partition, u64 size) {
+    if (header->magic != 0x31525047U || header->partition != partition ||
+        header->graphs[0].binary_size > 2ULL * 1024 * 1024 * 1024 ||
+        size != sizeof(*header) + header->graphs[0].binary_size) return 0;
+    for (u32 graph = 0; graph < 3; ++graph) {
+        resident_probe_scope(partition, graph);
+        if (header->graphs[graph].binary_size != header->graphs[0].binary_size ||
+            !prompt_header_valid(&header->graphs[graph], LANE_CACHE, sizeof(PromptHeader) + header->graphs[graph].binary_size))
+            return 0;
+    }
+    return 1;
+}
+
+static int resident_probe_build(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                               QnnContextHandle *context, GemmaBlockHost host, u32 partition) {
+    ResidentProbeBundle *header = &resident_probe_bundle;
+    if (!bundle_create_shared(api, backend, device, context)) return 0;
+    header->magic = 0x31525047U; header->partition = partition;
+    for (u32 graph = 0; graph < 3; ++graph) {
+        resident_probe_scope(partition, graph);
+        memset(prompt_blocks, 0, sizeof(prompt_blocks));
+        if (!prompt_build(api, *context, host, LANE_CACHE, graph == 2)) return 0;
+        bundle_capture(&header->graphs[graph]);
+        while (allocation_count)
+            if (!VirtualFree(allocations[--allocation_count], 0, 0x8000U)) return 0;
+    }
+    u64 bytes = 0, written = 0;
+    if (api->context_get_binary_size(*context, &bytes) || !bytes || bytes > 2ULL * 1024 * 1024 * 1024) {
+        text("Invalid resident probe binary size\n"); return 0;
+    }
+    status("Resident probe payload bytes", bytes);
+    for (u32 graph = 0; graph < 3; ++graph) header->graphs[graph].binary_size = bytes;
+    if (!resident_probe_header_valid(header, partition, sizeof(*header) + bytes)) {
+        text("Invalid resident probe I/O schema\n"); return 0;
+    }
+    void *binary = VirtualAlloc(0, bytes, 0x3000U, 4U);
+    if (!binary) { text("Cannot allocate resident serialization buffer\n"); return 0; }
+    int ok = !api->context_get_binary(*context, binary, bytes, &written) && bytes == written;
+    if (ok) {
+        CryptoSha256Context hash;
+        crypto_sha256_init(&hash);
+        crypto_sha256_update(&hash, (const u8 *)header, __builtin_offsetof(ResidentProbeBundle, digest));
+        crypto_sha256_update(&hash, binary, bytes);
+        crypto_sha256_final(&hash, header->digest);
+        char path[1100]; join(path, binding_path, resident_probe_suffixes[partition]);
+        void *file = CreateFileA(path, 0x40000000U, 0, 0, 1, 0x80U, 0);
+        if (file == (void *)(u64)-1) ok = 0;
+        else {
+            ok = transfer_file(file, header, sizeof(*header), 1) && transfer_file(file, binary, bytes, 1);
+            if (!CloseHandle(file)) ok = 0;
+        }
+    }
+    if (!VirtualFree(binary, 0, 0x8000U)) ok = 0;
+    if (!ok) text("Cannot serialize resident probe candidate; discard partial output\n");
+    return ok;
+}
+
 static int partition_probe_sharing(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
                                     QnnContextHandle *context, GemmaBlockHost host) {
     static const char paired_graph[] = "gemma_decode_pair_p2";
@@ -1953,6 +2101,133 @@ static int bundle_read_hash(void *file, const PromptBundle *header, void *binary
     return file_read_hash(file, header, __builtin_offsetof(PromptBundle, digest), binary,
                           header->graphs[0].binary_size, digest);
 }
+
+#ifndef GEMMA_TRANSLATE
+static int resident_probe_restore(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                                  u32 partition, u32 width) {
+    ResidentProbeBundle *header = &resident_probe_bundle;
+    char path[1100]; long long size = 0;
+    join(path, binding_path, resident_probe_suffixes[partition]);
+    void *file = CreateFileA(path, 0x80000000U, 1, 0, 3, 0x80U, 0);
+    if (file == (void *)(u64)-1) { text("Cannot open resident probe context: "); text(path); text("\n"); return 0; }
+    int ok = SetFilePointerEx(file, 0, &size, 2) && SetFilePointerEx(file, 0, 0, 0) &&
+        transfer_file(file, header, sizeof(*header), 0) && resident_probe_header_valid(header, partition, (u64)size);
+    u64 bytes = ok ? header->graphs[0].binary_size : 0;
+    void *binary = ok ? VirtualAlloc(0, bytes, 0x3000U, 4U) : 0;
+    u8 digest[32];
+    ok = binary && file_read_hash(file, header, __builtin_offsetof(ResidentProbeBundle, digest), binary, bytes, digest) &&
+        partition_digest_equal(digest, header->digest);
+    if (!CloseHandle(file)) ok = 0;
+    if (!ok) text("Resident context header, payload verification or staging failed\n");
+    if (ok) {
+        u64 code = api->context_create_from_binary(backend, device, 0, binary, bytes, &partition_contexts[partition], 0);
+        status("Resident probe QNN restore", code);
+        ok = !code;
+    }
+    if (binary && !VirtualFree(binary, 0, 0x8000U)) ok = 0;
+    if (!ok) return 0;
+    for (u32 graph = 0; graph < 3; ++graph) {
+        resident_probe_scope(partition, graph);
+        if (graph == width) {
+            if (!prompt_bind(api, partition_contexts[partition], &header->graphs[graph])) {
+                text("Cannot bind resident probe decode graph\n"); return 0;
+            }
+        } else {
+            QnnGraphHandle other = 0;
+            u64 code = api->graph_retrieve(partition_contexts[partition], prompt_graph_name, &other);
+            if (code || !other) { status("Cannot retrieve resident probe inactive graph", code); return 0; }
+        }
+    }
+    return 1;
+}
+
+static int resident_mixed_validate(const QnnInterfaceV2 *api, PartitionProbe *paired, PartitionProbe *serial) {
+    const float *hidden = lane_prompt_fixture("input", PROBE_FIXTURE_ROWS * FFN_WIDTH);
+    const u32 initial[] = {32, 113};
+    u32 positions[] = {initial[0], initial[1]};
+    if (!hidden || !partition_probe_seed(paired, 2, initial, 1) || !partition_probe_seed(serial, 1, initial, 0)) return 0;
+    hidden += 64 * FFN_WIDTH;
+    u8 previous[2][32];
+    for (u32 step = 0; step < 4; ++step) {
+        for (u32 lane = 0; lane < 2; ++lane) {
+            const float *input = hidden + (lane * 8 + positions[lane] - initial[lane]) * FFN_WIDTH;
+            partition_probe_set_row(paired, lane, positions[lane], input);
+            partition_probe_set_row(&serial[lane], 0, positions[lane], input);
+        }
+        if (!partition_probe_execute_arm(api, paired, 2)) return 0;
+        for (u32 lane = 0; lane < 2; ++lane) {
+            u8 expected[32], actual[32];
+            if (!partition_probe_execute_arm(api, &serial[lane], 1) ||
+                !partition_probe_hash_arm(paired, lane, expected) ||
+                !partition_probe_hash_arm(&serial[lane], 0, actual) || !partition_digest_equal(expected, actual)) {
+                status("Mixed-width parity failed at step", step); return 0;
+            }
+            if (step && partition_digest_equal(previous[lane], actual) != (step > 1 && lane != step - 2)) {
+                status("Mixed-width active/idle lane failed at step", step); return 0;
+            }
+            memcpy(previous[lane], actual, sizeof(actual));
+            partition_probe_log_hash(step, lane, actual);
+        }
+        if (!step) {
+            for (u32 lane = 0; lane < 2; ++lane) {
+                for (u32 index = 0; index < 34; ++index) lane_append(&paired->layers[index], lane, positions[lane]);
+                ++positions[lane];
+            }
+        } else if (step < 3) {
+            u32 lane = step - 1;
+            for (u32 index = 0; index < 34; ++index) lane_append(&serial[lane].layers[index], 0, positions[lane]);
+            ++positions[lane];
+        }
+    }
+    for (u32 mode = 0; mode < 3; ++mode) {
+        PartitionProbe *probe = mode == 2 ? paired : &serial[mode];
+        for (u32 index = 0; index < 34; ++index)
+            for (u32 kind = LANE_PAST_K; kind <= LANE_CURRENT_V; ++kind)
+                if (probe->layers[index].guards[kind])
+                    for (u32 i = 0; i < 4096; ++i)
+                        if (probe->layers[index].guards[kind][i] != 0xa5U) {
+                            text("FAIL mixed-width buffer guard\n"); return 0;
+                        }
+    }
+    text("PASS mixed-width cache carry without history copies\n");
+    return 1;
+}
+
+static int resident_probe_run(const QnnInterfaceV2 *api, QnnBackendHandle backend, QnnDeviceHandle device,
+                              QnnContextHandle *context, i32 fd, u32 width, int mixed) {
+    if (*context && api->context_free(*context, 0)) return 0;
+    *context = 0;
+    status("Resident probe width", width);
+    static PartitionProbe probes[2], serial[2];
+    u64 offset = 0, started = now();
+    for (u32 partition = 0; partition < 3; ++partition) {
+        status("Resident probe restoring partition", partition);
+        if (!resident_probe_restore(api, backend, device, partition, width)) return 0;
+        for (u32 arm = 0; arm < 3 - width; ++arm)
+            if (!partition_probe_bind(&probes[arm], api, partition_contexts[partition],
+                                      fd, &offset, RESIDENT_SHARED_BYTES, width, partition, 0, 0)) return 0;
+        if (mixed) {
+            resident_probe_scope(partition, 1);
+            if (!prompt_bind(api, partition_contexts[partition], &resident_probe_bundle.graphs[1])) {
+                text("Cannot bind mixed-width serial graph\n"); return 0;
+            }
+            for (u32 lane = 0; lane < 2; ++lane)
+                if (!partition_probe_bind(&serial[lane], api, partition_contexts[partition], fd, &offset,
+                                          RESIDENT_SHARED_BYTES, 1, partition, &probes[0], lane)) return 0;
+        }
+    }
+    timing("Resident probe restore and bind us", started);
+    status("Resident probe mapped bytes", offset);
+    if (mixed) {
+        GemmaPower power = {0};
+        int ok = gemma_power_init(&power, api) && gemma_power_begin(&power);
+        if (!ok) text("Cannot acquire mixed-width performance vote\n");
+        if (ok) ok = resident_mixed_validate(api, &probes[0], serial);
+        return gemma_power_end(&power) && ok;
+    }
+    return partition_probe_seed_and_measure(api, probes, width);
+}
+#endif
 
 static int bundle_reader_regression(void) {
     PromptBundle header = {0};
@@ -2411,7 +2686,16 @@ void mainCRTStartup(void) {
         result = ffn_benchmark(api, context, host) ? 0 : 1;
         goto cleanup;
     }
-    lane_probe = equal(failure_point, "benchmark-partition-sharing") ? 5 :
+    if (equal(failure_point, "resident-build-p0") || equal(failure_point, "resident-build-p1") ||
+        equal(failure_point, "resident-build-p2")) {
+        if (bits != 8 || layer != 34) { text("Resident probe requires W8 model bindings\n"); goto cleanup; }
+        result = resident_probe_build(api, backend, device, &context, host, (u32)(failure_point[16] - '0')) ? 0 : 1;
+        goto cleanup;
+    }
+    lane_probe = equal(failure_point, "resident-replay-mixed") ? 8 :
+        equal(failure_point, "resident-replay-1") ? 6 :
+        equal(failure_point, "resident-replay-2") ? 7 :
+        equal(failure_point, "benchmark-partition-sharing") ? 5 :
         equal(failure_point, "benchmark-lane-partition-1") ? 3 :
         equal(failure_point, "benchmark-lane-partition-2") ? 4 :
         equal(failure_point, "benchmark-lane-tail") ? 2 : equal(failure_point, "benchmark-lanes");
@@ -2478,13 +2762,16 @@ void mainCRTStartup(void) {
     if (!rpc_alloc || !rpc_free || !rpc_fd) goto cleanup;
 #ifndef GEMMA_TRANSLATE
     if (lane_probe) {
-        u32 bytes = lane_probe >= 3 ? PROBE_SHARED_BYTES : LANE_SHARED_BYTES;
+        u32 bytes = lane_probe >= 6 ? RESIDENT_SHARED_BYTES : lane_probe >= 3 ? PROBE_SHARED_BYTES : LANE_SHARED_BYTES;
         shared = rpc_alloc(25, 1, (i32)bytes);
         if (!shared || (u64)shared % 4096U) { text("Cannot allocate aligned lane arena\n"); goto cleanup; }
         i32 fd = rpc_fd(shared);
         if (fd < 0) { text("Cannot map lane arena\n"); goto cleanup; }
         memset(shared, 0, bytes);
-        if (lane_probe == 5) {
+        if (lane_probe >= 6) {
+            result = resident_probe_run(api, backend, device, &context, fd, lane_probe == 6 ? 1U : 2U,
+                                        lane_probe == 8) ? 0 : 1;
+        } else if (lane_probe == 5) {
             result = partition_probe_sharing(api, backend, device, &context, host) &&
                 partition_probe_replay(api, context, fd, 2) ? 0 : 1;
             if (!result) text("PASS final partition shared-weight restore and replay\n");
@@ -2621,7 +2908,8 @@ cleanup:
     status("cleanup errors", cleanup_errors);
     if (cleanup_errors) result = 1;
     if (!result && lane_probe)
-        text(lane_probe >= 3 ? "PASS W8 final partition probe\n" : "PASS W8 independent lane parity\n");
+        text(lane_probe >= 6 ? "PASS W8 co-resident partition probe\n" :
+             lane_probe >= 3 ? "PASS W8 final partition probe\n" : "PASS W8 independent lane parity\n");
     if (!result && !lane_probe && layer != 34)
         text(equal(failure_point, "benchmark-ffn") ? "PASS W8 FFN batched row parity\n" :
             "PASS block intermediates, cached rows, guard regions and warm determinism\n");
@@ -2630,6 +2918,8 @@ cleanup:
     text(prompt_chunk == 1 ? "PASS incremental decode cleanup\n" : equal(failure_point, "envelope-regression") ? "PASS envelope regression cleanup\n" :
         equal(failure_point, "position-regression") ? "PASS position regression cleanup\n" :
         equal(failure_point, "selection-regression") || equal(failure_point, "build-selection") ? "PASS selection regression cleanup\n" :
+        equal(failure_point, "resident-build-p0") || equal(failure_point, "resident-build-p1") ||
+        equal(failure_point, "resident-build-p2") ? "PASS resident probe partition serialized\n" :
         equal(failure_point, "build-bundle-512") || equal(failure_point, "build-partitions-512") ||
         equal(failure_point, "build-decode-512") ? "PASS context build cleanup\n" :
         "PASS prompt restore, KV/logits, padding, determinism and throughput\n");

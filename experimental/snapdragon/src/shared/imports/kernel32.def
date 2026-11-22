@@ -26,6 +26,10 @@ EXPORTS
     WriteConsoleW
     GetActiveProcessorCount
     GetCurrentProcess
+    GetProcessHeap
+    HeapAlloc
+    HeapReAlloc
+    HeapFree
     GetConsoleMode
     GetConsoleOutputCP
     GetLastError

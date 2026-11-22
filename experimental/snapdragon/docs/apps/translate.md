@@ -238,11 +238,11 @@ cache was not flushed. All eight matched text and token IDs exactly.
 
 A separate four-pair instrumented campaign measured **4.525 → 3.359 s**
 for the complete restore phase. The roughly 1.1 GiB peak commitment
-increase is why this remains opt-in; unchanged release CPU time does not
-mean CPU work was eliminated. This does not change resident decode speed,
-context size, NPU placement, or the runtime package. No default, installed
-binary or GUI behavior is changed. `--prefetch-load` requires partitioned
-contexts and cannot be combined with `--serial-load`.
+increase is why this remains opt-in for the CLI; unchanged release CPU time
+does not mean CPU work was eliminated. The GUI enables the same memory-guarded
+prefetch for partitioned models. This does not change resident decode speed,
+context size, NPU placement, or the runtime package. `--prefetch-load` requires
+partitioned contexts and cannot be combined with `--serial-load`.
 
 Truncating a copied envelope fails validation; a payload altered after the
 header causes SHA-256 rejection before that partition reaches QNN. Decode
@@ -527,13 +527,68 @@ graph, and compare its output digests against the standalone
 `partition-benchmark.json` serial run. Size and a successful graph
 finalization alone are not execution evidence.
 
-The next test is restore and execution of all three partitions together.
 For startup, a separate opportunity is to benchmark read-only,
 file-backed staging in place of the extra committed buffer, without
 skipping the full SHA-256 check or changing when QNN consumes the bytes.
 The separate CPU embedding artifact is a smaller target: removing its
 read requires proving that an exact embedding lookup can reuse the
 tied, quantized weights already loaded for the NPU vocabulary head.
+
+### Co-resident Paired Decode Probe (2026-11-22)
+
+The experimental block runner can serialize and restore a shared-weight
+context for each partition, containing prefill, serial decode, and paired
+decode. These are diagnostic assets with their own envelope; existing CLI
+and GUI bundles are not replaced. The loader checks the model, QNN version,
+graph I/O schema, size, and SHA-256 before restore. Runtime contexts are
+restored sequentially and all three stay loaded during replay.
+
+The three W8 payloads together add **13.39 MiB (+0.36%)** over the
+deployed two-graph payloads. Partition 2 repeated the known build-time
+weight-mapping error despite a success return. Its serialized context
+restored and executed in both modes alongside partitions 0 and 1.
+
+Two alternating process pairs gave 72 timed groups per width on the same
+Surface. Both paths execute all 34 layers and the full vocabulary head;
+times include the two inter-partition hidden-state copies.
+
+| Same two decode rows | Median | p95 |
+| --- | ---: | ---: |
+| Two serial rows, six graph calls | 422.781 ms | 437.434 ms |
+| One paired call per partition, three graph calls | 234.442 ms | 242.036 ms |
+
+Paired decode delivered **1.80x** throughput in this workload. SHA-256
+digests of all FP16 KV outputs and logits matched for both lanes at
+both stages of cache carry. The mixed-width run used one shared past-KV
+arena, alternated active lanes, and matched both widths after each
+advance. Idle-lane output stayed unchanged. The two short decode
+campaigns recorded 93.75 ms and 125 ms of host process CPU in total
+for serial and paired; Windows CPU accounting is quantized in 15.625-ms
+ticks on this machine. These runs do not establish lower CPU use or
+greater hardware engine occupancy. The installed GUI and model contexts
+still use the production one-row scheduler.
+
+Use an isolated row-major runner and prepare the Stage 7 diagnostic binding:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\experimental\snapdragon\tools\translate\test-gemma-block.ps1 -Binary $runner -PrepareOnly -PromptBucket 512 -Bits 8 -ResidentPaired -FixtureDir experimental\snapdragon\models\translategemma-4b-stage7
+```
+
+Run `resident-build-p0`, `resident-build-p1`, and `resident-build-p2` as
+separate child processes with the resident binding and a 360-second timeout.
+Each creates a separate `*.paired-probe` file and refuses to overwrite one.
+Then run:
+
+```powershell
+python -B .\experimental\snapdragon\tools\translate\test-translate.py --resident-paired-benchmark $runner
+```
+
+The benchmark also runs `resident-replay-mixed`, a separate correctness probe: bind one-row graphs
+to lane-specific views of the paired past KV buffer and exercise unequal
+advances across both widths. Only newly generated KV rows are copied.
+Neither replay performs tokenization, prefill, vocabulary selection or
+document scheduling. Any matching output digests and faster runs are gates
+for, not a replacement for, end-to-end translation tests.
 
 ### Decode Tuning Experiments (2026-09-21)
 
@@ -915,10 +970,27 @@ The application preloads the tokenizer, embedding, shared prefill/decode context
 and NPU selector on one dedicated inference thread. They stay resident until
 the window closes. Native controls provide source/target language selection
 from the tokenizer's 581 language codes, multiline input, streamed Unicode
-output, and a Translate button. German to English is the initial selection.
-The UI stays responsive during loading and inference. Each request resets its
-KV state; changing languages does not reload the model. Closing waits for any
-in-flight operation and normal QNN cleanup without blocking the message loop.
+output, and a **Translate now** button. German to English is the initial selection.
+Translation starts automatically after a 450-ms typing pause. Each explicit
+line break is a paragraph boundary; visual wrapping does not split a
+paragraph. Editing one paragraph translates that paragraph, while inserting,
+removing, or reordering paragraphs retains exact unchanged translations.
+Blank lines and surrounding spaces are preserved. **Translate now** skips
+the pause and retries failed paragraphs without discarding cached results.
+
+The UI stays responsive during loading and inference. Each changed paragraph
+resets its KV state. Edits made during inference are coalesced; the finished
+result is reused only if its paragraph still exists unchanged. Changing either
+language invalidates the paragraph translations but does not reload the model.
+Closing waits for an in-flight operation and normal QNN cleanup without
+blocking the message loop. Two-lane decoding is not enabled: the deployed
+contexts contain prefill and one-row decode only, and a complete paired
+resident scheduler has not yet been validated.
+
+Three alternating fresh-process pairs on this Surface, with the same W8
+portable model files and a warm filesystem cache, measured median
+launch-to-Ready of **5.22 s** for the previous GUI and **4.19 s** with guarded
+prefetch. This is a startup measurement, not a speedup to model decoding.
 
 Keep the executable in the existing build directory with the matching QNN DLLs,
 HTP skeletons and `.cat` files. It uses the executable-relative
@@ -934,6 +1006,9 @@ is test-only. Coverage includes repeated resident requests, language changes,
 Unicode, multiline text, long paragraphs, missing assets, and closing during
 loading or inference. Desktop and compact DPI-aware screenshots and timings
 are saved under `build/translate-gui-*`; both layouts were visually inspected.
+Use `test-translate-gui.py --translate-live PATH_TO_GUI` to test automatic
+translation, reuse, edits during inference, language changes and manual
+submission against a built GUI and its model assets.
 The document-capable run preloaded in 3.36 seconds; the Hase sentence completed
 in 2.07/2.06 seconds. Output now appears when each piece completes, rather than
 streaming tokens that might need to be discarded on retry. A paragraph of 32

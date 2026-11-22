@@ -156,7 +156,8 @@ def main():
             assert enabled(button)
             started = time.perf_counter()
             send(button, 0xf5, 0, 0)
-            assert not enabled(button)
+            if name != 'repeat':
+                assert not enabled(button)
             wait(process, lambda: bool(text(output)))
             first = time.perf_counter() - started
             wait(process, lambda: text(status) in ('Ready', 'Cannot complete a text segment.'))
@@ -377,11 +378,87 @@ def test_distro(directory, report, translate_only=False, translate_binary=None):
                 process.wait(timeout=30)
 
 
+def test_live(binary):
+    binary = Path(binary).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix='translate-live-') as directory:
+        started = time.perf_counter()
+        process = subprocess.Popen([str(binary)], cwd=directory)
+        window = None
+        try:
+            window = wait(process, lambda: find(process), seconds=15)
+            def controls():
+                handles = tuple(child(window, number) for number in range(101, 107))
+                return handles if all(handles) else None
+
+            source, target, editor, output, button, status = wait(process, controls, seconds=15)
+
+            def ready_with(expected):
+                wait(process, lambda: text(status) == 'Ready' and text(output) == expected, seconds=35)
+
+            def active():
+                return text(status) == 'Translating changed text...'
+
+            wait(process, lambda: text(status) == 'Ready', seconds=40)
+            print(f'Live GUI Ready in {time.perf_counter() - started:.2f} seconds', flush=True)
+            set_text(editor, 'Guten Mor')
+            assert text(status) == 'Waiting for typing to pause...' and not text(output)
+            set_text(editor, 'Guten Morgen.')
+            ready_with('Good morning.')
+
+            set_text(editor, 'Guten Morgen.\r\n\r\nGuten Abend.')
+            wait(process, active)
+            assert text(output) == 'Good morning.\r\n\r\n'
+            ready_with('Good morning.\r\n\r\nGood evening.')
+
+            set_text(editor, 'Guten Abend.\r\n\r\nGuten Morgen.')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                assert not active(), 'Reordered cached paragraphs launched new inference'
+                if text(status) == 'Ready' and text(output) == 'Good evening.\r\n\r\nGood morning.':
+                    break
+                wait_process(int(process._handle), 20)
+            else:
+                raise AssertionError('Cached paragraph order not restored')
+
+            set_text(editor, 'Guten Morgen.\r\nThe door is open.\r\nGuten Abend.')
+            wait(process, active)
+            assert text(output) == 'Good morning.\r\n\r\nGood evening.'
+            set_text(editor, 'Guten Abend.\r\n\r\nGuten Morgen.')
+            ready_with('Good evening.\r\n\r\nGood morning.')
+
+            set_text(editor, 'Guten Morgen.')
+            ready_with('Good morning.')
+            choose(target, 'fr')
+            send(window, 0x111, 102 | (1 << 16), target)
+            wait(process, lambda: text(status) == 'Ready' and bool(text(output)) and text(output) != 'Good morning.',
+                 seconds=35)
+            choose(source, 'en')
+            choose(target, 'ja')
+            set_text(editor, 'Good evening.')
+            ready_with('\u3053\u3093\u3070\u3093\u306f\u3002')
+
+            set_text(editor, '')
+            ready_with('')
+            set_text(editor, 'Good evening.')
+            send(button, 0xf5, 0, 0)
+            assert active(), 'Translate now did not bypass the debounce'
+            ready_with('\u3053\u3093\u3070\u3093\u306f\u3002')
+            post(window, 0x10, 0, 0)
+            assert process.wait(timeout=30) == 0
+            print('PASS live debounce, append/reorder/edit reuse, in-flight edits, language switch, clear and Translate now',
+                  flush=True)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=10)
+
+
 if __name__ == '__main__':
     import sys
     if len(sys.argv) == 4 and sys.argv[1] == '--distro': test_distro(sys.argv[2], sys.argv[3])
     elif len(sys.argv) == 4 and sys.argv[1] == '--distro-translate': test_distro(sys.argv[2], sys.argv[3], True)
     elif len(sys.argv) == 3 and sys.argv[1] == '--translate-main': test_distro(ROOT / 'build', sys.argv[2], True, ROOT / 'build/translate-gui.exe')
+    elif len(sys.argv) == 3 and sys.argv[1] == '--translate-live': test_live(sys.argv[2])
     elif sys.argv[1:] == ['--ocr']: test_ocr()
     elif sys.argv[1:] == ['--ocr-layout']: test_ocr(layout_only=True)
     elif len(sys.argv) == 3 and sys.argv[1] in ('--ocr','--ocr-layout'): test_ocr(sys.argv[1]=='--ocr-layout',Path(sys.argv[2]))

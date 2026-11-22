@@ -9,18 +9,21 @@ param(
 	[switch]$RestorePrompt,
 	[switch]$PrepareOnly,
 	[switch]$LaneTail,
-	[switch]$LanePartition
+	[switch]$LanePartition,
+	[switch]$ResidentPaired
 )
 $ErrorActionPreference = 'Stop'
-if ($LaneTail -and $LanePartition) { throw 'Choose either the lane tail or the final partition' }
-$laneProbe = $LaneTail -or $LanePartition
+if (@(@($LaneTail,$LanePartition,$ResidentPaired) | Where-Object { $_ }).Count -gt 1) {
+	throw 'Choose one paired decode probe'
+}
+$laneProbe = $LaneTail -or $LanePartition -or $ResidentPaired
 if ($laneProbe -and (-not $PrepareOnly -or $PromptBucket -ne 512 -or $Bits.Count -ne 1 -or $Bits[0] -ne 8)) {
 	throw 'Lane probes require -PrepareOnly -PromptBucket 512 -Bits 8'
 }
-$laneLayers = if ($LanePartition) { 24..33 } else { 33 }
+$laneLayers = if ($ResidentPaired) { 0..33 } elseif ($LanePartition) { 24..33 } else { 33 }
 $laneWeights = @('language_model.model.embed_tokens.weight','language_model.model.norm.weight')
 $laneFixtures = @('fixture/prompt/local-cos','fixture/prompt/local-sin','fixture/prompt/input')
-if ($LanePartition) { $laneFixtures += @('fixture/prompt/global-cos','fixture/prompt/global-sin') }
+if ($LanePartition -or $ResidentPaired) { $laneFixtures += @('fixture/prompt/global-cos','fixture/prompt/global-sin') }
 foreach ($laneLayer in $laneLayers) {
 	$laneFixtures += @("fixture/prompt/layer-$laneLayer/k-rope","fixture/prompt/layer-$laneLayer/v-projection")
 }
@@ -71,6 +74,7 @@ foreach ($bit in $Bits) {
 		$bindingPath = Join-Path $outputDir ('{0}-layer-{1}.gmb' -f $variant, $layer)
 		if ($LaneTail) { $bindingPath = Join-Path $outputDir 'w8a16-lane-tail.gmb' }
 		elseif ($LanePartition) { $bindingPath = Join-Path $outputDir 'w8a16-lane-partition.gmb' }
+		elseif ($ResidentPaired) { $bindingPath = Join-Path $outputDir 'w8a16-resident-paired.gmb' }
 		elseif ($PromptBucket) { $bindingPath = Join-Path $outputDir ('prompt-{0}.gmb' -f $PromptBucket) }
 		$stream = [IO.File]::Create($bindingPath)
 		$writer = New-Object IO.BinaryWriter($stream)
