@@ -34,6 +34,10 @@ changes.
 - `sh tests/benchmarks/startup.sh` — warm spawn-to-exit times and page faults
   for freestanding Linux commands, plus optional fixed-input linker replay;
   see the [benchmark instructions](../../tests/benchmarks/README.md)
+- `make benchmark-expack` — Linux x86-64 compression size, packing time and
+  raw versus packed compiler workloads, with byte-for-byte object checks
+- `make -s benchmark-expack-lzma` — optional host-only LZMA1 payload and
+  decoder study on a previously built tree; requires the liblzma development files
 - `tests/compiler/` — focused compiler checks and synthetic ncc-vs-gcc
   benchmark cases for code quality, size, and runtime tracking
 - `tests/tmp/` — scratch output and per-suite logs; safe to delete

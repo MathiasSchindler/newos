@@ -344,6 +344,9 @@ typedef struct {
     unsigned char used;
     unsigned char have_first;
     ExpackLzrepToken first;
+    ExpackLzrepToken last;
+    unsigned char previous_position;
+    unsigned char previous_slot;
 } ExpackLzrepBeamState;
 
 typedef struct {
@@ -353,9 +356,7 @@ typedef struct {
 } ExpackLzrepParseParams;
 
 typedef struct {
-    size_t *head;
-    size_t *next;
-    int available;
+    size_t *previous;
 } ExpackLzrepMatchIndex;
 
 static const ExpackLzrepParseParams expack_lzrep_fast_parse = {
@@ -377,55 +378,32 @@ static unsigned int expack_lzrep_hash3(const unsigned char *data) {
 }
 
 static void expack_lzrep_match_index_release(ExpackLzrepMatchIndex *index) {
-    if (index->head != 0) {
-        rt_free(index->head);
-    }
-    if (index->next != 0) {
-        rt_free(index->next);
-    }
-    index->head = 0;
-    index->next = 0;
-    index->available = 0;
+    rt_free(index->previous);
+    index->previous = 0;
 }
 
 static int expack_lzrep_match_index_build(const unsigned char *data, size_t size, ExpackLzrepMatchIndex *index) {
     size_t hash_count = (size_t)1U << EXPACK_LZREP_HASH_BITS;
-    size_t *tail;
+    size_t *head;
     size_t position;
 
-    index->head = 0;
-    index->next = 0;
-    index->available = 0;
-    if (hash_count > ((size_t)-1) / sizeof(*index->head) || (size == 0U ? 1U : size) > ((size_t)-1) / sizeof(*index->next)) {
-        return -1;
-    }
-    index->head = (size_t *)rt_malloc_array(hash_count, sizeof(*index->head));
-    tail = (size_t *)rt_malloc_array(hash_count, sizeof(*tail));
-    index->next = (size_t *)rt_malloc_array(size == 0U ? 1U : size, sizeof(*index->next));
-    if (index->head == 0 || tail == 0 || index->next == 0) {
-        if (tail != 0) {
-            rt_free(tail);
-        }
+    head = (size_t *)rt_malloc_array(hash_count, sizeof(*head));
+    index->previous = (size_t *)rt_malloc_array(size == 0U ? 1U : size, sizeof(*index->previous));
+    if (head == 0 || index->previous == 0) {
+        rt_free(head);
         expack_lzrep_match_index_release(index);
         return -1;
     }
-    memset(index->head, 0, hash_count * sizeof(*index->head));
-    memset(tail, 0, hash_count * sizeof(*tail));
-    memset(index->next, 0, (size == 0U ? 1U : size) * sizeof(*index->next));
+    memset(head, 0, hash_count * sizeof(*head));
     if (size >= COMPRESSION_LZSS_MIN_MATCH) {
         for (position = 0U; position <= size - COMPRESSION_LZSS_MIN_MATCH; ++position) {
             unsigned int hash = expack_lzrep_hash3(data + position);
 
-            if (tail[hash] == 0U) {
-                index->head[hash] = position + 1U;
-            } else {
-                index->next[tail[hash] - 1U] = position + 1U;
-            }
-            tail[hash] = position + 1U;
+            index->previous[position] = head[hash];
+            head[hash] = position + 1U;
         }
     }
-    rt_free(tail);
-    index->available = 1;
+    rt_free(head);
     return 0;
 }
 
@@ -461,29 +439,13 @@ static void expack_find_lzrep_matches(const unsigned char *data, size_t size, si
     if (position > size || size - position < COMPRESSION_LZSS_MIN_MATCH) {
         return;
     }
-    if (match_index != 0 && match_index->available) {
-        size_t link = match_index->head[expack_lzrep_hash3(data + position)];
-
-        while (link != 0U) {
-            candidate = link - 1U;
-            if (candidate >= position) {
-                break;
-            }
-            if (candidate >= window_start) {
-                size_t distance = position - candidate;
-                size_t length = expack_match_length_at(data, size, position, distance, EXPACK_LZREP_MAX_EXPLICIT_MATCH);
-
-                expack_lzrep_add_match(matches, match_capacity, length, (unsigned int)distance);
-            }
-            link = match_index->next[candidate];
-        }
-        return;
-    }
-    for (candidate = window_start; candidate < position; ++candidate) {
-        size_t distance = position - candidate;
+    for (candidate = match_index->previous[position]; candidate > window_start;
+         candidate = match_index->previous[candidate - 1U]) {
+        size_t distance = position - (candidate - 1U);
         size_t length = expack_match_length_at(data, size, position, distance, EXPACK_LZREP_MAX_EXPLICIT_MATCH);
 
         expack_lzrep_add_match(matches, match_capacity, length, (unsigned int)distance);
+        if (matches[match_capacity - 1U].length == EXPACK_LZREP_MAX_EXPLICIT_MATCH) break;
     }
 }
 
@@ -536,8 +498,9 @@ static void expack_lzrep_add_transition(ExpackLzrepBeamState states[EXPACK_LZREP
                                         unsigned int beam_width,
                                         unsigned int limit,
                                         unsigned int rel_position,
-                                        const ExpackLzrepBeamState *state,
+                                        unsigned int slot,
                                         const ExpackLzrepToken *token) {
+    const ExpackLzrepBeamState *state = &states[rel_position][slot];
     ExpackLzrepBeamState next_state;
     unsigned int next_position = rel_position + (unsigned int)token->length;
     unsigned int token_cost = expack_lzrep_token_cost(token, state->bit_index);
@@ -554,24 +517,22 @@ static void expack_lzrep_add_transition(ExpackLzrepBeamState states[EXPACK_LZREP
     next_state.used = 1U;
     next_state.have_first = 1U;
     next_state.first = state->have_first ? state->first : *token;
+    next_state.last = *token;
+    next_state.previous_position = (unsigned char)rel_position;
+    next_state.previous_slot = (unsigned char)slot;
     expack_lzrep_insert_state(states[next_position], beam_width, &next_state);
 }
 
-static void expack_choose_lzrep_token(const unsigned char *data, size_t size, size_t position, const ExpackLzrepMatchIndex *match_index, const ExpackLzrepParseParams *params, unsigned int last_distance, unsigned int bit_index, ExpackLzrepToken *token_out) {
+static unsigned int expack_plan_lzrep(const unsigned char *data, size_t size, size_t position, const ExpackLzrepMatchIndex *match_index, const ExpackLzrepParseParams *params, unsigned int last_distance, unsigned int bit_index, ExpackLzrepToken *plan) {
     ExpackLzrepBeamState states[EXPACK_LZREP_OPT_LOOKAHEAD + 1U][EXPACK_LZREP_OPT_BEAM_WIDTH];
     size_t remaining = size - position;
     unsigned int limit = remaining > params->lookahead ? params->lookahead : (unsigned int)remaining;
     unsigned int rel_position;
     unsigned int slot;
     unsigned int best_cost = EXPACK_LZREP_COST_MAX;
-    int have_best = 0;
+    unsigned int best_slot = 0U;
+    unsigned int count = 0U;
 
-    token_out->kind = EXPACK_LZREP_TOKEN_LITERAL;
-    token_out->length = 1U;
-    token_out->distance = 0U;
-    if (remaining == 0U) {
-        return;
-    }
     for (rel_position = 0U; rel_position <= limit; ++rel_position) {
         for (slot = 0U; slot < params->beam_width; ++slot) {
             states[rel_position][slot].used = 0U;
@@ -582,7 +543,6 @@ static void expack_choose_lzrep_token(const unsigned char *data, size_t size, si
     states[0][0].bit_index = (unsigned char)bit_index;
     states[0][0].used = 1U;
     states[0][0].have_first = 0U;
-    states[0][0].first = *token_out;
 
     for (rel_position = 0U; rel_position < limit; ++rel_position) {
         size_t absolute_position = position + (size_t)rel_position;
@@ -590,45 +550,55 @@ static void expack_choose_lzrep_token(const unsigned char *data, size_t size, si
 
         expack_find_lzrep_matches(data, size, absolute_position, match_index, matches, params->explicit_choices);
         for (slot = 0U; slot < params->beam_width; ++slot) {
-            ExpackLzrepBeamState state = states[rel_position][slot];
+            const ExpackLzrepBeamState *state = &states[rel_position][slot];
             ExpackLzrepToken token;
             unsigned int match_index;
             size_t repeat_length;
 
-            if (!state.used) {
+            if (!state->used) {
                 continue;
             }
             token.kind = EXPACK_LZREP_TOKEN_LITERAL;
             token.length = 1U;
             token.distance = 0U;
-            expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, &state, &token);
+            expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, slot, &token);
 
-            repeat_length = expack_match_length_at(data, size, absolute_position, state.last_distance, EXPACK_LZREP_MAX_REPEAT_MATCH);
+            repeat_length = expack_match_length_at(data, size, absolute_position, state->last_distance, EXPACK_LZREP_MAX_REPEAT_MATCH);
             if (repeat_length >= COMPRESSION_LZSS_MIN_MATCH) {
                 token.kind = EXPACK_LZREP_TOKEN_REPEAT;
                 token.length = (unsigned char)repeat_length;
-                token.distance = state.last_distance;
-                expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, &state, &token);
+                token.distance = state->last_distance;
+                expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, slot, &token);
             }
 
             for (match_index = 0U; match_index < params->explicit_choices && matches[match_index].length >= COMPRESSION_LZSS_MIN_MATCH; ++match_index) {
                 token.kind = EXPACK_LZREP_TOKEN_EXPLICIT;
                 token.length = (unsigned char)matches[match_index].length;
                 token.distance = (unsigned short)matches[match_index].distance;
-                expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, &state, &token);
+                expack_lzrep_add_transition(states, params->beam_width, limit, rel_position, slot, &token);
             }
         }
     }
 
     for (slot = 0U; slot < params->beam_width; ++slot) {
         if (states[limit][slot].used && states[limit][slot].have_first &&
-            (!have_best || states[limit][slot].cost < best_cost ||
-             (states[limit][slot].cost == best_cost && expack_lzrep_better_first_token(&states[limit][slot].first, token_out)))) {
+            (states[limit][slot].cost < best_cost ||
+             (states[limit][slot].cost == best_cost && expack_lzrep_better_first_token(&states[limit][slot].first, &states[limit][best_slot].first)))) {
             best_cost = states[limit][slot].cost;
-            *token_out = states[limit][slot].first;
-            have_best = 1;
+            best_slot = slot;
         }
     }
+    if (best_cost == EXPACK_LZREP_COST_MAX) return 0U;
+    /* Backtrack once per window. Commit its first half and replan the
+       overlapping tail with more context, instead of searching per token. */
+    rel_position = limit;
+    while (rel_position != 0U) {
+        const ExpackLzrepBeamState *state = &states[rel_position][best_slot];
+        rel_position = state->previous_position;
+        best_slot = state->previous_slot;
+        if (limit == remaining || rel_position < limit / 2U) plan[count++] = state->last;
+    }
+    return count;
 }
 
 static int expack_verify_lzrep_payload(const unsigned char *payload, size_t payload_size, const unsigned char *data, size_t size) {
@@ -837,13 +807,7 @@ static unsigned int expack_xlz_hash4(const unsigned char *data) {
 }
 
 static size_t expack_xlz_extension_size(size_t length) {
-    size_t bytes = 1U;
-
-    while (length >= 255U) {
-        bytes += 1U;
-        length -= 255U;
-    }
-    return bytes;
+    return 1U + length / 255U;
 }
 
 static size_t expack_xlz_match_overhead(size_t match_length, size_t distance) {
@@ -980,7 +944,8 @@ static void expack_xlz_add_match(ExpackXlzMatch *matches, unsigned int *match_co
         return;
     }
     for (i = 0U; i < *match_count; ++i) {
-        if (matches[i].length == length && matches[i].distance == distance) {
+        /* Chains visit nearer distances first; XLZ has no distance history. */
+        if (matches[i].length == length) {
             return;
         }
     }
@@ -1046,6 +1011,7 @@ static unsigned int expack_xlz_find_matches(const unsigned char *data, size_t si
                 }
                 boundary_length += 255U;
             }
+            if (length == size - position) break;
         }
         link = previous[candidate];
         attempts += 1U;
@@ -1244,6 +1210,7 @@ static int expack_compress_xlz(const unsigned char *data, size_t size, unsigned 
         unsigned int slot;
         ExpackXlzMatch matches[EXPACK_XLZ_PARSE_MATCHES];
         unsigned int match_count;
+        unsigned int cheapest = 0U;
 
         if (position > 0U) {
             expack_xlz_insert_position(data, size, position - 1U, head, previous);
@@ -1252,6 +1219,10 @@ static int expack_compress_xlz(const unsigned char *data, size_t size, unsigned 
             continue;
         }
         match_count = expack_xlz_find_matches(data, size, position, head, previous, matches);
+        for (slot = 1U; slot < state_counts[position]; ++slot) {
+            if (expack_xlz_state_at(states, position, slot)->cost <
+                expack_xlz_state_at(states, position, cheapest)->cost) cheapest = slot;
+        }
         for (slot = 0U; slot < state_counts[position]; ++slot) {
             ExpackXlzParseState *state = expack_xlz_state_at(states, position, slot);
             ExpackXlzParseState next_state;
@@ -1268,6 +1239,9 @@ static int expack_compress_xlz(const unsigned char *data, size_t size, unsigned 
             next_state.used = 1U;
             expack_xlz_insert_state(states, state_counts, position + 1U, &next_state);
 
+            /* Match transitions reset the literal anchor and have identical
+               cost from every slot except for the cost already paid. */
+            if (slot != cheapest) continue;
             for (match_index = 0U; match_index < match_count; ++match_index) {
                 size_t end_position = position + matches[match_index].length;
                 size_t match_overhead;
@@ -1383,6 +1357,8 @@ static int expack_compress_xlz(const unsigned char *data, size_t size, unsigned 
 static int expack_compress_lzrep_parse(const unsigned char *data, size_t size, const ExpackLzrepParseParams *params, unsigned char **payload_out, size_t *payload_size_out) {
     size_t bound = compression_lzss_bound(size);
     ExpackLzrepMatchIndex match_index;
+    ExpackLzrepToken plan[EXPACK_LZREP_OPT_LOOKAHEAD];
+    unsigned int plan_count = 0U;
     unsigned char *payload;
     size_t input_offset = 0U;
     size_t output_offset = 0U;
@@ -1396,9 +1372,8 @@ static int expack_compress_lzrep_parse(const unsigned char *data, size_t size, c
         return -1;
     }
     if (expack_lzrep_match_index_build(data, size, &match_index) != 0) {
-        match_index.head = 0;
-        match_index.next = 0;
-        match_index.available = 0;
+        rt_free(payload);
+        return -1;
     }
 
     while (input_offset < size) {
@@ -1407,6 +1382,7 @@ static int expack_compress_lzrep_parse(const unsigned char *data, size_t size, c
         unsigned int bit;
 
         if (output_offset >= bound) {
+            expack_lzrep_match_index_release(&match_index);
             rt_free(payload);
             return -1;
         }
@@ -1415,7 +1391,15 @@ static int expack_compress_lzrep_parse(const unsigned char *data, size_t size, c
         for (bit = 0U; bit < 8U && input_offset < size; ++bit) {
             ExpackLzrepToken token;
 
-            expack_choose_lzrep_token(data, size, input_offset, &match_index, params, last_distance, bit, &token);
+            if (plan_count == 0U) {
+                plan_count = expack_plan_lzrep(data, size, input_offset, &match_index, params, last_distance, bit, plan);
+                if (plan_count == 0U) {
+                    expack_lzrep_match_index_release(&match_index);
+                    rt_free(payload);
+                    return -1;
+                }
+            }
+            token = plan[--plan_count];
             if (token.kind == EXPACK_LZREP_TOKEN_REPEAT) {
                 if (output_offset >= bound) {
                     expack_lzrep_match_index_release(&match_index);
@@ -1508,51 +1492,6 @@ static unsigned char *expack_make_bcj_transformed_input(const unsigned char *inp
 }
 
 #include "deflate.c"
-
-static int expack_compress_xlz_bcj(const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
-    unsigned char *transformed;
-    int result;
-
-    transformed = (unsigned char *)rt_malloc(input_size == 0U ? 1U : input_size);
-    if (transformed == 0) {
-        return -1;
-    }
-    memcpy(transformed, input_data, input_size);
-    expack_x86_bcj_transform(transformed, input_size, 0);
-    result = expack_compress_xlz(transformed, input_size, payload_out, payload_size_out);
-    rt_free(transformed);
-    return result;
-}
-
-static int expack_compress_lzss_bcj_profile(const ExpackLzssProfile *profile, const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
-    unsigned char *transformed;
-    int result;
-
-    transformed = (unsigned char *)rt_malloc(input_size == 0U ? 1U : input_size);
-    if (transformed == 0) {
-        return -1;
-    }
-    memcpy(transformed, input_data, input_size);
-    expack_x86_bcj_transform(transformed, input_size, 0);
-    result = expack_compress_lzss_profile(profile, transformed, input_size, payload_out, payload_size_out);
-    rt_free(transformed);
-    return result;
-}
-
-static int expack_compress_lzss_bcj_rip_profile(const ExpackLzssProfile *profile, const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
-    unsigned char *transformed;
-    int result;
-
-    transformed = (unsigned char *)rt_malloc(input_size == 0U ? 1U : input_size);
-    if (transformed == 0) {
-        return -1;
-    }
-    memcpy(transformed, input_data, input_size);
-    expack_x86_bcj_transform(transformed, input_size, 1);
-    result = expack_compress_lzss_profile(profile, transformed, input_size, payload_out, payload_size_out);
-    rt_free(transformed);
-    return result;
-}
 
 static int expack_compress_lzss_profile(const ExpackLzssProfile *profile, const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
     size_t bound = compression_lzss_bound(input_size);
@@ -1660,10 +1599,18 @@ static int expack_lzss_profile_in_normal_portfolio(const ExpackInputFormat *form
     if (format->kind == EXPACK_FORMAT_PE_COFF) {
         return profile->profile_id == COMPRESSION_LZSS_PROFILE_WIDE_WINDOW;
     }
-    return profile->profile_id == COMPRESSION_LZSS_PROFILE_LONG_MATCH;
+    return 0;
 }
 
-static int expack_bcj_profile_in_normal_portfolio(const ExpackInputFormat *format, const ExpackLzssProfile *profile) {
+#define EXPACK_WIDE_WINDOW_MIN 8192U
+#define EXPACK_DEFLATE_MIN_SIZE 13000U
+#define EXPACK_DEFLATE_ONLY_SIZE 22000U
+
+static int expack_bcj_profile_in_normal_portfolio(const ExpackInputFormat *format, const ExpackLzssProfile *profile, size_t size) {
+    if (format->kind == EXPACK_FORMAT_ELF64_X86_64) {
+        return profile->profile_id == COMPRESSION_LZSS_PROFILE_WIDE_MATCH ||
+               (size >= EXPACK_WIDE_WINDOW_MIN && profile->profile_id == COMPRESSION_LZSS_PROFILE_WIDE_WINDOW);
+    }
     if (format->kind == EXPACK_FORMAT_PE_COFF) {
         return profile->profile_id == COMPRESSION_LZSS_PROFILE_WIDE_WINDOW;
     }
@@ -1686,20 +1633,25 @@ typedef struct {
     unsigned int lzrep_parse;
     const unsigned char *input_data;
     size_t input_size;
-    int input_pretransformed;
+    unsigned int deflate_passes;
     ExpackCandidate candidate;
     unsigned long long elapsed_ns;
     int succeeded;
     int done;
 } ExpackCandidateJob;
 
-static void expack_candidate_job_init(ExpackCandidateJob *job, unsigned int codec, const ExpackLzssProfile *profile, unsigned int lzrep_parse, const unsigned char *input_data, size_t input_size, int input_pretransformed) {
+static int expack_add_candidate_job(ExpackCandidateJob *jobs, unsigned int *job_count, unsigned int codec,
+                                    const ExpackLzssProfile *profile, unsigned int lzrep_parse,
+                                    const unsigned char *input_data, size_t input_size) {
+    ExpackCandidateJob *job;
+    if (*job_count >= EXPACK_MAX_CANDIDATE_JOBS) return -1;
+    job = jobs + *job_count;
+    *job_count += 1U;
     job->codec = codec;
     job->lzss_profile = profile;
     job->lzrep_parse = lzrep_parse;
     job->input_data = input_data;
     job->input_size = input_size;
-    job->input_pretransformed = input_pretransformed;
     job->candidate.codec = codec;
     job->candidate.lzss_profile = profile;
     job->candidate.lzrep_parse = lzrep_parse;
@@ -1733,23 +1685,14 @@ static void expack_candidate_job_init(ExpackCandidateJob *job, unsigned int code
     } else if (codec == EXPACK_CODEC_DEFLATE_BCJ) {
         job->candidate.stub = expack_deflate_bcj_stub_x86_64;
         job->candidate.stub_size = sizeof(expack_deflate_bcj_stub_x86_64);
+    } else if (codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
+        job->candidate.stub = expack_deflate_bcj_rip_stub_x86_64;
+        job->candidate.stub_size = sizeof(expack_deflate_bcj_rip_stub_x86_64);
     } else {
         job->candidate.stub = 0;
         job->candidate.stub_size = 0U;
     }
-}
-
-static int expack_add_prepared_candidate_job(ExpackCandidateJob *jobs, unsigned int *job_count, unsigned int codec, const ExpackLzssProfile *profile, unsigned int lzrep_parse, const unsigned char *input_data, size_t input_size, int input_pretransformed) {
-    if (*job_count >= EXPACK_MAX_CANDIDATE_JOBS) {
-        return -1;
-    }
-    expack_candidate_job_init(jobs + *job_count, codec, profile, lzrep_parse, input_data, input_size, input_pretransformed);
-    *job_count += 1U;
     return 0;
-}
-
-static int expack_add_candidate_job(ExpackCandidateJob *jobs, unsigned int *job_count, unsigned int codec, const ExpackLzssProfile *profile, unsigned int lzrep_parse, const unsigned char *input_data, size_t input_size) {
-    return expack_add_prepared_candidate_job(jobs, job_count, codec, profile, lzrep_parse, input_data, input_size, 0);
 }
 
 static void expack_run_candidate_job(ExpackCandidateJob *job) {
@@ -1757,7 +1700,7 @@ static void expack_run_candidate_job(ExpackCandidateJob *job) {
     unsigned long long end_ns;
     int result = -1;
 
-    if (job->codec == EXPACK_CODEC_LZSS) {
+    if (job->codec == EXPACK_CODEC_LZSS || job->codec == EXPACK_CODEC_LZSS_BCJ || job->codec == EXPACK_CODEC_LZSS_BCJ_RIP) {
         result = expack_compress_lzss_profile(job->lzss_profile, job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
     } else if (job->codec == EXPACK_CODEC_LZREP) {
         if (job->lzrep_parse == EXPACK_LZREP_PARSE_OPT) {
@@ -1765,34 +1708,13 @@ static void expack_run_candidate_job(ExpackCandidateJob *job) {
         } else {
             result = expack_compress_lzrep(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
         }
-    } else if (job->codec == EXPACK_CODEC_LZSS_BCJ) {
-        if (job->input_pretransformed) {
-            result = expack_compress_lzss_profile(job->lzss_profile, job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        } else {
-            result = expack_compress_lzss_bcj_profile(job->lzss_profile, job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        }
-    } else if (job->codec == EXPACK_CODEC_LZSS_BCJ_RIP) {
-        if (job->input_pretransformed) {
-            result = expack_compress_lzss_profile(job->lzss_profile, job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        } else {
-            result = expack_compress_lzss_bcj_rip_profile(job->lzss_profile, job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        }
     } else if (job->codec == EXPACK_CODEC_LZ4) {
         result = expack_compress_lz4_block(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-    } else if (job->codec == EXPACK_CODEC_XLZ) {
+    } else if (job->codec == EXPACK_CODEC_XLZ || job->codec == EXPACK_CODEC_XLZ_BCJ) {
         result = expack_compress_xlz(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-    } else if (job->codec == EXPACK_CODEC_XLZ_BCJ) {
-        if (job->input_pretransformed) {
-            result = expack_compress_xlz(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        } else {
-            result = expack_compress_xlz_bcj(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        }
-    } else if (job->codec == EXPACK_CODEC_DEFLATE_BCJ) {
-        if (job->input_pretransformed) {
-            result = expack_compress_deflate_transformed(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        } else {
-            result = expack_compress_deflate_bcj(job->input_data, job->input_size, &job->candidate.payload, &job->candidate.payload_size);
-        }
+    } else if (job->codec == EXPACK_CODEC_DEFLATE_BCJ || job->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
+        result = expack_compress_deflate_transformed(job->input_data, job->input_size, job->deflate_passes,
+                                                     &job->candidate.payload, &job->candidate.payload_size);
     }
     end_ns = platform_get_monotonic_time_ns();
     job->elapsed_ns = end_ns >= start_ns ? end_ns - start_ns : 0ULL;
@@ -1868,15 +1790,24 @@ static void expack_report_candidate_timing(const ExpackCandidateJob *job) {
     rt_write_cstr(1, " ns\n");
 }
 
-static int expack_select_best_payload(const ExpackInputFormat *format, const ExpackOutputBackend *backend, const unsigned char *input_data, size_t input_size, ExpackCandidate *selected_out, int report_candidates, int allow_x86_bcj, int try_all_candidates) {
+static int expack_select_best_payload(const ExpackInputFormat *format, const ExpackOutputBackend *backend, const unsigned char *input_data, size_t input_size, ExpackCandidate *selected_out, int report_candidates, int allow_x86_bcj, unsigned int mode) {
     unsigned int profile_index;
     ExpackCandidateJob jobs[EXPACK_MAX_CANDIDATE_JOBS];
     unsigned int job_count = 0U;
     unsigned int job_index;
     int have_selected = 0;
+    int failed = 0;
     int report_timings = expack_report_candidate_timings();
     unsigned char *bcj_transformed = 0;
     unsigned char *bcj_rip_transformed = 0;
+    int elf = format->kind == EXPACK_FORMAT_ELF64_X86_64;
+    int try_all_candidates = mode == EXPACK_MODE_ALL;
+    int fast = mode == EXPACK_MODE_FAST;
+    int thorough = mode == EXPACK_MODE_BEST || try_all_candidates;
+    int small = input_size < EXPACK_DEFLATE_MIN_SIZE;
+    int use_lzss = !elf || try_all_candidates || input_size < EXPACK_DEFLATE_ONLY_SIZE;
+    int use_rip = elf && allow_x86_bcj && (try_all_candidates || (!small && (!fast || use_lzss)));
+    int use_xlz = elf && (try_all_candidates || (thorough && small));
 
     expack_candidate_release(selected_out);
     for (profile_index = 0U; profile_index < sizeof(expack_lzss_profiles) / sizeof(expack_lzss_profiles[0]); ++profile_index) {
@@ -1894,7 +1825,7 @@ static int expack_select_best_payload(const ExpackInputFormat *format, const Exp
         }
     }
 
-    if (try_all_candidates && format->kind == EXPACK_FORMAT_ELF64_X86_64) {
+    if (use_xlz) {
         if (expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_XLZ, 0, EXPACK_LZREP_PARSE_FAST, input_data, input_size) != 0) {
             return -1;
         }
@@ -1902,71 +1833,56 @@ static int expack_select_best_payload(const ExpackInputFormat *format, const Exp
 
     if (allow_x86_bcj) {
         bcj_transformed = expack_make_bcj_transformed_input(input_data, input_size, 0);
+        if (bcj_transformed == 0) return -1;
     }
 
-    if (try_all_candidates && allow_x86_bcj && format->kind == EXPACK_FORMAT_ELF64_X86_64) {
-        const unsigned char *bcj_input_data = bcj_transformed != 0 ? bcj_transformed : input_data;
-        if (expack_add_prepared_candidate_job(jobs, &job_count, EXPACK_CODEC_XLZ_BCJ, 0, EXPACK_LZREP_PARSE_FAST, bcj_input_data, input_size, bcj_transformed != 0) != 0) {
-            if (bcj_transformed != 0) rt_free(bcj_transformed);
-            return -1;
-        }
-    }
+    if (use_xlz && allow_x86_bcj &&
+        expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_XLZ_BCJ, 0, EXPACK_LZREP_PARSE_FAST,
+                                 bcj_transformed, input_size) != 0) goto cleanup;
+    if (allow_x86_bcj && elf && (thorough || !small) &&
+        expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_DEFLATE_BCJ, 0, EXPACK_LZREP_PARSE_FAST,
+                                 bcj_transformed, input_size) != 0) goto cleanup;
 
-    if (allow_x86_bcj && format->kind == EXPACK_FORMAT_ELF64_X86_64 && (try_all_candidates || input_size >= 16384U)) {
-        const unsigned char *bcj_input_data = bcj_transformed != 0 ? bcj_transformed : input_data;
-        if (expack_add_prepared_candidate_job(jobs, &job_count, EXPACK_CODEC_DEFLATE_BCJ, 0, EXPACK_LZREP_PARSE_FAST, bcj_input_data, input_size, bcj_transformed != 0) != 0) {
-            if (bcj_transformed != 0) rt_free(bcj_transformed);
-            return -1;
-        }
-    }
+    if ((!elf || try_all_candidates || (!fast && small)) &&
+        expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZREP, 0, EXPACK_LZREP_PARSE_FAST,
+                                 input_data, input_size) != 0) goto cleanup;
+    if ((try_all_candidates || (thorough && small)) &&
+        expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZREP, 0, EXPACK_LZREP_PARSE_OPT,
+                                 input_data, input_size) != 0) goto cleanup;
 
-    if (expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZREP, 0, EXPACK_LZREP_PARSE_FAST, input_data, input_size) != 0) {
-        if (bcj_transformed != 0) rt_free(bcj_transformed);
-        return -1;
-    }
-
-    if (try_all_candidates) {
-        if (expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZREP, 0, EXPACK_LZREP_PARSE_OPT, input_data, input_size) != 0) {
-            if (bcj_transformed != 0) rt_free(bcj_transformed);
-            return -1;
-        }
-    }
-
-    if (allow_x86_bcj) {
-        const unsigned char *bcj_input_data = bcj_transformed != 0 ? bcj_transformed : input_data;
-
+    if (allow_x86_bcj && use_lzss) {
         for (profile_index = 0U; profile_index < sizeof(expack_lzss_profiles) / sizeof(expack_lzss_profiles[0]); ++profile_index) {
-            if (!try_all_candidates && !expack_bcj_profile_in_normal_portfolio(format, &expack_lzss_profiles[profile_index])) {
+            if (!try_all_candidates && !expack_bcj_profile_in_normal_portfolio(format, &expack_lzss_profiles[profile_index], input_size)) {
                 continue;
             }
-            if (expack_add_prepared_candidate_job(jobs, &job_count, EXPACK_CODEC_LZSS_BCJ, &expack_lzss_profiles[profile_index], EXPACK_LZREP_PARSE_FAST, bcj_input_data, input_size, bcj_transformed != 0) != 0) {
-                if (bcj_transformed != 0) rt_free(bcj_transformed);
-                return -1;
-            }
+            if (expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZSS_BCJ, &expack_lzss_profiles[profile_index],
+                                         EXPACK_LZREP_PARSE_FAST, bcj_transformed, input_size) != 0) goto cleanup;
         }
     }
 
-    if (allow_x86_bcj && format->kind == EXPACK_FORMAT_ELF64_X86_64) {
+    if (use_rip) {
         bcj_rip_transformed = expack_make_bcj_transformed_input(input_data, input_size, 1);
-        for (profile_index = 0U; profile_index < sizeof(expack_lzss_profiles) / sizeof(expack_lzss_profiles[0]); ++profile_index) {
-            const unsigned char *bcj_rip_input_data = bcj_rip_transformed != 0 ? bcj_rip_transformed : input_data;
-
+        if (bcj_rip_transformed == 0) goto cleanup;
+        if (!fast && expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_DEFLATE_BCJ_RIP, 0,
+                                              EXPACK_LZREP_PARSE_FAST, bcj_rip_transformed, input_size) != 0) goto cleanup;
+        for (profile_index = 0U; use_lzss && profile_index < sizeof(expack_lzss_profiles) / sizeof(expack_lzss_profiles[0]); ++profile_index) {
             if (!try_all_candidates && !expack_bcj_rip_profile_in_normal_portfolio(&expack_lzss_profiles[profile_index])) {
                 continue;
             }
-            if (expack_add_prepared_candidate_job(jobs, &job_count, EXPACK_CODEC_LZSS_BCJ_RIP, &expack_lzss_profiles[profile_index], EXPACK_LZREP_PARSE_FAST, bcj_rip_input_data, input_size, bcj_rip_transformed != 0) != 0) {
-                if (bcj_rip_transformed != 0) rt_free(bcj_rip_transformed);
-                if (bcj_transformed != 0) rt_free(bcj_transformed);
-                return -1;
-            }
+            if (expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZSS_BCJ_RIP, &expack_lzss_profiles[profile_index],
+                                         EXPACK_LZREP_PARSE_FAST, bcj_rip_transformed, input_size) != 0) goto cleanup;
         }
     }
 
+    for (job_index = 0U; job_index < job_count; ++job_index) {
+        jobs[job_index].deflate_passes = fast ? 1U : thorough ? 4U : 2U;
+    }
     expack_run_candidate_jobs(jobs, job_count);
     for (job_index = 0U; job_index < job_count; ++job_index) {
         ExpackCandidateJob *job = jobs + job_index;
 
         if (!job->succeeded) {
+            failed = 1;
             expack_candidate_release(&job->candidate);
             continue;
         }
@@ -1977,9 +1893,11 @@ static int expack_select_best_payload(const ExpackInputFormat *format, const Exp
         else expack_candidate_release(&job->candidate);
     }
 
-    if (bcj_rip_transformed != 0) rt_free(bcj_rip_transformed);
-    if (bcj_transformed != 0) rt_free(bcj_transformed);
-    return have_selected ? 0 : -1;
+cleanup:
+    rt_free(bcj_rip_transformed);
+    rt_free(bcj_transformed);
+    if (failed) expack_candidate_release(selected_out);
+    return have_selected && !failed ? 0 : -1;
 }
 
 static void expack_write_lzss_profile_name(unsigned int profile_id) {
@@ -2014,6 +1932,8 @@ static void expack_write_candidate_name(const ExpackCandidate *candidate) {
         rt_write_cstr(1, "xlz-bcj");
     } else if (candidate->codec == EXPACK_CODEC_DEFLATE_BCJ) {
         rt_write_cstr(1, "deflate-bcj");
+    } else if (candidate->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
+        rt_write_cstr(1, "deflate-bcj-rip");
     } else if (candidate->codec == EXPACK_CODEC_LZSS_BCJ) {
         rt_write_cstr(1, "lzss-bcj/");
         expack_write_lzss_profile_name(candidate->lzss_profile->profile_id);

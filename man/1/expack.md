@@ -6,9 +6,9 @@ expack - pack an executable while keeping it directly executable
 
 ## SYNOPSIS
 
-`expack` [`-q`] [`--all`] `INPUT` [`OUTPUT`]
+`expack` [`-q`] [`--fast` | `--best` | `--all`] `INPUT` [`OUTPUT`]
 
-`expack` `--analyze` [`--all`] `INPUT`
+`expack` `--analyze` [`--fast` | `--best` | `--all`] `INPUT`
 
 `expack` `--macho-container` [`--all`] `INPUT` [`OUTPUT`]
 
@@ -20,13 +20,48 @@ Before compression the ELF backend reconstructs a canonical execution image from
 The output contains a small unpacking stub and an encoded copy of that execution image.
 When run, the stub reconstructs the preprocessed executable image in an anonymous in-memory file and executes it with the original argument vector and environment.
 
-The first packer formats are intentionally small and local to this project. The generated stub contains the selected decoder, reconstructs the original executable in anonymous memory, writes it to a `memfd`, and then executes that file.
+For ELF the outer executable is a fixed-address `ET_EXEC` even if the original
+executable is a static PIE. The unpacked image retains its original ELF type.
+If no complete packed candidate beats the input, `expack` copies it unchanged.
+Packing is optional: each launch pays for decoding and a second exec. Compare
+both startup and real jobs, especially for programs invoked many times.
 
 LZSS is used here because its decompressor is small enough for an executable stub while still finding repeated code, strings, alignment bytes, and zero-heavy regions in static binaries. `expack` tries multiple small decoder profiles, currently an 8 KiB history window with 3..10 byte matches, a 4 KiB history window with 3..18 byte matches, a 2 KiB history window with 3..34 byte matches, and a 1 KiB history window with 3..66 byte matches. It also tries a repeat-distance LZ variant where explicit matches establish an offset and later matches may reuse that offset with a one-byte token.
 
-For x86-64 code-heavy images, `expack` also tries a reversible branch transform before LZSS and, under `--all`, XLZ. Relative `call`, `jmp`, and near conditional-branch displacements are converted to file-position targets before compression, and the selected stub converts them back after decompression and before execution. The transform is applied to the whole reconstructed image so the inverse pass restores the same byte positions, including any accidental opcode-looking bytes in data. Linux x86-64 ELF inputs of at least 16 KiB also try `deflate-bcj`, which applies the same branch transform and emits one final dynamic Deflate block. Its ELF runner is dynamic-only to keep the embedded decompressor small, so the host encoder verifies that block shape before accepting the candidate.
+The BCJ transform replaces relative x86 branch displacements with file-position
+targets. The BCJ-RIP variant also transforms selected RIP-relative loads and
+address calculations. Both operate over the whole reconstructed image and the
+matching decoder reverses the same byte positions. `deflate-bcj` and
+`deflate-bcj-rip` emit one final dynamic Deflate block. The encoder verifies
+the stream against the transformed bytes. Additional passes price literals,
+lengths and distances using the previous Huffman trees, reparse, and retain
+the smallest actual stream, including its tree description.
 
-Normal pack runs print the input size, detected format, executable-image size, each enabled candidate's payload, stub, and packed estimate, the selected codec, and the final output file size. Use `-q` to suppress that report. Use `--analyze` to inspect the same portfolio decision without writing an output file. By default `expack` evaluates the candidate set that has been useful on the freestanding tool corpus: `lzss/long-match`, `lzrep`, `lzrep-opt`, `lzss-bcj/wide-window`, `lzss-bcj/wide-match`, `lzss-bcj/medium-match`, `lzss-bcj-rip/wide-window`, `lzss-bcj-rip/wide-match`, and `deflate-bcj` for Linux x86-64 ELF images at least 16 KiB. Use `--all` to evaluate the expanded candidate set, including the slower experimental modes and `deflate-bcj` on smaller Linux x86-64 ELF inputs. Candidates that are consistently dominated for the current executable format may still be skipped so `--all` remains useful for tuning real output choices. Decoder size is counted in every reported result.
+Normal runs report input and execution-image sizes, candidate payload, stub
+and complete packed sizes, the selected codec and final file size. Use `-q`
+to suppress the report or `--analyze` to inspect it without writing output.
+Set `NEWOS_EXPACK_TIMINGS=1` for elapsed nanoseconds per candidate and
+`NEWOS_EXPACK_WORKERS=N` to limit parallelism. Parallel times can overlap.
+
+## LINUX X86-64 POLICIES
+
+The default policy uses reconstructed image size in **bytes**:
+
+| Image size | Candidates |
+| --- | --- |
+| below 8,192 | LZREP and LZSS-BCJ wide-match |
+| 8,192 to 12,999 | Also LZSS-BCJ wide-window |
+| 13,000 to 21,999 | Both wide LZSS profiles with BCJ and BCJ-RIP, and both Deflate variants |
+| 22,000 and above | Both Deflate variants |
+
+`--fast` skips LZREP and RIP-transformed Deflate and uses one Deflate pass.
+Default uses two passes. `--best` uses four and also tries plain BCJ Deflate,
+XLZ, XLZ-BCJ and the wider LZREP search on small images. `--all` is the
+experimental comparison policy; on ELF it evaluates all four LZSS profiles
+with and without the transforms, both LZREP searches, both XLZ variants and
+both four-pass Deflate variants regardless of size. The thresholds are
+heuristics, not guarantees about unseen binaries. PE and Mach-O retain
+their own default and expanded candidate sets.
 
 The executable-format layer is intentionally separate from the codec selection and packed-output writer so Mach-O and PE/COFF image backends can be added without rewriting the compression portfolio. Mach-O 64-bit executable inputs can be analyzed and compressed as exact executable images; this keeps code-signature bytes in the payload and avoids rewriting load commands. PE32+ x86-64 inputs can be analyzed with the compression portfolio. Written PE output currently supports LZSS wide-window, LZREP, and x86 branch-transform LZSS payloads inside small no-CRT Windows launchers so the result remains directly runnable.
 
@@ -43,6 +78,8 @@ The compressor can spend extra CPU on optimal match selection because packed bin
 | Option | Description |
 | --- | --- |
 | `-q`, `--quiet` | Do not print the compression-candidate report or size summary. |
+| `--fast` | Prioritize packing throughput on Linux x86-64 ELF inputs. |
+| `--best` | Spend more time searching for a smaller Linux x86-64 ELF result. |
 | `--all` | Evaluate the expanded candidate set instead of the normal reduced portfolio. |
 | `--analyze` | Report candidate sizes for `INPUT` without creating a packed executable. |
 | `--macho-container` | Explicitly request Mach-O container output; this is the default for Mach-O inputs. |

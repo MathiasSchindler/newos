@@ -116,9 +116,9 @@ fi
 
 if [ "$(uname -s 2>/dev/null || echo unknown)" = Linux ] && [ "$(uname -m 2>/dev/null || echo unknown)" = x86_64 ] && [ -x "${TEST_BIN_DIR}/expack" ] && [ -x "${TEST_BIN_DIR}/echo" ]; then
     "${TEST_BIN_DIR}/expack" --analyze "${TEST_BIN_DIR}/echo" > "$WORK_DIR/expack_freestanding_linux_analyze.out"
-    assert_file_contains "$WORK_DIR/expack_freestanding_linux_analyze.out" '^  lzss-bcj/medium-match: payload ' "expack did not evaluate the normal BCJ medium-match candidate for Linux ELF"
-    if grep -q '^  lzss-bcj/long-match: payload ' "$WORK_DIR/expack_freestanding_linux_analyze.out"; then
-        fail "expack should not evaluate BCJ long-match in the normal Linux ELF portfolio"
+    assert_file_contains "$WORK_DIR/expack_freestanding_linux_analyze.out" '^  lzss-bcj/wide-match: payload ' "expack did not evaluate BCJ wide-match for small Linux ELF"
+    if grep -Eq '^  (lzss/|lzss-bcj/(medium|long)-match:)' "$WORK_DIR/expack_freestanding_linux_analyze.out"; then
+        fail "expack should reserve dominated LZSS candidates for --all"
     fi
     if grep -q '^  lz4-block: payload ' "$WORK_DIR/expack_freestanding_linux_analyze.out"; then
         fail "expack should not evaluate LZ4-block in the normal Linux ELF portfolio"

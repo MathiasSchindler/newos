@@ -1,6 +1,4 @@
-static const unsigned char expack_deflate_bcj_stub_x86_64[] = {
 #include "deflate_stub.inc"
-};
 
 /* The runner intentionally accepts only the single final dynamic block emitted and verified below. */
 #define EXPACK_DEFLATE_MIN_MATCH 3U
@@ -125,7 +123,8 @@ static void expack_deflate_find_match(const unsigned char *data, size_t size, si
     *distance_out = best_distance;
 }
 
-static int expack_deflate_make_tokens(const unsigned char *data, size_t size, ExpackDeflateToken **tokens_out, size_t *token_count_out) {
+static int expack_deflate_make_tokens(const unsigned char *data, size_t size, ExpackDeflateToken **tokens_out,
+                                      size_t *token_count_out, int **prev_out) {
     ExpackDeflateToken *tokens;
     int *head;
     int *prev;
@@ -185,7 +184,7 @@ static int expack_deflate_make_tokens(const unsigned char *data, size_t size, Ex
         }
     }
     rt_free(head);
-    rt_free(prev);
+    *prev_out = prev;
     *tokens_out = tokens;
     *token_count_out = token_count;
     return 0;
@@ -194,6 +193,11 @@ static int expack_deflate_make_tokens(const unsigned char *data, size_t size, Ex
 static unsigned int expack_deflate_length_symbol(unsigned int length, unsigned int *extra_value_out, unsigned int *extra_bits_out) {
     unsigned int index;
 
+    if (length == EXPACK_DEFLATE_MAX_MATCH) {
+        *extra_value_out = 0U;
+        *extra_bits_out = 0U;
+        return 285U;
+    }
     for (index = 0U; index < 29U; ++index) {
         unsigned int base = expack_deflate_len_base[index];
         unsigned int limit = base + ((1U << expack_deflate_len_extra[index]) - 1U);
@@ -225,6 +229,84 @@ static unsigned int expack_deflate_distance_symbol(unsigned int distance, unsign
     *extra_value_out = 0U;
     *extra_bits_out = 0U;
     return 29U;
+}
+
+/* Price a new parse with the previous block's Huffman lengths. Unused
+   symbols need a finite price so the next tree can introduce them. */
+static size_t expack_deflate_reparse(const unsigned char *data, size_t size, const int *prev,
+                                     const unsigned char *literals, const unsigned char *distances,
+                                     ExpackDeflateToken *tokens) {
+    unsigned char length_bits[EXPACK_DEFLATE_MAX_MATCH + 1U];
+    unsigned int distance_bits[30];
+    unsigned long long cost[EXPACK_DEFLATE_MAX_MATCH + 1U];
+    unsigned int chain_limit = size > EXPACK_DEFLATE_LARGE_INPUT_THRESHOLD ?
+                               EXPACK_DEFLATE_LARGE_CHAIN_LIMIT : EXPACK_DEFLATE_CHAIN_LIMIT;
+    size_t pos;
+    size_t count = 0U;
+    unsigned int i;
+
+    for (i = EXPACK_DEFLATE_MIN_MATCH; i <= EXPACK_DEFLATE_MAX_MATCH; ++i) {
+        unsigned int value;
+        unsigned int bits;
+        unsigned int symbol = expack_deflate_length_symbol(i, &value, &bits);
+        length_bits[i] = (unsigned char)((literals[symbol] != 0U ? literals[symbol] : 10U) + bits);
+    }
+    for (i = 0U; i < 30U; ++i) {
+        distance_bits[i] = (distances[i] != 0U ? distances[i] : 8U) + expack_deflate_dist_extra[i];
+    }
+    cost[size % (EXPACK_DEFLATE_MAX_MATCH + 1U)] = 0ULL;
+    for (pos = size; pos > 0U;) {
+        size_t limit;
+        unsigned int longest = EXPACK_DEFLATE_MIN_MATCH - 1U;
+        unsigned int distance_code = 0U;
+        unsigned int attempts = 0U;
+        unsigned long long best;
+        int candidate;
+        ExpackDeflateToken *token;
+
+        --pos;
+        token = &tokens[pos];
+        token->literal = data[pos];
+        token->length = 0U;
+        token->distance = 0U;
+        best = cost[(pos + 1U) % (EXPACK_DEFLATE_MAX_MATCH + 1U)] +
+               (literals[data[pos]] != 0U ? literals[data[pos]] : 12U);
+        limit = size - pos;
+        if (limit > EXPACK_DEFLATE_MAX_MATCH) limit = EXPACK_DEFLATE_MAX_MATCH;
+        candidate = limit < EXPACK_DEFLATE_MIN_MATCH ? -1 : prev[pos];
+        /* Nearest first: only a longer match exposes new endpoints. */
+        while (candidate >= 0 && attempts++ < chain_limit) {
+            size_t distance = pos - (size_t)candidate;
+            unsigned int length = 0U;
+            if (distance > EXPACK_DEFLATE_MAX_DISTANCE) break;
+            if (data[candidate + longest] == data[pos + longest]) {
+                while (length < limit && data[candidate + length] == data[pos + length]) ++length;
+                if (length > longest) {
+                    while (distance_code < 29U && expack_deflate_dist_base[distance_code + 1U] <= distance) ++distance_code;
+                    while (longest < length) {
+                        unsigned long long bits;
+                        ++longest;
+                        bits = cost[(pos + longest) % (EXPACK_DEFLATE_MAX_MATCH + 1U)] +
+                               length_bits[longest] + distance_bits[distance_code];
+                        if (bits < best) {
+                            best = bits;
+                            token->length = (unsigned short)longest;
+                            token->distance = (unsigned short)distance;
+                        }
+                    }
+                    if (length == limit) break;
+                }
+            }
+            candidate = prev[candidate];
+        }
+        cost[pos % (EXPACK_DEFLATE_MAX_MATCH + 1U)] = best;
+    }
+    for (pos = 0U; pos < size;) {
+        size_t step = tokens[pos].length != 0U ? tokens[pos].length : 1U;
+        tokens[count++] = tokens[pos];
+        pos += step;
+    }
+    return count;
 }
 
 static void expack_deflate_count_tokens(const ExpackDeflateToken *tokens, size_t token_count, unsigned int *literal_freq, unsigned int *distance_freq) {
@@ -474,13 +556,11 @@ static unsigned int expack_deflate_rle_lengths(const unsigned char *lengths, uns
     return output_count;
 }
 
-static int expack_deflate_encode_dynamic(const unsigned char *data, size_t size, unsigned char **payload_out, size_t *payload_size_out) {
-    ExpackDeflateToken *tokens = 0;
-    size_t token_count = 0U;
+static int expack_deflate_encode_dynamic(const ExpackDeflateToken *tokens, size_t token_count, size_t size,
+                                         unsigned char *literal_lengths, unsigned char *distance_lengths,
+                                         unsigned char **payload_out, size_t *payload_size_out) {
     unsigned int literal_freq[286];
     unsigned int distance_freq[30];
-    unsigned char literal_lengths[286];
-    unsigned char distance_lengths[30];
     unsigned short literal_codes[286];
     unsigned short distance_codes[30];
     unsigned char all_lengths[316];
@@ -499,9 +579,6 @@ static int expack_deflate_encode_dynamic(const unsigned char *data, size_t size,
     unsigned int hclen_count;
     size_t index;
 
-    if (expack_deflate_make_tokens(data, size, &tokens, &token_count) != 0) {
-        return -1;
-    }
     expack_deflate_count_tokens(tokens, token_count, literal_freq, distance_freq);
     expack_deflate_build_lengths(literal_freq, 286U, 15U, literal_lengths);
     expack_deflate_build_lengths(distance_freq, 30U, 15U, distance_lengths);
@@ -530,7 +607,6 @@ static int expack_deflate_encode_dynamic(const unsigned char *data, size_t size,
         hclen_count -= 1U;
     }
     if (expack_deflate_writer_init(&writer, size) != 0) {
-        rt_free(tokens);
         return -1;
     }
     expack_deflate_write_bits(&writer, 1U, 1U);
@@ -575,7 +651,6 @@ static int expack_deflate_encode_dynamic(const unsigned char *data, size_t size,
     }
     expack_deflate_emit_code(&writer, literal_codes, literal_lengths, 256U);
     expack_deflate_flush_bits(&writer);
-    rt_free(tokens);
     if (writer.failed) {
         rt_free(writer.data);
         return -1;
@@ -786,34 +861,44 @@ static int expack_deflate_verify_dynamic(const unsigned char *payload, size_t pa
     }
 }
 
-static int expack_compress_deflate_transformed(const unsigned char *data, size_t size, unsigned char **payload_out, size_t *payload_size_out) {
-    unsigned char *payload = 0;
-    size_t payload_size = 0U;
-    int result = expack_deflate_encode_dynamic(data, size, &payload, &payload_size);
+static int expack_compress_deflate_transformed(const unsigned char *data, size_t size, unsigned int passes,
+                                               unsigned char **payload_out, size_t *payload_size_out) {
+    ExpackDeflateToken *tokens;
+    size_t token_count;
+    int *prev;
+    unsigned char literal_lengths[286];
+    unsigned char distance_lengths[30];
+    unsigned char *best = 0;
+    size_t best_size = 0U;
+    unsigned int pass;
 
-    if (result == 0 && expack_deflate_verify_dynamic(payload, payload_size, data, size) != 0) {
-        rt_free(payload);
-        result = -1;
+    if (expack_deflate_make_tokens(data, size, &tokens, &token_count, &prev) != 0) return -1;
+    for (pass = 0U; pass < passes; ++pass) {
+        unsigned char *payload = 0;
+        size_t payload_size = 0U;
+        if (pass != 0U) {
+            token_count = expack_deflate_reparse(data, size, prev, literal_lengths, distance_lengths, tokens);
+        }
+        if (expack_deflate_encode_dynamic(tokens, token_count, size, literal_lengths, distance_lengths,
+                                          &payload, &payload_size) != 0 ||
+            expack_deflate_verify_dynamic(payload, payload_size, data, size) != 0) {
+            rt_free(payload);
+            rt_free(best);
+            best = 0;
+            break;
+        }
+        if (best == 0 || payload_size < best_size) {
+            rt_free(best);
+            best = payload;
+            best_size = payload_size;
+        } else {
+            rt_free(payload);
+        }
     }
-    if (result != 0) {
-        return -1;
-    }
-    *payload_out = payload;
-    *payload_size_out = payload_size;
+    rt_free(prev);
+    rt_free(tokens);
+    if (best == 0) return -1;
+    *payload_out = best;
+    *payload_size_out = best_size;
     return 0;
-}
-
-static int expack_compress_deflate_bcj(const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
-    unsigned char *transformed;
-    int result;
-
-    transformed = (unsigned char *)rt_malloc(input_size == 0U ? 1U : input_size);
-    if (transformed == 0) {
-        return -1;
-    }
-    memcpy(transformed, input_data, input_size);
-    expack_x86_bcj_transform(transformed, input_size, 0);
-    result = expack_compress_deflate_transformed(transformed, input_size, payload_out, payload_size_out);
-    rt_free(transformed);
-    return result;
 }

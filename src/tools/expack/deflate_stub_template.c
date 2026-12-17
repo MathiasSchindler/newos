@@ -44,7 +44,6 @@ static int br_need(BitReader *br, unsigned int need) {
     return 0;
 }
 static unsigned int br_read(BitReader *br, unsigned int count) { unsigned int value = br->bits & ((1U << count) - 1U); br->bits >>= count; br->bit_count -= count; return value; }
-static unsigned int bit_reverse(unsigned int value, unsigned int count) { unsigned int out = 0; while (count-- != 0U) { out = (out << 1U) | (value & 1U); value >>= 1U; } return out; }
 
 static void huff_build(HuffmanTable *table, const uint8_t *lengths, unsigned int n) {
     unsigned int i; unsigned int code = 0;
@@ -57,7 +56,12 @@ static void huff_build(HuffmanTable *table, const uint8_t *lengths, unsigned int
 
 static int huff_decode(BitReader *br, const HuffmanTable *table) {
     unsigned int code = 0; unsigned int index = 0; unsigned int len;
-    for (len = 1U; len < 16U; ++len) { unsigned int canonical; if (br_need(br, 1U) != 0) return -1; code |= br_read(br, 1U) << (len - 1U); canonical = bit_reverse(code, len); if (canonical - table->first[len] < table->count[len]) return table->symbols[index + canonical - table->first[len]]; index += table->count[len]; }
+    for (len = 1U; len < 16U; ++len) {
+        if (br_need(br, 1U) != 0) return -1;
+        code = (code << 1U) | br_read(br, 1U);
+        if (code - table->first[len] < table->count[len]) return table->symbols[index + code - table->first[len]];
+        index += table->count[len];
+    }
     return -1;
 }
 
@@ -88,7 +92,21 @@ static int inflate_dynamic(const uint8_t *src, size_t src_size, uint8_t *dst, si
 
 static uint32_t load32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) | ((uint32_t)p[2] << 16U) | ((uint32_t)p[3] << 24U); }
 static void store32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8U); p[2] = (uint8_t)(v >> 16U); p[3] = (uint8_t)(v >> 24U); }
-static void inverse_bcj(uint8_t *data, size_t size) { size_t position = 0U; while (position + 5U < size) { if (data[position] == 0xe8U || data[position] == 0xe9U) { store32(data + position + 1U, load32(data + position + 1U) - (uint32_t)(position + 5U)); position += 5U; } else if (position + 5U < size && data[position] == 0x0fU && (data[position + 1U] & 0xf0U) == 0x80U) { store32(data + position + 2U, load32(data + position + 2U) - (uint32_t)(position + 6U)); position += 6U; } else position += 1U; } }
+static void inverse_bcj(uint8_t *data, size_t size) {
+    size_t position = 0U;
+    while (position + 5U < size) {
+        const uint8_t *p = data + position;
+        if (p[0] == 0xe8U || p[0] == 0xe9U) position += 5U;
+        else if (p[0] == 0x0fU && (p[1] & 0xf0U) == 0x80U) position += 6U;
+#if EXPACK_RIP
+        else if ((p[0] == 0x8bU || p[0] == 0x8dU) && (p[1] & 0xc7U) == 5U) position += 6U;
+        else if (position + 6U < size && (p[0] & 0xf0U) == 0x40U &&
+                 (p[1] == 0x8bU || p[1] == 0x8dU) && (p[2] & 0xc7U) == 5U) position += 7U;
+#endif
+        else { ++position; continue; }
+        store32(data + position - 4U, load32(data + position - 4U) - (uint32_t)position);
+    }
+}
 static void write_all(long fd, const uint8_t *data, size_t size) { while (size != 0U) { long n = syscall6(SYS_WRITE, fd, (long)data, (long)size, 0, 0, 0); if (n <= 0) die(); data += (size_t)n; size -= (size_t)n; } }
 
 void entry(void *stack) {

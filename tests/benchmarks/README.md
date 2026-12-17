@@ -21,6 +21,49 @@ The benchmarks currently cover:
 
 ## Usage
 
+### Executable compression and launch overhead
+
+`make benchmark-expack` builds the Linux x86-64 tree and runs
+`bash tests/benchmarks/expack.sh`. Each run creates a new directory under
+`tests/tmp/benchmarks/` containing packed trees, `packing.csv` and `launch.csv`.
+Packing time is the sum of individual spawn-to-wait measurements from `time -v`,
+not the duration of the benchmark script. The launch comparison rotates the
+order of the raw and packed compilers. It measures `ncc --version`, a small
+object compile, and compilation of the SQL tool, checking output equality.
+One warmup per case is excluded; `EXPACK_RUNS` defaults to seven measured rounds.
+
+For A/B comparisons use the **same input tree** and timer for both packers:
+
+```sh
+NEWOS_TEST_BUILD_DIR=/path/to/frozen-tree NEWOS_EXPACK=/path/to/old/expack \
+  EXPACK_MODES=default bash tests/benchmarks/expack.sh
+NEWOS_TEST_BUILD_DIR=/path/to/frozen-tree NEWOS_EXPACK=/path/to/new/expack \
+  EXPACK_MODES='fast default best' bash tests/benchmarks/expack.sh
+```
+
+`EXPACK_MODES` can also include `all` for a slow exhaustive comparison.
+`EXPACK_TIME` overrides the timer. Keep `NEWOS_EXPACK_WORKERS` fixed for
+comparisons. The input tree must contain the complete `TOOLS` list and `time`.
+
+### Optional LZMA1 research
+
+After `make freestanding`, run `make -s benchmark-expack-lzma > lzma.csv`.
+Only this host-side experiment needs liblzma headers and a linkable liblzma
+for the reference encoder. It does not add any dependency to the packer or
+generated programs. `experimental/expack/study.c` uses the real ELF image
+builder and BCJ-RIP transform, then raw LZMA1 preset 6 with a 1 MiB dictionary
+and lc=3, lp=0, pb=2. It times the reference encoder and the project's
+freestanding decoder separately, checks exact bytes, and rejects truncated
+input and a one-byte-short output buffer.
+
+The CSV reports **payload only**. `size` reports the isolated decoder object
+on stderr, excluding its stack workspace. Subtract the payload from the
+corresponding complete `--best` size to find the break-even budget for the
+entire header, decoder, inverse transform and launch code. This is a feasibility
+study, not a runnable LZMA packer mode.
+
+### Startup and linking
+
 For warm Linux x86-64 startup and optional static link measurements:
 
 ```sh

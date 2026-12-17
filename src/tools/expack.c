@@ -183,7 +183,7 @@ int main(int argc, char **argv) {
     int macho_container = 0;
     int positional_count;
     unsigned int output_kind = 0U;
-    int try_all_candidates = 0;
+    unsigned int mode = EXPACK_MODE_NORMAL;
     int quiet = 0;
     ToolOptState options;
     int opt_result;
@@ -204,12 +204,19 @@ int main(int argc, char **argv) {
     image.size = 0U;
     image.changed = 0;
 
-    tool_opt_init(&options, argc, argv, EXPACK_TOOL_NAME, "[-q] [--all] INPUT [OUTPUT]\n       expack --analyze [--all] INPUT\n       expack --macho-container [--all] INPUT [OUTPUT]");
+    tool_opt_init(&options, argc, argv, EXPACK_TOOL_NAME, "[-q] [--fast|--best|--all] INPUT [OUTPUT]\n       expack --analyze [--fast|--best|--all] INPUT\n       expack --macho-container [--all] INPUT [OUTPUT]");
     while ((opt_result = tool_opt_next(&options)) == TOOL_OPT_FLAG) {
         if (rt_strcmp(options.flag, "-q") == 0 || rt_strcmp(options.flag, "--quiet") == 0) {
             quiet = 1;
-        } else if (rt_strcmp(options.flag, "--all") == 0) {
-            try_all_candidates = 1;
+        } else if (rt_strcmp(options.flag, "--all") == 0 || rt_strcmp(options.flag, "--fast") == 0 ||
+                   rt_strcmp(options.flag, "--best") == 0) {
+            unsigned int requested = rt_strcmp(options.flag, "--fast") == 0 ? EXPACK_MODE_FAST :
+                                     rt_strcmp(options.flag, "--best") == 0 ? EXPACK_MODE_BEST : EXPACK_MODE_ALL;
+            if (mode != EXPACK_MODE_NORMAL && mode != requested) {
+                tool_write_error(EXPACK_TOOL_NAME, "choose only one of --fast, --best and --all", 0);
+                return 1;
+            }
+            mode = requested;
         } else if (rt_strcmp(options.flag, "--analyze") == 0) {
             analyze = 1;
         } else if (rt_strcmp(options.flag, "--macho-container") == 0) {
@@ -247,6 +254,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if ((mode == EXPACK_MODE_FAST || mode == EXPACK_MODE_BEST) && input_format.kind != EXPACK_FORMAT_ELF64_X86_64) {
+        tool_write_error(EXPACK_TOOL_NAME, "--fast and --best require an x86-64 ELF input", input_path);
+        rt_free(input_data);
+        return 1;
+    }
     if (expack_make_exec_image(&input_format, input_data, input_size, &image) != 0) {
         tool_write_error(EXPACK_TOOL_NAME, input_format.preprocess_error, 0);
         rt_free(input_data);
@@ -256,7 +268,7 @@ int main(int argc, char **argv) {
     if (analyze || !quiet) {
         expack_write_report_header(analyze ? "expack analyze" : "expack", &input_format, input_size, image.size, image.changed);
     }
-    if (expack_select_best_payload(&input_format, output_backend, image.data, image.size, &selected, analyze || !quiet, input_format.allow_x86_bcj, try_all_candidates) != 0) {
+    if (expack_select_best_payload(&input_format, output_backend, image.data, image.size, &selected, analyze || !quiet, input_format.allow_x86_bcj, mode) != 0) {
         tool_write_error(EXPACK_TOOL_NAME, "compression failed", 0);
         expack_release_exec_image(&image, input_data);
         rt_free(input_data);

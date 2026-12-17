@@ -6,7 +6,6 @@ build_dir=${BUILD_DIR:-build/expack-deflate-stub}
 cc=${CC:-$(command -v clang 2>/dev/null || command -v cc)}
 template_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 template_file=$template_dir/deflate_stub_template.c
-stub_file=$build_dir/deflate_stub
 linker_script=$build_dir/deflate_stub.ld
 
 mkdir -p "$build_dir"
@@ -38,18 +37,21 @@ SECTIONS
 }
 EOF
 
-"$cc" -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables \
-    -fno-asynchronous-unwind-tables -nostdlib -fno-pie -no-pie \
-    -Wl,--build-id=none -Wl,-T,"$linker_script" "$template_file" -o "$stub_file"
+for rip in 0 1; do
+    "$cc" -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables \
+        -fno-asynchronous-unwind-tables -nostdlib -fno-pie -no-pie -DEXPACK_RIP="$rip" \
+        -Wl,--build-id=none -Wl,-T,"$linker_script" "$template_file" -o "$build_dir/deflate_stub$rip"
+done
 
-python3 - "$stub_file" "$output_file" <<'PY'
+generate() {
+python3 - "$build_dir/deflate_stub$1" "$2" <<'PY'
 import pathlib
 import struct
 import subprocess
 import sys
 
 stub_path = pathlib.Path(sys.argv[1])
-output_path = pathlib.Path(sys.argv[2])
+variant = sys.argv[2]
 data = stub_path.read_bytes()
 symbols = {}
 for line in subprocess.check_output(["nm", "-n", str(stub_path)], text=True).splitlines():
@@ -76,15 +78,24 @@ payload_marker = bytes.fromhex("1122334455667788")
 original_marker = bytes.fromhex("8877665544332211")
 payload_offset = stub.find(payload_marker)
 original_offset = stub.find(original_marker)
-if payload_offset < 0 or original_offset < 0:
-    raise SystemExit("missing size patch marker")
-lines = ["/* Generated from deflate_stub_template.c. */"]
-for offset in range(0, len(stub), 12):
-    chunk = stub[offset:offset + 12]
-    suffix = "," if offset + 12 < len(stub) else ""
-    lines.append("    " + ", ".join(f"0x{byte:02x}U" for byte in chunk) + suffix)
-output_path.write_text("\n".join(lines) + "\n", encoding="ascii")
-print(f"stub_size={len(stub)}")
-print(f"payload_size_offset={payload_offset}")
-print(f"original_size_offset={original_offset}")
+if stub.count(payload_marker) != 1 or stub.count(original_marker) != 1:
+    raise SystemExit("expected one of each size patch marker")
+prefix = "EXPACK_DEFLATE_" + variant.upper()
+lines = [f"#define {prefix}_PAYLOAD_SIZE_OFFSET {payload_offset}U",
+         f"#define {prefix}_ORIGINAL_SIZE_OFFSET {original_offset}U",
+         f"static const unsigned char expack_deflate_{variant}_stub_x86_64[] = {{"]
+# Compact decimal initializers also fit ncc's 8192-byte IR line.
+for offset in range(0, len(stub), 24):
+    chunk = stub[offset:offset + 24]
+    suffix = "," if offset + 24 < len(stub) else ""
+    lines.append("    " + ",".join(str(byte) for byte in chunk) + suffix)
+print("\n".join(lines) + "\n};")
+print(f"{variant}: {len(stub)} bytes", file=sys.stderr)
 PY
+}
+{
+    echo '/* Generated from deflate_stub_template.c. */'
+    generate 0 bcj
+    generate 1 bcj_rip
+} > "$build_dir/deflate_stub.inc"
+cp "$build_dir/deflate_stub.inc" "$output_file"

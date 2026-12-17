@@ -3,7 +3,7 @@
 #include "runtime.h"
 
 typedef struct {
-    size_t cost;
+    unsigned int cost;
     unsigned short length;
     unsigned short distance;
 } CompressionLzssOptimalState;
@@ -14,9 +14,22 @@ typedef struct {
     unsigned int length_bits;
 } CompressionLzssProfile;
 
-static const size_t COMPRESSION_LZSS_COST_MAX = ((size_t)-1) / 4U;
 #define COMPRESSION_LZSS_OPTIMAL_MAX_STATES 2097152U
 #define COMPRESSION_LZSS_LAZY_LOOKAHEAD 4U
+#define LZSS_BUCKETS 8192U
+
+typedef struct {
+    unsigned short length;
+    unsigned short distance;
+} LzssMatch;
+
+typedef struct {
+    unsigned short first[LZSS_BUCKETS];
+    unsigned short last[LZSS_BUCKETS];
+    unsigned short next[COMPRESSION_LZSS_WINDOW_SIZE];
+    size_t cursor;
+    LzssMatch recent[COMPRESSION_LZSS_LAZY_LOOKAHEAD + 1U];
+} LzssIndex;
 
 static int compression_lzss_get_profile(unsigned int profile_id, CompressionLzssProfile *profile_out) {
     if (profile_out == 0) {
@@ -53,37 +66,54 @@ static unsigned int compression_lzss_length_mask(const CompressionLzssProfile *p
     return (1U << profile->length_bits) - 1U;
 }
 
-static size_t compression_lzss_find_match(const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, size_t position, unsigned int *distance_out) {
-    size_t window_start = position > (size_t)profile->window_size ? position - (size_t)profile->window_size : 0U;
-    size_t best_length = 0U;
-    unsigned int best_distance = 0U;
-    size_t candidate;
+static unsigned int lzss_hash(const unsigned char *p) {
+    return ((p[0] * 251U + p[1]) * 251U + p[2]) & (LZSS_BUCKETS - 1U);
+}
 
-    if (position >= input_size) {
-        *distance_out = 0U;
-        return 0U;
+/* Slots are one-based. Search oldest first, just like the unindexed parser,
+   and expire the oldest slot only after considering the full window. */
+static void lzss_advance(LzssIndex *index, const CompressionLzssProfile *profile,
+                         const unsigned char *input, size_t input_size, LzssMatch *match) {
+    size_t pos = index->cursor++;
+    unsigned int window = profile->window_size;
+    unsigned int slot = (unsigned int)(pos % window);
+    unsigned int hash;
+    unsigned int link;
+    size_t limit = input_size - pos;
+
+    if (match != 0) {
+        match->length = 0U;
+        match->distance = 0U;
     }
-
-    for (candidate = window_start; candidate < position; ++candidate) {
-        size_t length = 0U;
-        size_t max_length = input_size - position;
-        if (max_length > (size_t)profile->max_match) {
-            max_length = (size_t)profile->max_match;
-        }
-        while (length < max_length && input[candidate + length] == input[position + length]) {
-            length += 1U;
-        }
-        if (length > best_length && length >= COMPRESSION_LZSS_MIN_MATCH) {
-            best_length = length;
-            best_distance = (unsigned int)(position - candidate);
-            if (best_length == (size_t)profile->max_match) {
-                break;
+    if (limit < COMPRESSION_LZSS_MIN_MATCH) return;
+    if (limit > profile->max_match) limit = profile->max_match;
+    hash = lzss_hash(input + pos);
+    if (match != 0) {
+        for (link = index->first[hash]; link != 0U; link = index->next[link - 1U]) {
+            unsigned int distance = slot + 1U + window - link;
+            size_t length = 0U;
+            if (distance > window) distance -= window;
+            while (length < limit && input[pos - distance + length] == input[pos + length]) ++length;
+            if (length >= COMPRESSION_LZSS_MIN_MATCH && length > match->length) {
+                match->length = (unsigned short)length;
+                match->distance = (unsigned short)distance;
+                if (length == limit) break;
             }
         }
     }
+    if (pos >= window) index->first[lzss_hash(input + pos - window)] = index->next[slot];
+    if (index->first[hash] == 0U) index->first[hash] = (unsigned short)(slot + 1U);
+    else index->next[index->last[hash] - 1U] = (unsigned short)(slot + 1U);
+    index->last[hash] = (unsigned short)(slot + 1U);
+    index->next[slot] = 0U;
+}
 
-    *distance_out = best_distance;
-    return best_length;
+static const LzssMatch *lzss_lazy_match(LzssIndex *index, const CompressionLzssProfile *profile,
+                                        const unsigned char *input, size_t size, size_t position) {
+    LzssMatch *match = &index->recent[position % (COMPRESSION_LZSS_LAZY_LOOKAHEAD + 1U)];
+    while (index->cursor < position) lzss_advance(index, profile, input, size, 0);
+    if (index->cursor == position) lzss_advance(index, profile, input, size, match);
+    return match;
 }
 
 size_t compression_lzss_bound(size_t input_size) {
@@ -93,14 +123,6 @@ size_t compression_lzss_bound(size_t input_size) {
         return 0U;
     }
     return input_size + flag_count;
-}
-
-static int compression_lzss_add_cost(size_t left, size_t right, size_t *value_out) {
-    if (left >= COMPRESSION_LZSS_COST_MAX || right > COMPRESSION_LZSS_COST_MAX - left) {
-        return -1;
-    }
-    *value_out = left + right;
-    return 0;
 }
 
 static size_t compression_lzss_state_index(size_t position, unsigned int slot) {
@@ -115,11 +137,11 @@ static int compression_lzss_state_count(size_t input_size, size_t *state_count_o
     return 0;
 }
 
-static int compression_lzss_should_defer_match(const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, size_t position, size_t match_length) {
+static int compression_lzss_should_defer_match(LzssIndex *index, const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, size_t position, size_t match_length) {
     unsigned int skip;
     unsigned int max_skip;
 
-    if (match_length >= (size_t)profile->max_match || position + 1U >= input_size) {
+    if (match_length == 0U || match_length >= (size_t)profile->max_match || position + 1U >= input_size) {
         return 0;
     }
     max_skip = (unsigned int)(input_size - position - 1U);
@@ -127,8 +149,7 @@ static int compression_lzss_should_defer_match(const CompressionLzssProfile *pro
         max_skip = COMPRESSION_LZSS_LAZY_LOOKAHEAD;
     }
     for (skip = 1U; skip <= max_skip; ++skip) {
-        unsigned int next_distance = 0U;
-        size_t next_match_length = compression_lzss_find_match(profile, input, input_size, position + (size_t)skip, &next_distance);
+        size_t next_match_length = lzss_lazy_match(index, profile, input, input_size, position + skip)->length;
 
         if (next_match_length < COMPRESSION_LZSS_MIN_MATCH) {
             continue;
@@ -140,7 +161,7 @@ static int compression_lzss_should_defer_match(const CompressionLzssProfile *pro
     return 0;
 }
 
-static int compression_lzss_compress_lazy(const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {
+static int compression_lzss_compress_lazy(LzssIndex *index, const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {
     size_t input_offset = 0U;
     size_t output_offset = 0U;
 
@@ -159,10 +180,11 @@ static int compression_lzss_compress_lazy(const CompressionLzssProfile *profile,
         flag_offset = output_offset++;
 
         for (bit = 0U; bit < 8U && input_offset < input_size; ++bit) {
-            unsigned int distance = 0U;
-            size_t match_length = compression_lzss_find_match(profile, input, input_size, input_offset, &distance);
+            const LzssMatch *match = lzss_lazy_match(index, profile, input, input_size, input_offset);
+            unsigned int distance = match->distance;
+            size_t match_length = match->length;
 
-            if (compression_lzss_should_defer_match(profile, input, input_size, input_offset, match_length)) {
+            if (compression_lzss_should_defer_match(index, profile, input, input_size, input_offset, match_length)) {
                 match_length = 0U;
             }
 
@@ -191,7 +213,7 @@ static int compression_lzss_compress_lazy(const CompressionLzssProfile *profile,
     return 0;
 }
 
-static int compression_lzss_compress_optimal(const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {
+static int compression_lzss_compress_optimal(LzssIndex *index, const CompressionLzssProfile *profile, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {
     CompressionLzssOptimalState *states;
     size_t state_count;
     size_t position;
@@ -210,6 +232,14 @@ static int compression_lzss_compress_optimal(const CompressionLzssProfile *profi
         return -1;
     }
 
+    /* Reuse the first slot until the backward cost pass consumes it. */
+    for (position = 0U; position < input_size; ++position) {
+        CompressionLzssOptimalState *state = &states[compression_lzss_state_index(position, 0U)];
+        LzssMatch match;
+        lzss_advance(index, profile, input, input_size, &match);
+        state->length = match.length;
+        state->distance = match.distance;
+    }
     for (slot = 0U; slot < 8U; ++slot) {
         CompressionLzssOptimalState *state = &states[compression_lzss_state_index(input_size, slot)];
         state->cost = 0U;
@@ -223,24 +253,21 @@ static int compression_lzss_compress_optimal(const CompressionLzssProfile *profi
         size_t match_length;
 
         position -= 1U;
-        match_length = compression_lzss_find_match(profile, input, input_size, position, &match_distance);
+        match_length = states[compression_lzss_state_index(position, 0U)].length;
+        match_distance = states[compression_lzss_state_index(position, 0U)].distance;
 
         for (slot = 0U; slot < 8U; ++slot) {
             unsigned int next_slot = (slot + 1U) & 7U;
-            size_t token_header_cost = slot == 0U ? 1U : 0U;
-            size_t best_cost = COMPRESSION_LZSS_COST_MAX;
+            unsigned int token_header_cost = slot == 0U ? 1U : 0U;
+            /* The state limit bounds the all-literal path to less than 300 KiB. */
+            unsigned int best_cost = token_header_cost + 1U + states[compression_lzss_state_index(position + 1U, next_slot)].cost;
             unsigned short best_length = 1U;
             unsigned short best_distance = 0U;
-            size_t candidate_cost;
             size_t length;
 
-            if (compression_lzss_add_cost(token_header_cost + 1U, states[compression_lzss_state_index(position + 1U, next_slot)].cost, &candidate_cost) == 0) {
-                best_cost = candidate_cost;
-            }
-
             for (length = COMPRESSION_LZSS_MIN_MATCH; length <= match_length; ++length) {
-                if (compression_lzss_add_cost(token_header_cost + 2U, states[compression_lzss_state_index(position + length, next_slot)].cost, &candidate_cost) == 0 &&
-                    candidate_cost < best_cost) {
+                unsigned int candidate_cost = token_header_cost + 2U + states[compression_lzss_state_index(position + length, next_slot)].cost;
+                if (candidate_cost < best_cost) {
                     best_cost = candidate_cost;
                     best_length = (unsigned short)length;
                     best_distance = (unsigned short)match_distance;
@@ -299,6 +326,8 @@ static int compression_lzss_compress_optimal(const CompressionLzssProfile *profi
 
 int compression_lzss_compress_profile(unsigned int profile_id, const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {
     CompressionLzssProfile profile;
+    LzssIndex *index;
+    int result;
 
     if ((input == 0 && input_size != 0U) || output == 0 || output_size_out == 0) {
         return -1;
@@ -306,10 +335,16 @@ int compression_lzss_compress_profile(unsigned int profile_id, const unsigned ch
     if (compression_lzss_get_profile(profile_id, &profile) != 0) {
         return -1;
     }
-    if (compression_lzss_compress_optimal(&profile, input, input_size, output, output_capacity, output_size_out) == 0) {
-        return 0;
+    index = (LzssIndex *)rt_malloc(sizeof(*index));
+    if (index == 0) return -1;
+    rt_memset(index->first, 0, sizeof(index->first));
+    index->cursor = 0U;
+    result = compression_lzss_compress_optimal(index, &profile, input, input_size, output, output_capacity, output_size_out);
+    if (result != 0 && index->cursor == 0U) {
+        result = compression_lzss_compress_lazy(index, &profile, input, input_size, output, output_capacity, output_size_out);
     }
-    return compression_lzss_compress_lazy(&profile, input, input_size, output, output_capacity, output_size_out);
+    rt_free(index);
+    return result;
 }
 
 int compression_lzss_compress(const unsigned char *input, size_t input_size, unsigned char *output, size_t output_capacity, size_t *output_size_out) {

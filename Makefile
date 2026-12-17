@@ -326,6 +326,14 @@ endif
 benchmark: host compiler-benchmark
 	sh ./tests/benchmarks/run_benchmarks.sh
 
+.PHONY: benchmark-expack benchmark-expack-lzma
+benchmark-expack: freestanding
+	NEWOS_TEST_BUILD_DIR="$(abspath $(TARGET_BUILD_DIR))" bash tests/benchmarks/expack.sh
+
+benchmark-expack-lzma: $(BUILD_DIR)/expack-study
+	@size "$(BUILD_DIR)/expack-lzma1.o" >&2
+	@"$(BUILD_DIR)/expack-study" $(addprefix $(TARGET_BUILD_DIR)/,$(TOOLS))
+
 compiler-benchmark: $(BUILD_DIR)/ncc
 	COMPILER_BENCH_NCC="$(abspath $(BUILD_DIR))/ncc" sh ./tests/compiler/run_compiler_benchmarks.sh
 
@@ -751,6 +759,12 @@ endif
 
 $(BUILD_DIR)/expack: src/tools/expack.c $(EXPACK_PRIVATE_SOURCES) $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/shared/crypto/sha256.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_EXPACK_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@
+
+$(BUILD_DIR)/expack-lzma1.o: experimental/expack/lzma1.c | $(BUILD_DIR)
+	$(CC) -std=c11 -Wall -Wextra -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -c $< -o $@
+
+$(BUILD_DIR)/expack-study: experimental/expack/study.c $(BUILD_DIR)/expack-lzma1.o src/tools/expack.c $(EXPACK_PRIVATE_SOURCES) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) $(EXPACK_SIGNING_SOURCE) | $(BUILD_DIR)
+	$(CC) $(HOST_EXPACK_CFLAGS) $< $(BUILD_DIR)/expack-lzma1.o $(SHARED_SOURCES) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -llzma -o $@
 
 $(BUILD_DIR)/readelf: src/tools/readelf.c $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/shared/archive_util.h src/shared/crypto/sha256.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_READELF_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@

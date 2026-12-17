@@ -1,6 +1,7 @@
 #include "runtime.h"
 #include "tool_util.h"
 #include "tool_json_parser.h"
+#include "compression/lzss.h"
 
 static int check(int condition, const char *description) {
     if (condition) return 0;
@@ -9,10 +10,37 @@ static int check(int condition, const char *description) {
     return 1;
 }
 
+static int lzss_case(void) {
+    static unsigned char input[262161];
+    static unsigned char packed[300000];
+    static unsigned char decoded[sizeof(input)];
+    static const size_t sizes[] = {16401U, sizeof(input)};
+    size_t i;
+    unsigned int profile;
+    int failures = 0;
+
+    for (i = 0U; i < sizeof(input); ++i) {
+        input[i] = (unsigned char)((i % 8192U) * 37U + (i % 8192U) / 251U);
+    }
+    for (profile = 0U; profile <= COMPRESSION_LZSS_PROFILE_LONG_MATCH; ++profile) {
+        /* Exercise ring wraparound and the bounded-memory lazy path. */
+        for (i = 0U; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+            size_t n = sizes[i];
+            size_t size;
+            size_t written;
+            failures += check(compression_lzss_compress_profile(profile, input, n, packed, sizeof(packed), &size) == 0 &&
+                              size < n && compression_lzss_decompress_profile(profile, packed, size, decoded, n, &written) == 0 &&
+                              written == n && memcmp(decoded, input, n) == 0,
+                              "indexed LZSS round-trip across window and parser boundaries");
+        }
+    }
+    return failures;
+}
+
 static int json_case(void) {
     const char *text = "{\"name\":\"\\uD83C\\uDF33\",\"nul\":\"\\u0000\","
                        "\"n\":18446744073709551615,\"bad\":18446744073709551616}";
-    static const char *invalid[] = {
+    static const char invalid[][9] = {
         "[1,]", "01", "1e+", "\"\\q\"", "\"\\uD800\"", "\"\xc0\xaf\""
     };
     ToolJson json;
@@ -135,6 +163,7 @@ int main(void) {
                       "stream decimal flush errors propagate");
 
     failures += json_case();
+    failures += lzss_case();
     if (failures == 0) rt_write_line(1, "shared tool tests passed");
     return failures != 0;
 }

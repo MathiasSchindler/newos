@@ -123,6 +123,32 @@ if "${TEST_BIN_DIR}/expack" --analyze "$WORK_DIR/expack_bad_phdr.elf" > "$WORK_D
 fi
 assert_file_contains "$WORK_DIR/expack_bad_phdr.err" 'ELF preprocessing failed' "expack did not report preprocessing failure for an out-of-image program header table"
 
+if [ "$(uname -sm)" = "Linux x86_64" ]; then
+    if "$TEST_BIN_DIR/expack" --fast --best --analyze "$TEST_BIN_DIR/ncc" > /dev/null 2>"$WORK_DIR/modes.err"; then
+        fail "expack accepted conflicting compression modes"
+    fi
+    assert_file_contains "$WORK_DIR/modes.err" 'choose only one' "missing expack mode conflict diagnostic"
+    if "$TEST_BIN_DIR/file" "$TEST_BIN_DIR/ncc" | grep -q 'static PIE'; then
+        "$TEST_BIN_DIR/ncc" --version > "$WORK_DIR/ncc.version"
+        previous=$(wc -c < "$TEST_BIN_DIR/ncc")
+        for policy in fast default best; do
+            set --
+            if [ "$policy" != default ]; then set -- "--$policy"; fi
+            output="$WORK_DIR/ncc.$policy"
+            NEWOS_EXPACK_WORKERS=1 "$TEST_BIN_DIR/expack" "$@" "$TEST_BIN_DIR/ncc" "$output" > "$output.log"
+            current=$(wc -c < "$output")
+            [ "$current" -le "$previous" ] || fail "expack $policy grew the previous ncc result"
+            previous=$current
+            "$output" --version > "$output.version"
+            assert_files_equal "$WORK_DIR/ncc.version" "$output.version" "packed ncc $policy did not execute"
+        done
+        assert_file_contains "$WORK_DIR/ncc.fast.log" 'codec deflate-bcj,' "large fast pack did not use Deflate"
+        assert_file_contains "$WORK_DIR/ncc.best.log" '^  deflate-bcj-rip: payload ' "missing RIP variant"
+        NEWOS_EXPACK_WORKERS=4 "$TEST_BIN_DIR/expack" --best -q "$TEST_BIN_DIR/ncc" "$WORK_DIR/ncc.parallel"
+        assert_files_equal "$WORK_DIR/ncc.best" "$WORK_DIR/ncc.parallel" "parallel compression changed the best executable"
+    fi
+fi
+
 assert_command_succeeds "${TEST_BIN_DIR}/file" -i "$WORK_DIR/text.txt" > "$WORK_DIR/file_mime.out"
 assert_file_contains "$WORK_DIR/file_mime.out" 'text/plain' "file -i did not report a text mime type"
 
