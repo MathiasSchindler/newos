@@ -21,6 +21,21 @@ The benchmarks currently cover:
 
 ## Usage
 
+For warm Linux x86-64 startup and optional static link measurements:
+
+```sh
+make freestanding LINKER_REPORTS=1
+STARTUP_LINK_DIR=build/freestanding-linux-x86_64 sh tests/benchmarks/startup.sh
+```
+
+This reports median elapsed microseconds (spawn through wait), minor faults
+and major faults from the in-tree `time -v` over `STARTUP_RUNS` samples
+(default 101) after one warmup. Omit `STARTUP_LINK_DIR` to skip link replay.
+When comparing builds, vary `NEWOS_TEST_BUILD_DIR` and keep `STARTUP_TIME`
+(path to the timer) and `STARTUP_LINK_DIR` (path to a reports build with
+its original objects) fixed. Replay is a performance comparison, not a
+correctness check. Avoid concurrent workloads when measuring.
+
 Run the suite from the repository root with:
 
 make benchmark

@@ -70,7 +70,7 @@ int linker_add_global(const char *name, uint64_t value, char *error_out, size_t 
         set_link_error(error_out, error_size, "too many global symbols", name);
         return -1;
     }
-    rt_copy_string(linker_globals[linker_global_count].name, sizeof(linker_globals[linker_global_count].name), name);
+    linker_globals[linker_global_count].name = name;
     linker_globals[linker_global_count].value = value;
     linker_globals[linker_global_count].hash = hash;
     linker_globals[linker_global_count].next_index = linker_global_buckets[bucket];
@@ -79,12 +79,12 @@ int linker_add_global(const char *name, uint64_t value, char *error_out, size_t 
     return 0;
 }
 
-int find_defined_symbol_owner(const char *name) {
+const LinkDefinedSymbol *find_defined_symbol(const char *name) {
     unsigned int hash;
     unsigned int entry;
 
     if (name == 0 || name[0] == '\0') {
-        return -1;
+        return 0;
     }
     hash = linker_hash_name(name);
     entry = linker_defined_symbol_buckets[linker_symbol_bucket(hash)];
@@ -92,14 +92,14 @@ int find_defined_symbol_owner(const char *name) {
         unsigned int index = entry - 1U;
 
         if (linker_defined_symbols[index].hash == hash && rt_strcmp(linker_defined_symbols[index].name, name) == 0) {
-            return (int)linker_defined_symbols[index].object_index;
+            return &linker_defined_symbols[index];
         }
         entry = linker_defined_symbols[index].next_index;
     }
-    return -1;
+    return 0;
 }
 
-int add_defined_symbol_owner(const char *name, size_t object_index, char *error_out, size_t error_size) {
+static int add_defined_symbol_owner(const char *name, const unsigned char *symbol, size_t object_index, char *error_out, size_t error_size) {
     unsigned int hash;
     unsigned int bucket;
 
@@ -108,16 +108,16 @@ int add_defined_symbol_owner(const char *name, size_t object_index, char *error_
     }
     hash = linker_hash_name(name);
     bucket = linker_symbol_bucket(hash);
-    if (find_defined_symbol_owner(name) >= 0) {
+    if (find_defined_symbol(name) != 0) {
         return 0;
     }
     if (linker_defined_symbol_count >= LINKER_MAX_GLOBALS) {
         set_link_error(error_out, error_size, "too many global symbols", name);
         return -1;
     }
-    rt_copy_string(linker_defined_symbols[linker_defined_symbol_count].name,
-                   sizeof(linker_defined_symbols[linker_defined_symbol_count].name),
-                   name);
+    /* Input buffers remain live until all relocation and reporting passes finish. */
+    linker_defined_symbols[linker_defined_symbol_count].name = name;
+    linker_defined_symbols[linker_defined_symbol_count].symbol = symbol;
     linker_defined_symbols[linker_defined_symbol_count].object_index = object_index;
     linker_defined_symbols[linker_defined_symbol_count].hash = hash;
     linker_defined_symbols[linker_defined_symbol_count].next_index = linker_defined_symbol_buckets[bucket];
@@ -142,7 +142,7 @@ int collect_defined_symbol_owners(LinkObject *objects, size_t object_count, char
                 return -1;
             }
             if ((symbol[4] >> 4U) == STB_GLOBAL && read_u16(symbol + 6) != SHN_UNDEF &&
-                add_defined_symbol_owner(symbol_name(object, symbol), i, error_out, error_size) != 0) {
+                add_defined_symbol_owner(symbol_name(object, symbol), symbol, i, error_out, error_size) != 0) {
                 return -1;
             }
         }

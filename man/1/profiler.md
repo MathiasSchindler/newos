@@ -7,7 +7,7 @@ profiler - summarize instrumentation profiler traces
 ## SYNOPSIS
 
 ```
-profiler [-m SYMBOLS] [-n COUNT] [--sort self|total|calls|addr] [--min-self-ms N] [--min-total-ms N] [--max-events N] [--thread-summary] [--write-call-graph-profile FILE] [--csv] TRACE
+profiler [-m SYMBOLS] [-n COUNT] [--sort self|total|calls|addr] [--min-self-ms N] [--min-total-ms N] [--max-events N] [--thread-summary] [--write-call-graph-profile FILE] [--write-startup-order FILE] [--csv] TRACE
 profiler --help-instrumentation
 ```
 
@@ -222,6 +222,16 @@ Apply it to a normal optimized link with:
 
 ```sh
 linker --call-graph-profile trace.cgprofile --call-graph-order -o app @objects.rsp
+```
+
+For first-use locality rather than cumulative time, export the mapped functions
+in order of first entry in the trace. This order is independent of the report
+sort and row limit. Use `--max-events` to restrict it to a startup window.
+An order with no mapped functions is an error.
+
+```sh
+profiler -m app.map --write-startup-order app.order app.nprof
+linker --symbol-ordering-file app.order --call-graph-order -o app @objects.rsp
 ```
 
 Threaded trace lines can be mixed safely when they include thread ids:

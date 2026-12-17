@@ -19,6 +19,13 @@
 #define COMPILER_MANIFEST_MAX_BYTES (1024 * 1024)
 #define COMPILER_LTO_MAX_TRACKED_NAMES 1024
 
+/* Keep large per-mode scratch frames off unrelated command paths. */
+#if defined(__GNUC__) || defined(__clang__)
+#define DRIVER_NOINLINE __attribute__((noinline))
+#else
+#define DRIVER_NOINLINE
+#endif
+
 typedef enum {
     COMPILER_LTO_BUILD_OK = 0,
     COMPILER_LTO_BUILD_FAILED = 1,
@@ -1261,7 +1268,7 @@ static int can_use_native_static_linker(const CompilerOptions *options) {
     return options->target == COMPILER_TARGET_LINUX_X86_64 && options->no_stdlib && options->static_link;
 }
 
-static int link_executable_output_native(const CompilerOptions *options) {
+static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *options) {
     char derived_output_path[COMPILER_PATH_CAPACITY];
     char temp_paths[COMPILER_MAX_INPUT_FILES][COMPILER_PATH_CAPACITY];
     const char *object_paths[COMPILER_MAX_INPUT_FILES];
@@ -1346,7 +1353,7 @@ static int link_executable_output_native(const CompilerOptions *options) {
     return 0;
 }
 
-static int link_executable_output(const CompilerOptions *options) {
+static DRIVER_NOINLINE int link_executable_output(const CompilerOptions *options) {
     char derived_output_path[COMPILER_PATH_CAPACITY];
     char temp_paths[COMPILER_MAX_INPUT_FILES][COMPILER_PATH_CAPACITY];
     const char *output_path = pick_link_output_path(options, derived_output_path, sizeof(derived_output_path));
@@ -1501,6 +1508,10 @@ static int add_define(CompilerOptions *options, const char *spec) {
     return 0;
 }
 
+static void write_version(void) {
+    rt_write_line(1, "ncc stage0");
+}
+
 static int parse_options(int argc, char **argv, CompilerOptions *options) {
     int i;
 
@@ -1516,7 +1527,7 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
             return 1;
         }
         if (text_equals(arg, "--version")) {
-            rt_write_line(1, "ncc stage0");
+            write_version();
             return 2;
         }
         if (text_equals(arg, "--dump-tokens") || text_equals(arg, "--lex")) {
@@ -1724,7 +1735,7 @@ static int configure_preprocessor(CompilerPreprocessor *preprocessor, const Comp
     return 0;
 }
 
-static int emit_preprocessed_output(const CompilerOptions *options) {
+static DRIVER_NOINLINE int emit_preprocessed_output(const CompilerOptions *options) {
     CompilerPreprocessor preprocessor;
     CompilerSource source;
     int out_fd = 1;
@@ -1822,7 +1833,7 @@ static int write_token(int fd, const CompilerToken *token) {
     return rt_write_char(fd, '\n');
 }
 
-static int dump_tokens(const CompilerOptions *options) {
+static DRIVER_NOINLINE int dump_tokens(const CompilerOptions *options) {
     CompilerPreprocessor preprocessor;
     static CompilerSource source;
     CompilerLexer lexer;
@@ -2032,7 +2043,7 @@ static int copy_manifest_path(const char *start, const char *end, char *buffer, 
     return 0;
 }
 
-static int compile_manifest_inputs(const CompilerOptions *options) {
+static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *options) {
     static char manifest_data[COMPILER_MANIFEST_MAX_BYTES + 1U];
     char input_path[COMPILER_PATH_CAPACITY];
     char output_path[COMPILER_PATH_CAPACITY];
@@ -2122,7 +2133,7 @@ static int compile_manifest_inputs(const CompilerOptions *options) {
     return status;
 }
 
-int compiler_main(int argc, char **argv) {
+static DRIVER_NOINLINE int run_compiler(int argc, char **argv) {
     CompilerOptions options;
     size_t i;
     int parse_result = parse_options(argc, argv, &options);
@@ -2172,4 +2183,16 @@ int compiler_main(int argc, char **argv) {
     }
 
     return link_executable_output(&options);
+}
+
+int compiler_main(int argc, char **argv) {
+    if (argc == 2 && text_equals(argv[1], "--version")) {
+        write_version();
+        return 0;
+    }
+    if (argc == 2 && text_equals(argv[1], "--help")) {
+        write_usage(tool_base_name(argv[0]));
+        return 0;
+    }
+    return run_compiler(argc, argv);
 }

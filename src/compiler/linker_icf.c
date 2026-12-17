@@ -137,28 +137,16 @@ static void resolve_icf_target(LinkObject *objects,
     }
     if (shndx == SHN_UNDEF) {
         const char *name = symbol_name(source, symbol);
-        int owner = find_defined_symbol_owner(name);
-        uint32_t count;
-        uint32_t symbol_index;
+        const LinkDefinedSymbol *definition = find_defined_symbol(name);
 
         target->kind = 3;
         target->name = name;
-        if (owner < 0 || (size_t)owner >= object_count) {
+        if (definition == 0 || definition->object_index >= object_count) {
             return;
         }
-        object = &objects[owner];
-        count = (uint32_t)(object->symtab_size / object->symtab_entsize);
-        for (symbol_index = 0; symbol_index < count; ++symbol_index) {
-            const unsigned char *definition = symbol_entry(object, symbol_index);
-            if (definition != 0 && read_u16(definition + 6) != SHN_UNDEF && rt_strcmp(symbol_name(object, definition), name) == 0) {
-                symbol = definition;
-                shndx = read_u16(definition + 6);
-                break;
-            }
-        }
-        if (symbol_index == count) {
-            return;
-        }
+        object = &objects[definition->object_index];
+        symbol = definition->symbol;
+        shndx = read_u16(symbol + 6);
     }
     target->section = find_link_section(object, shndx);
     if (target->section != 0) {
@@ -332,7 +320,7 @@ static void fold_equivalence_classes(LinkObject *objects, size_t object_count) {
             candidates[i]->fold_object_index = master_object_index;
             candidates[i]->fold_section_index = master_section_index;
             candidates[i]->fold_addend = 0ULL;
-            rt_copy_string(candidates[i]->why, sizeof(candidates[i]->why), "equivalence-class ICF folded");
+            candidates[i]->why = "equivalence-class ICF folded";
         }
     }
     rt_free(candidate_objects);
@@ -536,7 +524,7 @@ void fold_identical_sections(LinkObject *objects, size_t object_count, int equiv
                         section->fold_object_index = master_object_index;
                         section->fold_section_index = master_section_index;
                         section->fold_addend = 0ULL;
-                        rt_copy_string(section->why, sizeof(section->why), "identical section folded");
+                        section->why = "identical section folded";
                         break;
                     }
                     if (section_is_readonly_data(section) && section_is_readonly_data(master)) {
@@ -547,7 +535,7 @@ void fold_identical_sections(LinkObject *objects, size_t object_count, int equiv
                             section->fold_object_index = master_object_index;
                             section->fold_section_index = master_section_index;
                             section->fold_addend = fold_addend;
-                            rt_copy_string(section->why, sizeof(section->why), "read-only suffix folded");
+                            section->why = "read-only suffix folded";
                             break;
                         }
                     }

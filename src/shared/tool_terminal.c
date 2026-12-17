@@ -3,10 +3,13 @@
 #include "tool_util.h"
 
 #if defined(NEWOS_TOOL_DEFAULT_COLOR_NEVER) && NEWOS_TOOL_DEFAULT_COLOR_NEVER
-static int tool_global_color_mode = TOOL_COLOR_NEVER;
+#define TOOL_DEFAULT_COLOR TOOL_COLOR_NEVER
 #else
-static int tool_global_color_mode = TOOL_COLOR_AUTO;
+#define TOOL_DEFAULT_COLOR TOOL_COLOR_AUTO
 #endif
+
+/* Keep the default in zero-fill storage without changing public mode values. */
+static int tool_color_override;
 
 static int env_value_is_nonzero(const char *value) {
     return value != 0 && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
@@ -53,11 +56,11 @@ int tool_parse_color_mode(const char *text, int *mode_out) {
 }
 
 void tool_set_global_color_mode(int mode) {
-    tool_global_color_mode = mode;
+    tool_color_override = mode ^ TOOL_DEFAULT_COLOR;
 }
 
 int tool_get_global_color_mode(void) {
-    return tool_global_color_mode;
+    return tool_color_override ^ TOOL_DEFAULT_COLOR;
 }
 
 int tool_should_use_color_fd(int fd, int mode) {

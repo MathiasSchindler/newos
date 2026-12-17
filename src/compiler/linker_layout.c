@@ -229,44 +229,19 @@ static LinkSection *layout_resolve_symbol_section(LinkObject *objects,
     LinkObject *object = source;
 
     if (shndx == SHN_UNDEF) {
-        int owner = find_defined_symbol_owner(symbol_name(source, symbol));
-        uint32_t count;
-        uint32_t symbol_index;
+        const LinkDefinedSymbol *definition = find_defined_symbol(symbol_name(source, symbol));
 
-        if (owner < 0 || (size_t)owner >= object_count) {
+        if (definition == 0 || definition->object_index >= object_count) {
             return 0;
         }
-        object = &objects[owner];
-        count = (uint32_t)(object->symtab_size / object->symtab_entsize);
-        for (symbol_index = 0; symbol_index < count; ++symbol_index) {
-            const unsigned char *definition = symbol_entry(object, symbol_index);
-
-            if (definition != 0 && read_u16(definition + 6) != SHN_UNDEF &&
-                rt_strcmp(symbol_name(object, definition), symbol_name(source, symbol)) == 0) {
-                shndx = read_u16(definition + 6);
-                break;
-            }
-        }
-        if (symbol_index == count) {
-            return 0;
-        }
+        object = &objects[definition->object_index];
+        shndx = read_u16(definition->symbol + 6);
     }
     if (shndx == SHN_ABS || shndx == SHN_UNDEF) {
         return 0;
     }
     *object_out = object;
     return find_link_section(object, shndx);
-}
-
-static int layout_queue_contains(LinkSection *const *queue, size_t count, const LinkSection *section) {
-    size_t index;
-
-    for (index = 0U; index < count; ++index) {
-        if (queue[index] == section) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static uint64_t next_layout_rank(const LinkObject *objects, size_t object_count) {
@@ -623,6 +598,7 @@ static void rank_call_graph_sections(LinkObject *objects, size_t object_count, c
                 if (section->layout_rank == LINKER_UNPLACED_OFFSET) {
                     section->layout_rank = rank++;
                 }
+                section->queued = 1;
                 queue[tail] = section;
                 queue_objects[tail++] = object;
             }
@@ -654,12 +630,13 @@ static void rank_call_graph_sections(LinkObject *objects, size_t object_count, c
                 target_object = &objects[target->fold_object_index];
                 target = &target_object->sections[target->fold_section_index];
             }
-            if (target == 0 || !target->live || (target->flags & SHF_EXECINSTR) == 0ULL || layout_queue_contains(queue, tail, target)) {
+            if (target == 0 || !target->live || (target->flags & SHF_EXECINSTR) == 0ULL || target->queued) {
                 continue;
             }
             if (target->layout_rank == LINKER_UNPLACED_OFFSET) {
                 target->layout_rank = rank++;
             }
+            target->queued = 1;
             queue[tail] = target;
             queue_objects[tail++] = target_object;
         }
@@ -681,6 +658,7 @@ int layout_objects(LinkObject *objects, size_t object_count, const char *entry_s
         size_t section_index;
         for (section_index = 0U; section_index < objects[object_index].section_count; ++section_index) {
             objects[object_index].sections[section_index].layout_rank = LINKER_UNPLACED_OFFSET;
+            objects[object_index].sections[section_index].queued = 0;
         }
     }
     if (symbol_ordering_file != 0 && symbol_ordering_file[0] != '\0' &&
@@ -757,7 +735,7 @@ static void write_load_header(unsigned char *output, uint64_t program_header_off
 
     write_u32(program + 0, PT_LOAD);
     write_u32(program + 4, flags);
-    write_u64(program + 8, offset);
+    write_u64(program + 8, file_size == 0ULL ? 0ULL : offset);
     write_u64(program + 16, LINKER_BASE_VADDR + offset);
     write_u64(program + 24, LINKER_BASE_VADDR + offset);
     write_u64(program + 32, file_size);
@@ -774,7 +752,8 @@ void write_elf_header(unsigned char *output,
                       uint64_t bss_size,
                       uint64_t file_size,
                       uint64_t memory_size,
-                      int tiny) {
+                      int tiny,
+                      int static_pie) {
     uint16_t program_count = tiny ? 1U : (data_size != 0 || bss_size != 0 ? 2U : 1U);
     uint64_t segment_alignment = tiny ? 1U : 0x1000U;
     uint64_t program_header_offset = tiny ? ELF64_EHDR_SIZE - ELF64_TINY_PHDR_OVERLAP : ELF64_EHDR_SIZE;
@@ -787,7 +766,7 @@ void write_elf_header(unsigned char *output,
     output[5] = ELFDATA2LSB;
     output[6] = EV_CURRENT;
     output[7] = 0U;
-    write_u16(output + 16, ET_EXEC);
+    write_u16(output + 16, static_pie ? ET_DYN : ET_EXEC);
     write_u16(output + 18, EM_X86_64);
     write_u32(output + 20, EV_CURRENT);
     write_u64(output + 24, entry);
@@ -820,6 +799,6 @@ void write_elf_header(unsigned char *output,
                 data_file_size = data_size;
             }
         }
-        write_load_header(output, program_header_offset, 1U, PF_R | PF_W, data_file_offset, data_file_size, data_size + bss_size, segment_alignment);
+        write_load_header(output, program_header_offset, 1U, PF_R | PF_W, data_file_offset, data_file_size, memory_size - data_file_offset, segment_alignment);
     }
 }

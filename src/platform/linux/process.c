@@ -4,15 +4,9 @@
 
 _Static_assert(sizeof(struct linux_termios) <= PLATFORM_TERMINAL_STATE_CAPACITY, "PlatformTerminalState is too small");
 
-#define LINUX_ENV_MAX_ENTRIES 256
-#define LINUX_ENV_ENTRY_CAPACITY 1024
-#define LINUX_ENV_RAW_CAPACITY (LINUX_ENV_MAX_ENTRIES * LINUX_ENV_ENTRY_CAPACITY)
-
-static char linux_env_raw[LINUX_ENV_RAW_CAPACITY];
-static char *linux_env_entries[LINUX_ENV_MAX_ENTRIES + 1];
-static size_t linux_env_count = 0U;
-static size_t linux_env_raw_used = 0U;
-static int linux_env_initialized = 0;
+static char **linux_env_entries;
+static size_t linux_env_capacity;
+static size_t linux_env_count;
 static int linux_random_fd = -2;
 
 typedef struct {
@@ -91,118 +85,50 @@ static int linux_env_name_matches(const char *entry, const char *name) {
     return name[i] == '\0' && entry[i] == '=';
 }
 
-static int linux_compact_env_entries(void) {
-    size_t used = 0U;
-    size_t i;
-
-    for (i = 0U; i < linux_env_count; ++i) {
-        char *entry = linux_env_entries[i];
-        size_t entry_len;
-
-        if (entry == 0 || entry[0] == '\0') {
-            continue;
-        }
-
-        entry_len = rt_strlen(entry) + 1U;
-        if (used + entry_len > sizeof(linux_env_raw)) {
-            return -1;
-        }
-
-        memmove(linux_env_raw + used, entry, entry_len);
-        linux_env_entries[i] = linux_env_raw + used;
-        used += entry_len;
-    }
-
-    linux_env_raw_used = used;
-    if (linux_env_raw_used < sizeof(linux_env_raw)) {
-        linux_env_raw[linux_env_raw_used] = '\0';
-        linux_env_raw_used += 1U;
-    }
-    linux_env_entries[linux_env_count] = 0;
-    return 0;
+static char **linux_environment(void) {
+    return linux_env_entries != 0 ? linux_env_entries : __newos_environ;
 }
 
-static int linux_write_env_entry(size_t index, const char *name, const char *value) {
-    size_t name_len;
-    size_t value_len;
-    size_t total_len;
-    char *entry;
-
-    if (index >= LINUX_ENV_MAX_ENTRIES || name == 0) {
-        return -1;
+static size_t linux_environment_count(void) {
+    if (linux_env_entries == 0) {
+        while (__newos_environ[linux_env_count] != 0) linux_env_count++;
     }
-    name_len = rt_strlen(name);
-    value_len = value != 0 ? rt_strlen(value) : 0U;
-    total_len = name_len + 1U + value_len + 1U;
-
-    if (total_len > sizeof(linux_env_raw)) {
-        return -1;
-    }
-    if (linux_env_raw_used + total_len > sizeof(linux_env_raw)) {
-        if (linux_compact_env_entries() != 0 || linux_env_raw_used + total_len > sizeof(linux_env_raw)) {
-            return -1;
-        }
-    }
-
-    entry = linux_env_raw + linux_env_raw_used;
-    memcpy(entry, name, name_len);
-    entry[name_len] = '=';
-    if (value_len > 0U) {
-        memcpy(entry + name_len + 1U, value, value_len);
-    }
-    entry[name_len + 1U + value_len] = '\0';
-    linux_env_entries[index] = entry;
-    linux_env_raw_used += total_len;
-    return 0;
+    return linux_env_count;
 }
 
-static void linux_env_ensure_loaded(void) {
-    long fd;
-    long bytes;
-    size_t start = 0U;
-    size_t i;
+/* One ownership byte per slot follows the pointer vector. */
+static unsigned char *linux_env_owned(void) {
+    return (unsigned char *)(linux_env_entries + linux_env_capacity);
+}
 
-    if (linux_env_initialized) {
-        return;
+static int linux_reserve_env(void) {
+    char **entries;
+    size_t capacity;
+    unsigned char *owned;
+
+    if (linux_env_count + 1U < linux_env_capacity) return 0;
+    capacity = (linux_environment_count() + 2U) * 2U;
+    entries = rt_malloc_array(capacity, sizeof(*entries) + 1U);
+    if (entries == 0) return -1;
+    owned = (unsigned char *)(entries + capacity);
+    memcpy(entries, linux_environment(), (linux_env_count + 1U) * sizeof(*entries));
+    if (linux_env_entries != 0) {
+        memcpy(owned, linux_env_owned(), linux_env_count);
+        rt_free(linux_env_entries);
+    } else {
+        rt_memset(owned, 0, linux_env_count);
     }
-    linux_env_initialized = 1;
-    linux_env_count = 0U;
-    linux_env_raw_used = 0U;
-    fd = linux_syscall4(LINUX_SYS_OPENAT, LINUX_AT_FDCWD, (long)"/proc/self/environ", LINUX_O_RDONLY, 0);
-    if (fd < 0) {
-        linux_env_entries[0] = 0;
-        return;
-    }
-    bytes = linux_syscall3(LINUX_SYS_READ, fd, (long)linux_env_raw, (long)(sizeof(linux_env_raw) - 1U));
-    linux_syscall1(LINUX_SYS_CLOSE, fd);
-    if (bytes <= 0) {
-        linux_env_entries[0] = 0;
-        return;
-    }
-    linux_env_raw[bytes] = '\0';
-    linux_env_raw_used = (size_t)bytes + 1U;
-    for (i = 0U; i < (size_t)bytes && linux_env_count < LINUX_ENV_MAX_ENTRIES; ++i) {
-        if (linux_env_raw[i] == '\0') {
-            if (i > start) {
-                linux_env_entries[linux_env_count] = linux_env_raw + start;
-                linux_env_count += 1U;
-            }
-            start = i + 1U;
-        }
-    }
-    if (start < (size_t)bytes && linux_env_count < LINUX_ENV_MAX_ENTRIES) {
-        linux_env_entries[linux_env_count] = linux_env_raw + start;
-        linux_env_count += 1U;
-    }
-    linux_env_entries[linux_env_count] = 0;
+    linux_env_entries = entries;
+    linux_env_capacity = capacity;
+    return 0;
 }
 
 static int linux_find_env_index(const char *name) {
     size_t i;
 
-    linux_env_ensure_loaded();
-    for (i = 0U; i < linux_env_count; ++i) {
-        if (linux_env_name_matches(linux_env_entries[i], name)) {
+    char **entries = linux_environment();
+    for (i = 0U; entries[i] != 0; ++i) {
+        if (linux_env_name_matches(entries[i], name)) {
             return (int)i;
         }
     }
@@ -216,8 +142,7 @@ static void linux_child_exit(int status) {
 }
 
 static void linux_try_exec(const char *path, char *const argv[]) {
-    linux_env_ensure_loaded();
-    linux_syscall3(LINUX_SYS_EXECVE, (long)path, (long)argv, (long)linux_env_entries);
+    linux_syscall3(LINUX_SYS_EXECVE, (long)path, (long)argv, (long)linux_environment());
 }
 
 typedef struct {
@@ -345,7 +270,7 @@ const char *platform_getenv(const char *name) {
     if (index < 0) {
         return 0;
     }
-    entry = linux_env_entries[index];
+    entry = linux_environment()[index];
     while (*entry != '\0' && *entry != '=') {
         entry += 1;
     }
@@ -353,32 +278,37 @@ const char *platform_getenv(const char *name) {
 }
 
 const char *platform_getenv_entry(size_t index) {
-    linux_env_ensure_loaded();
-    return index < linux_env_count ? linux_env_entries[index] : 0;
+    return index < linux_environment_count() ? linux_environment()[index] : 0;
 }
 
 int platform_setenv(const char *name, const char *value, int overwrite) {
     int index;
+    size_t name_len;
+    size_t value_len;
+    char *entry;
 
     if (!linux_is_valid_env_name(name)) {
         return -1;
     }
-    linux_env_ensure_loaded();
     index = linux_find_env_index(name);
-    if (index >= 0) {
-        if (!overwrite) {
-            return 0;
-        }
-        return linux_write_env_entry((size_t)index, name, value != 0 ? value : "");
+    if (index >= 0 && !overwrite) return 0;
+    if (linux_reserve_env() != 0) return -1;
+    if (value == 0) value = "";
+    name_len = rt_strlen(name);
+    value_len = rt_strlen(value);
+    entry = rt_malloc(name_len + value_len + 2U);
+    if (entry == 0) return -1;
+    memcpy(entry, name, name_len);
+    entry[name_len] = '=';
+    memcpy(entry + name_len + 1U, value, value_len + 1U);
+    if (index < 0) {
+        index = (int)linux_env_count++;
+        linux_env_entries[linux_env_count] = 0;
+    } else if (linux_env_owned()[index]) {
+        rt_free(linux_env_entries[index]);
     }
-    if (linux_env_count >= LINUX_ENV_MAX_ENTRIES) {
-        return -1;
-    }
-    if (linux_write_env_entry(linux_env_count, name, value != 0 ? value : "") != 0) {
-        return -1;
-    }
-    linux_env_count += 1U;
-    linux_env_entries[linux_env_count] = 0;
+    linux_env_entries[index] = entry;
+    linux_env_owned()[index] = 1;
     return 0;
 }
 
@@ -393,26 +323,29 @@ int platform_unsetenv(const char *name) {
     if (index < 0) {
         return 0;
     }
+    if (linux_reserve_env() != 0) return -1;
+    if (linux_env_owned()[index]) rt_free(linux_env_entries[index]);
     for (i = (size_t)index; i + 1U < linux_env_count; ++i) {
         linux_env_entries[i] = linux_env_entries[i + 1U];
+        linux_env_owned()[i] = linux_env_owned()[i + 1U];
     }
-    if (linux_env_count > 0U) {
-        linux_env_count -= 1U;
-        linux_env_entries[linux_env_count] = 0;
-    }
-    if (linux_env_count == 0U) {
-        linux_env_raw_used = 0U;
-        linux_env_raw[0] = '\0';
-    }
+    linux_env_entries[--linux_env_count] = 0;
     return 0;
 }
 
 int platform_clearenv(void) {
-    linux_env_ensure_loaded();
+    static char *empty[1];
+    size_t i;
+    if (linux_env_entries != 0) {
+        for (i = 0U; i < linux_env_count; ++i) {
+            if (linux_env_owned()[i]) rt_free(linux_env_entries[i]);
+        }
+        rt_free(linux_env_entries);
+        linux_env_entries = 0;
+        linux_env_capacity = 0U;
+    }
+    __newos_environ = empty;
     linux_env_count = 0U;
-    linux_env_raw_used = 0U;
-    linux_env_raw[0] = '\0';
-    linux_env_entries[0] = 0;
     return 0;
 }
 

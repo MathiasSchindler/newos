@@ -35,6 +35,7 @@
 #define ELFDATA2LSB   1U
 #define EV_CURRENT    1U
 #define ET_EXEC       2U
+#define ET_DYN        3U
 #define ET_REL        1U
 #define EM_X86_64     62U
 #define PT_LOAD       1U
@@ -104,12 +105,13 @@ typedef struct {
     LinkSectionKind kind;
     int           live;
     int           folded;
+    int           queued;
     size_t        fold_object_index;
     size_t        fold_section_index;
     uint64_t      fold_addend;
     size_t        parent_object_index;
     size_t        parent_section_index;
-    char          why[COMPILER_PATH_CAPACITY];
+    const char   *why;
 } LinkSection;
 
 typedef struct {
@@ -165,14 +167,15 @@ typedef struct {
 } LinkObject;
 
 typedef struct {
-    char     name[COMPILER_PATH_CAPACITY];
+    const char *name;
     uint64_t value;
     unsigned int hash;
     unsigned int next_index;
 } LinkGlobal;
 
 typedef struct {
-    char   name[COMPILER_PATH_CAPACITY];
+    const char *name;
+    const unsigned char *symbol;
     size_t object_index;
     unsigned int hash;
     unsigned int next_index;
@@ -183,7 +186,6 @@ typedef struct {
     size_t   section_index;
     uint64_t offset;
     uint64_t length;
-    int      emitted;
 } LinkMergeStringRecord;
 
 /* ── global state (defined in their owning modules) ──────────────────────── */
@@ -292,8 +294,7 @@ int load_archive(const char *path, LinkObject *objects, size_t *object_count, ch
 int  linker_find_global(const char *name);
 int  linker_add_global(const char *name, uint64_t value, char *error_out, size_t error_size);
 void reset_global_index(void);
-int  find_defined_symbol_owner(const char *name);
-int  add_defined_symbol_owner(const char *name, size_t object_index, char *error_out, size_t error_size);
+const LinkDefinedSymbol *find_defined_symbol(const char *name);
 int  collect_defined_symbol_owners(LinkObject *objects, size_t object_count, char *error_out, size_t error_size);
 
 /* ── linker_gc.c ─────────────────────────────────────────────────────────── */
@@ -321,14 +322,14 @@ void count_executable_suffix_fold_candidates(LinkObject *objects, size_t object_
 
 /* ── linker_reloc.c ──────────────────────────────────────────────────────── */
 int collect_globals(LinkObject *objects, size_t object_count, char *error_out, size_t error_size);
-int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *output, char *error_out, size_t error_size);
+int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *output, int static_pie, char *error_out, size_t error_size);
 void count_short_jump_relaxation_candidates(LinkObject *objects, size_t object_count, uint64_t *sites_out, uint64_t *bytes_out);
 
 /* ── linker_layout.c ─────────────────────────────────────────────────────── */
 int      layout_objects(LinkObject *objects, size_t object_count, const char *entry_symbol, int call_graph_order, const char *symbol_ordering_file, const char *call_graph_profile, uint64_t *text_size_out, uint64_t *data_size_out, uint64_t *bss_size_out, char *error_out, size_t error_size);
 uint64_t max_live_section_alignment(const LinkObject *objects, size_t object_count, LinkSectionKind kind);
 void     copy_sections(LinkObject *objects, size_t object_count, unsigned char *output);
-void     write_elf_header(unsigned char *output, uint64_t entry, uint64_t text_file_offset, uint64_t text_size, uint64_t data_file_offset, uint64_t data_size, uint64_t bss_size, uint64_t file_size, uint64_t memory_size, int tiny);
+void     write_elf_header(unsigned char *output, uint64_t entry, uint64_t text_file_offset, uint64_t text_size, uint64_t data_file_offset, uint64_t data_size, uint64_t bss_size, uint64_t file_size, uint64_t memory_size, int tiny, int static_pie);
 
 /* ── linker_report.c ─────────────────────────────────────────────────────── */
 #if COMPILER_LINKER_ENABLE_REPORTING

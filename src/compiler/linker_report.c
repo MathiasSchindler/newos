@@ -196,6 +196,38 @@ static uint64_t count_live_relocations(const LinkObject *objects, size_t object_
     return count;
 }
 
+static int write_page_stats(int fd, LinkObject *objects, size_t object_count, uint64_t file_size,
+                            uint64_t memory_size, uint64_t text_end, uint64_t data_offset, int writable) {
+    uint64_t data_bytes = writable && file_size > data_offset ? file_size - data_offset : 0ULL;
+    uint64_t data_pages = (data_bytes + 4095ULL) / 4096ULL;
+    uint64_t rw_pages = writable ? (memory_size - data_offset + 4095ULL) / 4096ULL : 0ULL;
+    size_t i;
+
+    if (rt_write_cstr(fd, "\n4K pages file/rx/rw-file/rw-zero: ") != 0 ||
+        rt_write_uint(fd, (file_size + 4095ULL) / 4096ULL) != 0 || rt_write_char(fd, '/') != 0 ||
+        rt_write_uint(fd, (text_end + 4095ULL) / 4096ULL) != 0 || rt_write_char(fd, '/') != 0 ||
+        rt_write_uint(fd, data_pages) != 0 || rt_write_char(fd, '/') != 0 ||
+        rt_write_uint(fd, rw_pages - data_pages) != 0 ||
+        rt_write_cstr(fd, "\nrw file bytes: ") != 0 || rt_write_uint(fd, data_bytes) != 0) return -1;
+    if (data_bytes == 0ULL) return 0;
+    for (i = 0U; i < object_count; ++i) {
+        size_t j;
+        for (j = 0U; j < objects[i].section_count; ++j) {
+            const LinkSection *section = &objects[i].sections[j];
+            uint64_t start = data_offset + (data_pages - 1ULL) * 4096ULL;
+            uint64_t end = section->out_offset + section->size;
+            if (!section->live || section->folded || section->kind != LINK_SECTION_DATA) continue;
+            if (start < section->out_offset) start = section->out_offset;
+            if (end > file_size) end = file_size;
+            if (start >= end) continue;
+            if (rt_write_cstr(fd, "\nlast rw page: ") != 0 || rt_write_uint(fd, end - start) != 0 ||
+                rt_write_char(fd, ' ') != 0 || rt_write_cstr(fd, section_name(&objects[i], section->index)) != 0 ||
+                rt_write_char(fd, ' ') != 0 || rt_write_cstr(fd, objects[i].path) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
 int write_link_stats(int fd,
                      LinkObject *objects,
                      size_t object_count,
@@ -310,6 +342,8 @@ int write_link_stats(int fd,
     if (rt_write_uint(fd, file_size) != 0) return -1;
     if (rt_write_cstr(fd, "/") != 0) return -1;
     if (rt_write_uint(fd, memory_size) != 0) return -1;
+    if (!tiny && write_page_stats(fd, objects, object_count, file_size, memory_size,
+                                  text_file_offset + text_size, data_file_offset, has_writable_segment) != 0) return -1;
     if (rt_write_cstr(fd, "\nheaders/padding: ") != 0) return -1;
     if (rt_write_uint(fd, header_size) != 0) return -1;
     if (rt_write_cstr(fd, "/") != 0) return -1;

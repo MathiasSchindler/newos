@@ -4,6 +4,9 @@
 #include "platform.h"
 #include "runtime.h"
 
+/* Borrowed initial process environment, supplied by the Linux crt0. */
+extern char **__newos_environ;
+
 #if defined(__x86_64__)
 #include "../../arch/x86_64/linux/syscall.h"
 #elif defined(__aarch64__)

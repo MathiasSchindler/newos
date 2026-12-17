@@ -26,6 +26,9 @@ changes.
 - `tests/suites/userland.sh` — isolated shell-session checks run through
   `scripts/test.sh` and `scripts/run-userland.sh`
 - `tests/benchmarks/` — performance comparisons against host-system tools
+- `sh tests/benchmarks/startup.sh` — warm spawn-to-exit times and page faults
+  for freestanding Linux commands, plus optional fixed-input linker replay;
+  see the [benchmark instructions](../../tests/benchmarks/README.md)
 - `tests/compiler/` — focused compiler checks and synthetic ncc-vs-gcc
   benchmark cases for code quality, size, and runtime tracking
 - `tests/tmp/` — scratch output and per-suite logs; safe to delete

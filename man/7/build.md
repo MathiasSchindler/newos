@@ -56,6 +56,10 @@ The Linux freestanding build is the primary Linux target without libc.
 - writes binaries to `build/freestanding-linux-$(TARGET_ARCH)/`
 - uses `src/platform/linux/` plus `src/arch/$(TARGET_ARCH)/linux/`
 - links with the minimal `crt0.S` entry path and direct syscalls
+- borrows the kernel's initial `envp` directly. No procfs read or fixed-size
+  environment copy is needed. Only mutation allocates a pointer vector and
+  owned replacement strings. On x86-64 the project linker can discard the
+  CRT environment store and slot when section GC finds no environment users.
 - defaults to static ELF output with section garbage collection, safe ICF,
   entry-rooted call-graph ordering, and page-separated RX/RW load segments
 - supports opt-in profile-guided final layout: build once with `PROFILE=1
@@ -63,11 +67,29 @@ The Linux freestanding build is the primary Linux target without libc.
   map and trace, then pass `--call-graph-profile=FILE` in `LINKER_FLAGS` for a
   targeted normal build. Profiles remain opt-in because their quality depends
   on a representative workload.
+- `LINKER_REPORTS=1` also saves `.tool-objects/NAME.full.list` for replaying
+  individual Linux x86-64 links with `linker @FILE`. For a first-use profile,
+  use `profiler --write-startup-order FILE` and `--symbol-ordering-file=FILE`
+  instead of the weighted call-graph profile.
 - omits section headers from final project-linker output; explicit `--tiny`
   builds additionally overlap the final six ELF-header bytes with the first
   program header and may use one RWX segment when writable state is present
 - includes freestanding stack-canary runtime support, with compiler stack-protector instrumentation controlled by `FREESTANDING_STACK_CFLAGS`
 - is where Linux ABI, start-up, and libc-dependency mistakes become visible
+
+The Linux x86-64 project linker defaults to fixed-address static `ET_EXEC`.
+To experiment with relocation-free static PIE, use a **separate** output
+directory (the builder replaces its output tree):
+
+```sh
+NEWLINKER_EXTRA_CFLAGS='-fPIE -fvisibility=hidden' \
+LINKER_FLAGS='--static-pie --gc-sections --icf=safe --call-graph-order' \
+make freestanding TARGET_BUILD_DIR=build/static-pie-sample TOOLS='true cat head wc printenv'
+```
+
+The ELF output still has no interpreter or dynamic segment. Compiling with
+`-fPIE` alone does not guarantee eligibility: tools with absolute pointers
+in live data, for example, fail the link. See [linker](../1/linker.md).
 
 ## WINDOWS FREESTANDING BUILD
 

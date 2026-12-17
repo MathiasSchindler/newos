@@ -11,7 +11,7 @@
 #define LINKER_TOOL_MANIFEST_CAPACITY (4U * 1024U * 1024U)
 
 static void print_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-o output] [-m elf_x86_64] [--target=elf64-x86-64|mach-o-arm64|pe-arm64] [--tiny] [--pack] [--macho-compact] [--gc-sections] [--icf=safe|all] [--call-graph-order] [--symbol-ordering-file FILE] [--call-graph-profile FILE] [--stats] [--map FILE] [--print-gc-sections] [--lto-cc=<cc>] object-or-archive ...");
+    tool_write_usage(program_name, "[-o output] [-m elf_x86_64] [--target=elf64-x86-64|mach-o-arm64|pe-arm64] [--tiny|--static-pie] [--pack] [--macho-compact] [--gc-sections] [--icf=safe|all] [--call-graph-order] [--symbol-ordering-file FILE] [--call-graph-profile FILE] [--stats] [--map FILE] [--print-gc-sections] [--lto-cc=<cc>] object-or-archive ...");
 }
 
 
@@ -355,12 +355,10 @@ int main(int argc, char **argv) {
     const char *expanded_args[LINKER_TOOL_MAX_ARGS];
     char *response_buffers[LINKER_TOOL_MAX_RESPONSE_FILES];
     const char *library_dirs[LINKER_TOOL_MAX_LIBRARY_DIRS];
-    char library_paths[LINKER_TOOL_MAX_INPUTS][LINKER_TOOL_PATH_CAPACITY];
     CompilerLinkerOptions options;
     size_t input_count = 0U;
     size_t response_count = 0U;
     size_t library_dir_count = 0U;
-    size_t library_path_count = 0U;
     const char *output_path = "a.out";
     const char *link_manifest_path = 0;
     const char *link_result_path = 0;
@@ -442,6 +440,10 @@ int main(int argc, char **argv) {
                 tool_write_error(expanded_args[0], "unsupported target: ", target);
                 return 1;
             }
+            continue;
+        }
+        if (parsing_options && rt_strcmp(arg, "--static-pie") == 0) {
+            options.static_pie = 1;
             continue;
         }
         if (parsing_options && (rt_strcmp(arg, "--tiny") == 0 || rt_strcmp(arg, "--pack-segments") == 0)) {
@@ -597,11 +599,17 @@ int main(int argc, char **argv) {
             continue;
         }
         if (parsing_options && tool_starts_with(arg, "-l") && arg[2] != '\0') {
-            if (input_count >= LINKER_TOOL_MAX_INPUTS || library_path_count >= LINKER_TOOL_MAX_INPUTS || resolve_library(arg + 2, library_dirs, library_dir_count, library_paths[library_path_count]) != 0) {
+            char *path = rt_malloc(LINKER_TOOL_PATH_CAPACITY);
+            if (path == 0) {
+                tool_write_error(expanded_args[0], "failed to allocate library path: ", arg + 2);
+                return 1;
+            }
+            if (input_count >= LINKER_TOOL_MAX_INPUTS || resolve_library(arg + 2, library_dirs, library_dir_count, path) != 0) {
+                rt_free(path);
                 tool_write_error(expanded_args[0], "failed to resolve library: ", arg + 2);
                 return 1;
             }
-            inputs[input_count++] = library_paths[library_path_count++];
+            inputs[input_count++] = path;
             continue;
         }
         if (parsing_options && arg[0] == '-') {

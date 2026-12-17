@@ -180,10 +180,42 @@ fi
 "$LINKER" --separate-code --gc-sections --stats -m x86_64-linux \
     -o "$WORK_DIR/page_threshold.bin" "$WORK_DIR/candidate_report.o" > "$WORK_DIR/page_threshold.stats"
 "$WORK_DIR/page_threshold.bin"
+grep -q '^4K pages file/rx/rw-file/rw-zero: 1/1/0/1$' "$WORK_DIR/page_threshold.stats"
+test "$(wc -c < "$WORK_DIR/page_threshold.bin")" -lt 4096
 if ! grep -q '^rx page slack/bytes-to-smaller-file: [1-9][0-9]*/0$' "$WORK_DIR/page_threshold.stats"; then
     echo "linker stats did not report the first-page W^X layout threshold" >&2
     exit 1
 fi
+
+cat > "$WORK_DIR/pages.s" <<'ASM'
+.globl _start
+_start:
+    movzbl initial(%rip), %edi
+    sub $1, %edi
+    movb $1, scratch+4095(%rip)
+    mov $60, %eax
+    syscall
+.section .data.initial,"aw",@progbits
+initial:
+    .long 1
+.section .bss.scratch,"aw",@nobits
+.balign 4096
+scratch:
+    .zero 4096
+ASM
+cc -c "$WORK_DIR/pages.s" -o "$WORK_DIR/pages.o"
+"$LINKER" --static-pie --gc-sections --stats -o "$WORK_DIR/pages" "$WORK_DIR/pages.o" > "$WORK_DIR/pages.stats"
+"$WORK_DIR/pages"
+grep -q '^4K pages file/rx/rw-file/rw-zero: 2/1/1/1$' "$WORK_DIR/pages.stats"
+grep -q '^last rw page: 1 .data.initial ' "$WORK_DIR/pages.stats"
+test "$(od -An -tu2 -j16 -N2 "$WORK_DIR/pages")" -eq 3
+printf '.globl _start\n_start:\n    movabs $_start, %%rax\n    ret\n' > "$WORK_DIR/absolute.s"
+cc -c "$WORK_DIR/absolute.s" -o "$WORK_DIR/absolute.o"
+if "$LINKER" --static-pie -o "$WORK_DIR/absolute" "$WORK_DIR/absolute.o" 2>"$WORK_DIR/absolute.err"; then
+    echo "static PIE accepted a runtime address fixup" >&2
+    exit 1
+fi
+grep -q 'static PIE requires PC-relative' "$WORK_DIR/absolute.err"
 
 cat > "$WORK_DIR/call_graph_order.s" <<'ASM'
 .globl _start
@@ -274,6 +306,12 @@ _start:
     lea suffix(%rip), %rsi
     cmpb $'t', 0(%rsi)
     jne fail
+    lea whole+7(%rip), %rax
+    cmp %rax, %rsi
+    jne fail
+    lea empty(%rip), %rsi
+    cmpb $0, (%rsi)
+    jne fail
     xor %rdi, %rdi
     jmp done
 fail:
@@ -288,6 +326,8 @@ duplicate:
     .asciz "shared-tail"
 suffix:
     .asciz "tail"
+empty:
+    .asciz ""
 ASM
 cc -x assembler -c "$WORK_DIR/merge_strings.s" -o "$WORK_DIR/merge_strings.o"
 "$LINKER" --tiny --gc-sections --icf=safe --stats -m x86_64-linux \
@@ -298,7 +338,7 @@ if [[ "$string_count" != "1" ]]; then
     echo "mergeable string pooling kept $string_count copies" >&2
     exit 1
 fi
-if ! grep -q '^merge strings input/output/saved: 29/12/17$' "$WORK_DIR/merge_strings.stats"; then
+if ! grep -q '^merge strings input/output/saved: 30/12/18$' "$WORK_DIR/merge_strings.stats"; then
     echo "linker stats did not report mergeable string savings" >&2
     exit 1
 fi

@@ -21,7 +21,7 @@ section-header table, and the Mach-O backend writes ad-hoc signed executables
 with no intended dylib imports.
 
 The implemented targets are intentionally narrow. Inputs must define `_start` or
-provide an archive member that defines it. Linux output is an `ET_EXEC` ELF64
+provide an archive member that defines it. Linux output defaults to an `ET_EXEC` ELF64
 file for x86-64; macOS output is a loader-safe arm64 Mach-O executable for the
 project runtime and Darwin syscall layer. The PE ARM64 target accepts raw COFF
 objects and project-owned `.def` import files and enters at `mainCRTStartup`.
@@ -41,6 +41,12 @@ aliases.
 - `--target=pe-arm64`, `--target=pe-aarch64`, `--target=windows-aarch64` - select the PE32+ ARM64 target
 - `-e SYMBOL`, `--entry=SYMBOL` - use SYMBOL as the entry symbol instead of `_start`
 - `-static`, `--static` - accepted for compatibility; static linking is always used
+- `--static-pie` - experimental ELF64 x86-64 `ET_DYN` executable without an
+  interpreter, dynamic segment or startup relocator. Use position-independent
+  inputs (for example `-fPIE`) and separate code/data. Live relocations must
+  be PC32 or PLT32 references to image symbols. Absolute pointers, including
+  initialized pointer tables, are rejected rather than fixed at runtime.
+  This does not make hand-coded absolute addresses position independent.
 - `@FILE` - read additional whitespace-separated arguments from FILE; single and double quotes are honored
 - `-L DIR` or `-LDIR` - add DIR to the archive library search path
 - `-lNAME` - link `libNAME.a` from the configured library search path or current directory
@@ -67,7 +73,9 @@ aliases.
 - `--separate-code`, `--page-align` - use the default page-aligned RX/RW segment
   layout. This is the Linux `make freestanding` default. Binaries with writable
   data receive distinct executable/non-writable and writable/non-executable
-  load segments.
+  load segments. If the writable segment is entirely zero-filled, the file
+  ends after the RX payload. The RW mapping still starts on its own page;
+  its memory size includes any alignment gap before BSS.
 - `--gc-sections` - keep only sections reachable from the entry symbol through
   relocations. This is most useful with compiler inputs built using
   `-ffunction-sections -fdata-sections`. On Mach-O arm64, the final backend is
@@ -204,7 +212,12 @@ overall size result, and `-fno-partial-inlining` made the total output larger.
   memory size, header and padding bytes, ordered-section count, profile
   node/edge coverage and ordered payload, RX page slack and bytes needed to
   remove the next W^X page, executable-suffix candidates, relaxable x86
-  cross-section jumps, segment permissions, and active policy. The Mach-O backend reports input object/section counts,
+  cross-section jumps, segment permissions, and active policy. Separate-code
+  ELF links also report 4 KiB file, RX, file-backed RW and fully zero-fill RW
+  page counts. `last rw page` lists the file bytes, section name and input
+  object of each contributor to the last initialized writable page. Counts
+  describe the ELF layout, not observed page faults or filesystem allocation.
+  The Mach-O backend reports input object/section counts,
   file-backed section payloads, BSS bytes, header bytes, segment file and VM
   sizes, signature offset/code limit/signature bytes, final file size, and the
   active page-aligned or compact policy.

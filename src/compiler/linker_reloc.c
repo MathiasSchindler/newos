@@ -170,7 +170,7 @@ static int apply_relocation_table(LinkObject *object,
                                   uint64_t rela_entsize,
                                   uint64_t target_size,
                                   uint64_t out_target_offset,
-                                  int is_text,
+                                  int static_pie,
                                   unsigned char *output,
                                   char *error_out,
                                   size_t error_size) {
@@ -200,10 +200,25 @@ static int apply_relocation_table(LinkObject *object,
         }
         if (type == R_X86_64_NONE) {
             continue;
-        } else if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
+        }
+        if (static_pie) {
+            const unsigned char *definition = symbol;
+            if (read_u16(symbol + 6) == SHN_UNDEF) {
+                const LinkDefinedSymbol *owner = find_defined_symbol(symbol_name(object, symbol));
+                if (owner == 0) {
+                    set_link_error(error_out, error_size, "undefined symbol", symbol_name(object, symbol));
+                    return -1;
+                }
+                definition = owner->symbol;
+            }
+            if ((type != R_X86_64_PC32 && type != R_X86_64_PLT32) || read_u16(definition + 6) == SHN_ABS) {
+                set_link_error(error_out, error_size, "static PIE requires PC-relative references to image symbols", object->path);
+                return -1;
+            }
+        }
+        if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
             int64_t patched;
 
-            (void)is_text;
             if (offset + 4ULL > target_size) {
                 set_link_error(error_out, error_size, "invalid relocation in object", object->path);
                 return -1;
@@ -261,7 +276,7 @@ static int apply_relocation_table(LinkObject *object,
     return 0;
 }
 
-int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *output, char *error_out, size_t error_size) {
+int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *output, int static_pie, char *error_out, size_t error_size) {
     size_t i;
 
     for (i = 0; i < object_count; ++i) {
@@ -285,7 +300,7 @@ int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *o
             if (target->kind == LINK_SECTION_BSS) {
                 continue;
             }
-            if (apply_relocation_table(object, rela->offset, rela->size, rela->entsize, target->size, target->out_offset, target->kind == LINK_SECTION_TEXT, output, error_out, error_size) != 0) {
+            if (apply_relocation_table(object, rela->offset, rela->size, rela->entsize, target->size, target->out_offset, static_pie, output, error_out, error_size) != 0) {
                 return -1;
             }
         }

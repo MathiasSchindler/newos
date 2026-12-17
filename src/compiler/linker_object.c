@@ -182,7 +182,7 @@ static void remember_section(LinkObject *object, uint16_t index) {
         link_section->fold_addend = 0ULL;
         link_section->parent_object_index = LINKER_NO_INDEX;
         link_section->parent_section_index = LINKER_NO_INDEX;
-        link_section->why[0] = '\0';
+        link_section->why = "";
         if (type == SHT_NOBITS) {
             link_section->kind = LINK_SECTION_BSS;
         } else if ((flags & SHF_WRITE) != 0ULL) {
@@ -343,8 +343,15 @@ int read_file_alloc(const char *path, size_t capacity, unsigned char **file_out,
 int load_object(LinkObject *object, const char *path, char *error_out, size_t error_size) {
     unsigned char *file;
     size_t size;
+    LinkLtoKind kind;
 
     if (read_file_alloc(path, LINKER_MAX_OBJECT_SIZE, &file, &size, error_out, error_size) != 0) {
+        return -1;
+    }
+    kind = detect_lto_ir_kind(file, size);
+    if (kind != LINK_LTO_NONE) {
+        set_link_error(error_out, error_size, kind == LINK_LTO_GCC ? "GCC LTO IR object; add --lto-cc=gcc to enable transparent prelink" : "LLVM/Clang LTO bitcode object; add --lto-cc=clang to enable transparent prelink", path);
+        rt_free(file);
         return -1;
     }
     return parse_loaded_object(object, path, file, size, error_out, error_size);

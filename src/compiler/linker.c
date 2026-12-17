@@ -36,10 +36,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     size_t i;
     unsigned char *output;
     int tiny = options != 0 && options->tiny != 0;
+    int static_pie = options != 0 && options->static_pie;
     int gc_sections = options != 0 && options->gc_sections != 0;
     const char *entry_symbol = linker_entry_symbol(options);
     const char *lto_cc = (options != 0 && options->lto_cc != 0 && options->lto_cc[0] != '\0') ? options->lto_cc : 0;
-    const char *lto_ir_path = 0;
     char lto_prelink_path[COMPILER_PATH_CAPACITY];
     const char *lto_prelink_single[1];
     int did_lto_prelink = 0;
@@ -47,6 +47,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
 
     if (error_out != 0 && error_size > 0U) {
         error_out[0] = '\0';
+    }
+    if (static_pie && tiny) {
+        set_link_error(error_out, error_size, "--static-pie requires separate code and data", output_path);
+        return -1;
     }
 #if !COMPILER_LINKER_ENABLE_REPORTING
     if (options != 0 && (options->stats || options->print_gc_sections || (options->map_path != 0 && options->map_path[0] != '\0') || (options->why_live != 0 && options->why_live[0] != '\0'))) {
@@ -62,7 +66,8 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         set_link_error(error_out, error_size, "invalid object count for native linker", "");
         return -1;
     }
-    {
+    /* Only prelinking needs to discover IR before loading the other inputs. */
+    if (lto_cc != 0) {
         size_t out_len;
         for (i = 0; i < object_count && lto_kind == LINK_LTO_NONE; ++i) {
             if (!ends_with_text(object_paths[i], ".a")) {
@@ -71,18 +76,11 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
                 char probe_err[256];
                 if (read_file_alloc(object_paths[i], LINKER_MAX_OBJECT_SIZE, &probe, &probe_size, probe_err, sizeof(probe_err)) == 0) {
                     lto_kind = detect_lto_ir_kind(probe, probe_size);
-                    if (lto_kind != LINK_LTO_NONE) {
-                        lto_ir_path = object_paths[i];
-                    }
                     rt_free(probe);
                 }
             }
         }
         if (lto_kind != LINK_LTO_NONE) {
-            if (lto_cc == 0) {
-                set_link_error(error_out, error_size, lto_kind == LINK_LTO_GCC ? "GCC LTO IR object; add --lto-cc=gcc to enable transparent prelink" : "LLVM/Clang LTO bitcode object; add --lto-cc=clang to enable transparent prelink", lto_ir_path != 0 ? lto_ir_path : "");
-                return -1;
-            }
             out_len = rt_strlen(output_path);
             if (out_len + 16U >= sizeof(lto_prelink_path)) {
                 set_link_error(error_out, error_size, "output path too long for LTO prelink temp file", output_path);
@@ -128,7 +126,22 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         return -1;
     }
     if (gc_sections) {
-        if (mark_live_sections(linker_objects, object_count, entry_symbol, error_out, error_size) != 0) {
+        /* The newos CRT splits the envp store from the ordinary main trampoline.
+           Trace the trampoline first so the store cannot keep its own slot alive. */
+        const LinkDefinedSymbol *start = find_defined_symbol(entry_symbol);
+        const LinkDefinedSymbol *main_start = find_defined_symbol("__newos_start_main");
+        const LinkDefinedSymbol *env = find_defined_symbol("__newos_environ");
+        int marked = 0;
+        if (start != 0 && main_start != 0 && env != 0 && rt_strcmp(entry_symbol, "_start") == 0 &&
+            start->object_index == main_start->object_index && start->object_index == env->object_index) {
+            const LinkSection *slot = find_link_section_const(&linker_objects[env->object_index], read_u16(env->symbol + 6));
+            if (mark_live_sections(linker_objects, object_count, main_start->name, error_out, error_size) != 0) return -1;
+            if (slot != 0 && !slot->live) {
+                entry_symbol = main_start->name;
+                marked = 1;
+            }
+        }
+        if (!marked && mark_live_sections(linker_objects, object_count, entry_symbol, error_out, error_size) != 0) {
             return -1;
         }
     } else {
@@ -227,12 +240,23 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         return -1;
     }
     entry = linker_globals[start_index].value;
-    if (apply_relocations(linker_objects, object_count, output, error_out, error_size) != 0) {
+    if (static_pie && (entry < LINKER_BASE_VADDR + text_file_offset || entry >= LINKER_BASE_VADDR + text_file_offset + text_size ||
+                       read_u16(find_defined_symbol(entry_symbol)->symbol + 6) == SHN_ABS)) {
+        set_link_error(error_out, error_size, "static PIE needs a relative text entry", entry_symbol);
+        rt_free(output);
+        return -1;
+    }
+    if (apply_relocations(linker_objects, object_count, output, static_pie, error_out, error_size) != 0) {
         rt_free(output);
         return -1;
     }
     file_size = trim_trailing_zero_bytes(output, file_size, (!tiny && has_writable_segment) ? data_file_offset : header_size);
-    write_elf_header(output, entry, text_file_offset, text_size, data_file_offset, data_size, bss_size, file_size, memory_size, tiny);
+    if (!tiny && has_writable_segment && file_size == data_file_offset) {
+        /* A pure zero-fill segment has no file bytes, including alignment padding. */
+        padding_size -= data_file_offset - (text_file_offset + text_size);
+        file_size = text_file_offset + text_size;
+    }
+    write_elf_header(output, entry, text_file_offset, text_size, data_file_offset, data_size, bss_size, file_size, memory_size, tiny, static_pie);
 
     fd = platform_open_write(output_path, 0755U);
     if (fd < 0) {
@@ -325,6 +349,10 @@ int compiler_link_static_options(const char *const *object_paths,
 
     if (target == COMPILER_LINKER_TARGET_ELF64_X86_64) {
         return link_elf64_x86_64_static_options(object_paths, object_count, output_path, options, error_out, error_size);
+    }
+    if (options->static_pie) {
+        set_link_error(error_out, error_size, "--static-pie requires ELF64 x86-64", output_path);
+        return -1;
     }
     if (target == COMPILER_LINKER_TARGET_MACHO64_AARCH64) {
         return compiler_link_macho64_aarch64_static_options(object_paths, object_count, output_path, options, error_out, error_size);

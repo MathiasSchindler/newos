@@ -99,7 +99,7 @@ static unsigned long long profiler_min_total_ns;
 static int profiler_thread_summary;
 
 static void print_usage(void) {
-    tool_write_usage("profiler", "[-m SYMBOLS] [-n COUNT] [--sort self|total|calls|addr] [--min-self-ms N] [--min-total-ms N] [--max-events N] [--thread-summary] [--write-call-graph-profile FILE] [--csv] TRACE");
+    tool_write_usage("profiler", "[-m SYMBOLS] [-n COUNT] [--sort self|total|calls|addr] [--min-self-ms N] [--min-total-ms N] [--max-events N] [--thread-summary] [--write-call-graph-profile FILE] [--write-startup-order FILE] [--csv] TRACE");
 }
 
 static void print_instrumentation_help(void) {
@@ -1154,6 +1154,39 @@ static void write_report(unsigned long long limit, int csv, const ProfileStats *
     }
 }
 
+static int write_startup_order(const char *path) {
+    size_t index;
+    int fd;
+    int failed = 0;
+
+    /* Function indices are assigned on the first enter event, before report sorting. */
+    for (index = 0U; index < profiler_function_count; ++index) {
+        const char *name = symbol_for_address(profiler_functions[index].address);
+        if (name != 0 && name[0] != '\0') break;
+    }
+    if (index == profiler_function_count) {
+        tool_write_error("profiler", "no mapped functions for startup order: ", path);
+        return -1;
+    }
+    fd = platform_open_write(path, 0644U);
+    if (fd < 0) {
+        tool_write_error("profiler", "failed to open startup order: ", path);
+        return -1;
+    }
+    for (; index < profiler_function_count; ++index) {
+        const char *name = symbol_for_address(profiler_functions[index].address);
+        if (name != 0 && name[0] != '\0' && rt_write_line(fd, name) != 0) {
+            failed = 1;
+            break;
+        }
+    }
+    if (platform_close(fd) != 0 || failed) {
+        tool_write_error("profiler", "failed to write startup order: ", path);
+        return -1;
+    }
+    return 0;
+}
+
 static int write_call_graph_profile(const char *path) {
     int fd = platform_open_write(path, 0644U);
     size_t index;
@@ -1227,6 +1260,7 @@ int main(int argc, char **argv) {
     const char *trace_path = 0;
     const char *symbols_path = 0;
     const char *call_graph_profile_path = 0;
+    const char *startup_order_path = 0;
     unsigned long long limit = 30ULL;
     int csv = 0;
     int argi;
@@ -1256,6 +1290,14 @@ int main(int argc, char **argv) {
             symbols_path = arg + 6;
         } else if (tool_starts_with(arg, "--symbols=")) {
             symbols_path = arg + 10;
+        } else if (rt_strcmp(arg, "--write-startup-order") == 0) {
+            if (argi + 1 >= argc) {
+                tool_write_error("profiler", "missing option value: ", arg);
+                return 1;
+            }
+            startup_order_path = argv[++argi];
+        } else if (tool_starts_with(arg, "--write-startup-order=")) {
+            startup_order_path = arg + sizeof("--write-startup-order=") - 1U;
         } else if (rt_strcmp(arg, "--write-call-graph-profile") == 0) {
             if (argi + 1 >= argc) {
                 tool_write_error("profiler", "missing option value: ", arg);
@@ -1332,6 +1374,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     infer_symbol_slide();
+    if (startup_order_path != 0 && write_startup_order(startup_order_path) != 0) return 1;
     if (call_graph_profile_path != 0 && write_call_graph_profile(call_graph_profile_path) != 0) {
         return 1;
     }

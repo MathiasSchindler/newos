@@ -7,6 +7,18 @@ int            linker_merge_string_pool_active;
 size_t         linker_merge_master_object_index;
 size_t         linker_merge_master_section_index;
 uint64_t       linker_merge_master_input_size;
+
+/* Every matching suffix ends at a terminator. Index those ends in pool order
+   by the preceding byte so the first matching offset stays deterministic. */
+typedef struct {
+    uint64_t end;
+    size_t next;
+} StringEnd;
+
+static StringEnd *string_ends;
+static size_t string_end_count;
+static size_t first_end[256];
+static size_t last_end[256];
 #if COMPILER_LINKER_ENABLE_CONST_MERGE
 unsigned char *linker_merge_const_pool;
 uint64_t       linker_merge_const_pool_size;
@@ -18,6 +30,11 @@ uint64_t       linker_merge_const_master_input_size;
 #endif
 
 void reset_merge_string_pool(void) {
+    rt_free(string_ends);
+    string_ends = 0;
+    string_end_count = 0U;
+    rt_memset(first_end, 0, sizeof(first_end));
+    rt_memset(last_end, 0, sizeof(last_end));
     if (linker_merge_string_pool != 0) {
         rt_free(linker_merge_string_pool);
     }
@@ -166,14 +183,19 @@ static uint64_t merge_string_length_at(const LinkObject *object, const LinkSecti
 }
 
 static int merge_string_pool_find(const unsigned char *bytes, uint64_t length, uint64_t *offset_out) {
-    uint64_t offset;
+    size_t index;
 
     if (length == 0ULL || linker_merge_string_pool_size < length) {
         return 0;
     }
-    for (offset = 0ULL; offset + length <= linker_merge_string_pool_size; ++offset) {
-        if (memcmp(linker_merge_string_pool + offset, bytes, (size_t)length) == 0) {
-            *offset_out = offset;
+    if (length == 1ULL) {
+        *offset_out = string_ends[0].end - 1ULL;
+        return 1;
+    }
+    for (index = first_end[bytes[length - 2ULL]]; index != 0U; index = string_ends[index - 1U].next) {
+        uint64_t end = string_ends[index - 1U].end;
+        if (end >= length && memcmp(linker_merge_string_pool + end - length, bytes, (size_t)length) == 0) {
+            *offset_out = end - length;
             return 1;
         }
     }
@@ -205,6 +227,15 @@ static int merge_string_pool_append(const unsigned char *bytes, uint64_t length,
     offset = linker_merge_string_pool_size;
     memcpy(linker_merge_string_pool + offset, bytes, (size_t)length);
     linker_merge_string_pool_size += length;
+    {
+        unsigned int key = length > 1ULL ? bytes[length - 2ULL] : 0U;
+        size_t index = ++string_end_count;
+        string_ends[index - 1U].end = linker_merge_string_pool_size;
+        string_ends[index - 1U].next = 0U;
+        if (last_end[key] == 0U) first_end[key] = index;
+        else string_ends[last_end[key] - 1U].next = index;
+        last_end[key] = index;
+    }
     *offset_out = offset;
     return 0;
 }
@@ -309,9 +340,18 @@ static int append_merge_string_record(LinkMergeStringRecord **records,
     (*records)[*count].section_index = section_index;
     (*records)[*count].offset = offset;
     (*records)[*count].length = length;
-    (*records)[*count].emitted = 0;
     *count += 1U;
     return 0;
+}
+
+static int compare_string_records(const void *a, const void *b) {
+    const LinkMergeStringRecord *left = a;
+    const LinkMergeStringRecord *right = b;
+
+    if (left->length != right->length) return left->length > right->length ? -1 : 1;
+    if (left->object_index != right->object_index) return left->object_index < right->object_index ? -1 : 1;
+    if (left->section_index != right->section_index) return left->section_index < right->section_index ? -1 : 1;
+    return left->offset < right->offset ? -1 : left->offset > right->offset;
 }
 
 int merge_string_sections(LinkObject *objects, size_t object_count, char *error_out, size_t error_size) {
@@ -358,29 +398,26 @@ int merge_string_sections(LinkObject *objects, size_t object_count, char *error_
             }
         }
     }
-    if (!have_master) {
+    if (record_count == 0U) {
         rt_free(records);
         return 0;
     }
-    for (;;) {
-        LinkMergeStringRecord *best = 0;
-        size_t record_index;
+    string_ends = rt_malloc_array(record_count, sizeof(*string_ends));
+    if (string_ends == 0) {
+        rt_free(records);
+        set_link_error(error_out, error_size, "failed to allocate string suffix index", "");
+        return -1;
+    }
+    rt_sort(records, record_count, sizeof(*records), compare_string_records);
+    for (i = 0U; i < record_count; ++i) {
+        const LinkMergeStringRecord *best = &records[i];
         uint64_t merged_offset;
 
-        for (record_index = 0U; record_index < record_count; ++record_index) {
-            if (!records[record_index].emitted && (best == 0 || records[record_index].length > best->length)) {
-                best = &records[record_index];
-            }
-        }
-        if (best == 0) {
-            break;
-        }
         if (merge_string_pool_append(objects[best->object_index].file + objects[best->object_index].sections[best->section_index].offset + best->offset, best->length, &merged_offset, error_out, error_size) != 0) {
             rt_free(records);
             reset_merge_string_pool();
             return -1;
         }
-        best->emitted = 1;
     }
     for (i = 0; i < object_count; ++i) {
         size_t section_index;
@@ -393,13 +430,13 @@ int merge_string_sections(LinkObject *objects, size_t object_count, char *error_
             }
             if (i == linker_merge_master_object_index && section_index == linker_merge_master_section_index) {
                 section->size = linker_merge_string_pool_size;
-                rt_copy_string(section->why, sizeof(section->why), "merge string pool");
+                section->why = "merge string pool";
             } else {
                 section->folded = 1;
                 section->fold_object_index = linker_merge_master_object_index;
                 section->fold_section_index = linker_merge_master_section_index;
                 section->fold_addend = 0ULL;
-                rt_copy_string(section->why, sizeof(section->why), "merge string folded");
+                section->why = "merge string folded";
             }
         }
     }
@@ -462,13 +499,13 @@ int merge_const_sections(LinkObject *objects, size_t object_count, char *error_o
             }
             if (i == linker_merge_const_master_object_index && section_index == linker_merge_const_master_section_index) {
                 section->size = linker_merge_const_pool_size;
-                rt_copy_string(section->why, sizeof(section->why), "merge constant pool");
+                section->why = "merge constant pool";
             } else {
                 section->folded = 1;
                 section->fold_object_index = linker_merge_const_master_object_index;
                 section->fold_section_index = linker_merge_const_master_section_index;
                 section->fold_addend = 0ULL;
-                rt_copy_string(section->why, sizeof(section->why), "merge constant folded");
+                section->why = "merge constant folded";
             }
         }
     }

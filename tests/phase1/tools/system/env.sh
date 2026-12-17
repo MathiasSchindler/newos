@@ -18,3 +18,17 @@ assert_text_equals "$env_unset_out" '' "env -u did not remove the requested vari
 
 env_zero_out=$("${TEST_BIN_DIR}/env" -0 FOO=bar | tr '\0' '\n' | grep '^FOO=' | tr -d '\r\n')
 assert_text_equals "$env_zero_out" 'FOO=bar' "env -0 did not emit NUL-delimited output"
+
+if [ "$(uname -s)" = Linux ]; then
+    set --
+    i=0
+    while [ "$i" -lt 300 ]; do
+        set -- "$@" "NEWOS_VAR_$i=$i"
+        i=$((i + 1))
+    done
+    env -i "$@" "$TEST_BIN_DIR/env" -u NEWOS_VAR_0 NEWOS_VAR_299=updated EXTRA=added \
+        "$TEST_BIN_DIR/printenv" NEWOS_VAR_298 NEWOS_VAR_299 EXTRA > "$WORK_DIR/large.out"
+    assert_text_equals "$(cat "$WORK_DIR/large.out")" "$(printf '298\nupdated\nadded')" "large inherited environment lost entries during mutation or exec"
+    "$TEST_BIN_DIR/env" -i "$@" NEWOS_VAR_299=replaced "$TEST_BIN_DIR/printenv" NEWOS_VAR_299 > "$WORK_DIR/grown.out"
+    assert_text_equals "$(cat "$WORK_DIR/grown.out")" 'replaced' "growing and replacing owned environment entries failed"
+fi

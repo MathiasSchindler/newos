@@ -692,7 +692,7 @@ for tool in $TOOLS; do
   if [[ -n "$tfail" ]]; then compile_fail=$((compile_fail+1)); printf 'compile\t%s\t%s\n' "$tool" "$tfail" >> "$FAILFILE"; continue; fi
   objfile="$TOOL_OBJROOT/$(tool_stem "$tool").list"
   printf '%s\n' "${tool_objs[@]}" > "$objfile"
-  if link_batch_enabled; then
+  if link_batch_enabled || [[ "$LINKER_REPORTS" == "1" ]]; then
     full_objfile="$TOOL_OBJROOT/$(tool_stem "$tool").full.list"
     {
       printf '%s\n' "$CRT_OBJ"

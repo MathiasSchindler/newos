@@ -44,6 +44,11 @@ assert_file_contains "$WORK_DIR/aliases.cgprofile" '^node 10 outer$' "profiler c
 assert_file_contains "$WORK_DIR/aliases.cgprofile" '^node 3 inner$' "profiler call graph profile omitted inner node weight"
 assert_file_contains "$WORK_DIR/aliases.cgprofile" '^edge 1 outer inner$' "profiler call graph profile omitted caller/callee weight"
 
+printf 'enter 0 0x5000\nexit 1 0x5000\nenter 2 0x4000\nexit 10 0x4000\nenter 12 0x5000\nexit 14 0x5000\n' > "$WORK_DIR/startup.nprof"
+assert_command_succeeds "$TEST_BIN_DIR/profiler" -m "$WORK_DIR/aliases.syms" --sort total \
+    --write-startup-order "$WORK_DIR/startup.order" "$WORK_DIR/startup.nprof" > "$WORK_DIR/startup.out"
+assert_text_equals "$(cat "$WORK_DIR/startup.order")" "$(printf 'inner\nouter')" "startup order should follow first entry, not time or address"
+
 if [ "$(uname -s 2>/dev/null || echo unknown)" = Linux ] && [ "$(uname -m 2>/dev/null || echo unknown)" = x86_64 ]; then
 	PROFILE_BUILD_DIR="$WORK_DIR/profile-build"
 	if ! make -C "$ROOT_DIR" freestanding TOOLS='profiler cat' PROFILE=1 LINKER_REPORTS=1 TARGET_BUILD_DIR="$PROFILE_BUILD_DIR" > "$WORK_DIR/profile-build.log" 2>&1; then

@@ -41,9 +41,6 @@ static char newos_profile_buffer[NEWOS_PROFILE_BUFFER_SIZE];
 static int newos_profile_text_is_disabled(const char *text) NEWOS_PROFILER_NOINSTR;
 static int newos_profile_streq(const char *left, const char *right) NEWOS_PROFILER_NOINSTR;
 static unsigned long long newos_profile_parse_uint(const char *text) NEWOS_PROFILER_NOINSTR;
-#if !defined(NEWOS_PROFILER_USE_LIBC) && defined(__linux__)
-static int newos_profile_env_name_matches(const char *entry, const char *name) NEWOS_PROFILER_NOINSTR;
-#endif
 static const char *newos_profile_getenv(const char *name) NEWOS_PROFILER_NOINSTR;
 static int newos_profile_open_write(const char *path) NEWOS_PROFILER_NOINSTR;
 static long newos_profile_write(int fd, const void *buffer, size_t size) NEWOS_PROFILER_NOINSTR;
@@ -96,59 +93,16 @@ static unsigned long long newos_profile_parse_uint(const char *text) {
     return text[index] == '\0' ? value : 0ULL;
 }
 
-#if !defined(NEWOS_PROFILER_USE_LIBC) && defined(__linux__)
-static int newos_profile_env_name_matches(const char *entry, const char *name) {
-    size_t index = 0U;
-
-    while (name[index] != '\0') {
-        if (entry[index] != name[index]) {
-            return 0;
-        }
-        index += 1U;
-    }
-    return entry[index] == '=';
-}
-#endif
-
 static const char *newos_profile_getenv(const char *name) {
 #if defined(NEWOS_PROFILER_USE_LIBC)
     return getenv(name);
 #elif defined(__linux__)
-    static char env_buffer[8192];
-    static char value_buffer[512];
-    long fd;
-    long bytes;
-    size_t start = 0U;
-    size_t index;
-
-    fd = linux_syscall4(LINUX_SYS_OPENAT, LINUX_AT_FDCWD, (long)"/proc/self/environ", LINUX_O_RDONLY, 0);
-    if (fd < 0) {
-        return 0;
-    }
-    bytes = linux_syscall3(LINUX_SYS_READ, fd, (long)env_buffer, (long)(sizeof(env_buffer) - 1U));
-    linux_syscall1(LINUX_SYS_CLOSE, fd);
-    if (bytes <= 0) {
-        return 0;
-    }
-    env_buffer[bytes] = '\0';
-    for (index = 0U; index <= (size_t)bytes; ++index) {
-        if (env_buffer[index] == '\0') {
-            if (index > start && newos_profile_env_name_matches(env_buffer + start, name)) {
-                size_t name_length = 0U;
-                size_t out = 0U;
-
-                while (name[name_length] != '\0') {
-                    name_length += 1U;
-                }
-                start += name_length + 1U;
-                while (start < index && out + 1U < sizeof(value_buffer)) {
-                    value_buffer[out++] = env_buffer[start++];
-                }
-                value_buffer[out] = '\0';
-                return value_buffer;
-            }
-            start = index + 1U;
-        }
+    /* The normal platform helpers may themselves be instrumented. */
+    char **entry;
+    for (entry = __newos_environ; *entry != 0; ++entry) {
+        size_t i = 0U;
+        while (name[i] != '\0' && name[i] == (*entry)[i]) ++i;
+        if (name[i] == '\0' && (*entry)[i] == '=') return *entry + i + 1U;
     }
 #else
     (void)name;

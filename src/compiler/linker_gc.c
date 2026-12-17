@@ -1,59 +1,8 @@
 #include "linker_internal.h"
 
-static int find_defined_global_object(LinkObject *objects, size_t object_count, const char *name) {
-    int indexed = find_defined_symbol_owner(name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-
-    for (i = 0; i < object_count; ++i) {
-        LinkObject *object = &objects[i];
-        uint32_t count = (uint32_t)(object->symtab_size / object->symtab_entsize);
-        uint32_t symbol_index;
-
-        for (symbol_index = 0; symbol_index < count; ++symbol_index) {
-            const unsigned char *symbol = symbol_entry(object, symbol_index);
-            if (symbol == 0) {
-                continue;
-            }
-            if ((symbol[4] >> 4U) == STB_GLOBAL && read_u16(symbol + 6) != SHN_UNDEF && rt_strcmp(symbol_name(object, symbol), name) == 0) {
-                return (int)i;
-            }
-        }
-    }
-    return -1;
-}
-
-static int find_defined_global_symbol(LinkObject *objects,
-                                      size_t object_count,
-                                      const char *name,
-                                      size_t *object_index_out,
-                                      const unsigned char **symbol_out) {
-    int owner_index = find_defined_global_object(objects, object_count, name);
-    uint32_t count;
-    uint32_t symbol_index;
-    LinkObject *object;
-
-    if (owner_index < 0) {
-        return -1;
-    }
-    object = &objects[owner_index];
-    count = (uint32_t)(object->symtab_size / object->symtab_entsize);
-    for (symbol_index = 0; symbol_index < count; ++symbol_index) {
-        const unsigned char *symbol = symbol_entry(object, symbol_index);
-
-        if (symbol == 0) {
-            continue;
-        }
-        if ((symbol[4] >> 4U) == STB_GLOBAL && read_u16(symbol + 6) != SHN_UNDEF && rt_strcmp(symbol_name(object, symbol), name) == 0) {
-            *object_index_out = (size_t)owner_index;
-            *symbol_out = symbol;
-            return 0;
-        }
-    }
-    return -1;
+static int find_defined_global_object(const char *name) {
+    const LinkDefinedSymbol *definition = find_defined_symbol(name);
+    return definition != 0 ? (int)definition->object_index : -1;
 }
 
 static int mark_symbol_section_live(LinkObject *objects,
@@ -74,19 +23,19 @@ static int mark_symbol_section_live(LinkObject *objects,
     uint16_t shndx = read_u16(symbol + 6);
     LinkSection *section;
     const char *name;
-    const unsigned char *definition;
-    size_t definition_object_index;
+    const LinkDefinedSymbol *definition;
 
     if (shndx == SHN_ABS) {
         return 0;
     }
     if (shndx == SHN_UNDEF) {
         name = symbol_name(object, symbol);
-        if (find_defined_global_symbol(objects, object_count, name, &definition_object_index, &definition) != 0) {
+        definition = find_defined_symbol(name);
+        if (definition == 0) {
             set_link_error(error_out, error_size, "undefined symbol", name);
             return -1;
         }
-        return mark_symbol_section_live(objects, object_count, definition_object_index, definition, name, parent_object_index, parent_section_index, changed_out, queue_objects, queue_sections, queue_capacity, queue_tail, error_out, error_size);
+        return mark_symbol_section_live(objects, object_count, definition->object_index, definition->symbol, name, parent_object_index, parent_section_index, changed_out, queue_objects, queue_sections, queue_capacity, queue_tail, error_out, error_size);
     }
     section = find_link_section(object, shndx);
     if (section == 0) {
@@ -96,7 +45,7 @@ static int mark_symbol_section_live(LinkObject *objects,
     object->live = 1;
     if (!section->live) {
         section->live = 1;
-        rt_copy_string(section->why, sizeof(section->why), reason != 0 && reason[0] != '\0' ? reason : symbol_name(object, symbol));
+        section->why = reason != 0 && reason[0] != '\0' ? reason : symbol_name(object, symbol);
         section->parent_object_index = parent_object_index;
         section->parent_section_index = parent_section_index;
         if (changed_out != 0) {
@@ -149,8 +98,8 @@ static int mark_relocation_dependencies(LinkObject *objects,
             continue;
         }
         name = symbol_name(object, symbol);
-        owner_index = find_defined_global_object(objects, object_count, name);
-        if (owner_index < 0) {
+        owner_index = find_defined_global_object(name);
+        if (owner_index < 0 || (size_t)owner_index >= object_count) {
             set_link_error(error_out, error_size, "undefined symbol", name);
             return -1;
         }
@@ -167,7 +116,7 @@ static int mark_relocation_dependencies(LinkObject *objects,
 }
 
 int mark_live_objects(LinkObject *objects, size_t object_count, const char *entry_symbol, char *error_out, size_t error_size) {
-    int root_index = find_defined_global_object(objects, object_count, entry_symbol);
+    int root_index = find_defined_global_object(entry_symbol);
     size_t queue[LINKER_MAX_OBJECTS];
     size_t queue_head = 0U;
     size_t queue_tail = 0U;
@@ -202,8 +151,7 @@ int mark_live_objects(LinkObject *objects, size_t object_count, const char *entr
 }
 
 int mark_live_sections(LinkObject *objects, size_t object_count, const char *entry_symbol, char *error_out, size_t error_size) {
-    const unsigned char *entry_symbol_entry;
-    size_t entry_object_index;
+    const LinkDefinedSymbol *root = find_defined_symbol(entry_symbol);
     size_t queue_capacity = 0U;
     size_t *queue_objects;
     size_t *queue_sections;
@@ -224,14 +172,14 @@ int mark_live_sections(LinkObject *objects, size_t object_count, const char *ent
         return -1;
     }
 
-    if (find_defined_global_symbol(objects, object_count, entry_symbol, &entry_object_index, &entry_symbol_entry) != 0) {
+    if (root == 0) {
         rt_free(queue_objects);
         rt_free(queue_sections);
         set_link_error(error_out, error_size, "undefined entry symbol", entry_symbol);
         return -1;
     }
     changed = 0;
-    if (mark_symbol_section_live(objects, object_count, entry_object_index, entry_symbol_entry, "entry", LINKER_NO_INDEX, LINKER_NO_INDEX, &changed, queue_objects, queue_sections, queue_capacity, &queue_tail, error_out, error_size) != 0) {
+    if (mark_symbol_section_live(objects, object_count, root->object_index, root->symbol, "entry", LINKER_NO_INDEX, LINKER_NO_INDEX, &changed, queue_objects, queue_sections, queue_capacity, &queue_tail, error_out, error_size) != 0) {
         rt_free(queue_objects);
         rt_free(queue_sections);
         return -1;
@@ -302,7 +250,7 @@ void mark_all_sections_in_live_objects(LinkObject *objects, size_t object_count)
             objects[i].sections[section_index].live = 1;
             objects[i].sections[section_index].parent_object_index = LINKER_NO_INDEX;
             objects[i].sections[section_index].parent_section_index = LINKER_NO_INDEX;
-            rt_copy_string(objects[i].sections[section_index].why, sizeof(objects[i].sections[section_index].why), "live object");
+            objects[i].sections[section_index].why = "live object";
         }
     }
 }

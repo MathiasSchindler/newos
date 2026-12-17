@@ -72,6 +72,11 @@ directly and does not depend on libc.
 
 - `fs.c`, `process.c`, `identity.c`, `net.c`, `time.c`, and `tls.c` mirror the
   hosted interface using syscalls and freestanding shared code
+- Linux `crt0.S` supplies `__newos_environ` from the initial process stack.
+  Environment queries and child execution borrow that vector until mutation;
+  the first edit copies pointers, not the inherited strings. The mutable
+  vector owns only its replacements and additions. No `/proc` mount is needed
+  to read the environment, including during profiler initialization.
 - `thread.c` — project-owned Linux worker-thread and wait/wake substrate backed by `clone` and `futex`; see [threading](threading.md)
 - `stack_guard.c` — stack-canary guard initialization and failure handling for
   freestanding binaries when compiler instrumentation is enabled

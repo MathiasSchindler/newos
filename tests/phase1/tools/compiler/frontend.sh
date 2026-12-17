@@ -5,6 +5,13 @@ set -eu
 
 phase1_compiler_setup frontend
 
+if [ "$RUN_TARGET" = linux-x86_64 ]; then
+    (ulimit -s 256; exec "$TEST_BIN_DIR/ncc" --version) > "$WORK_DIR/version"
+    assert_file_contains "$WORK_DIR/version" '^ncc stage0$' "version should not reserve the compiler workspace"
+    (ulimit -s 256; exec "$TEST_BIN_DIR/ncc" --help) > "$WORK_DIR/help" 2>&1
+    assert_file_contains "$WORK_DIR/help" '^Usage: ncc ' "help should not reserve the compiler workspace"
+fi
+
 cat > "$WORK_DIR/sample.c" <<'EOF'
 int main(void) {
     /* block comment coverage */
