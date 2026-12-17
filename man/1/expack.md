@@ -37,6 +37,14 @@ the stream against the transformed bytes. Additional passes price literals,
 lengths and distances using the previous Huffman trees, reparse, and retain
 the smallest actual stream, including its tree description.
 
+On Linux x86-64, `--all` also tries `lzma1-bcj-rip`. This uses the same
+BCJ-RIP image as Deflate, then raw LZMA1 with a 1 MiB dictionary, lc=3,
+lp=0, pb=0 and an end marker. The packer decodes and compares the bytes
+before scoring. The runner contains its own decoder and checks the exact
+stream and output lengths before reversing the transform. Neither packing
+nor execution requires liblzma. The candidate competes on the complete ELF
+size, not just the compressed payload.
+
 Normal runs report input and execution-image sizes, candidate payload, stub
 and complete packed sizes, the selected codec and final file size. Use `-q`
 to suppress the report or `--analyze` to inspect it without writing output.
@@ -58,8 +66,8 @@ The default policy uses reconstructed image size in **bytes**:
 Default uses two passes. `--best` uses four and also tries plain BCJ Deflate,
 XLZ, XLZ-BCJ and the wider LZREP search on small images. `--all` is the
 experimental comparison policy; on ELF it evaluates all four LZSS profiles
-with and without the transforms, both LZREP searches, both XLZ variants and
-both four-pass Deflate variants regardless of size. The thresholds are
+with and without the transforms, both LZREP searches, both XLZ variants,
+both four-pass Deflate variants and LZMA1-BCJ-RIP regardless of size. The thresholds are
 heuristics, not guarantees about unseen binaries. PE and Mach-O retain
 their own default and expanded candidate sets.
 
@@ -96,7 +104,7 @@ The compressor can spend extra CPU on optimal match selection because packed bin
 - section headers and other bytes not referenced by program headers are not preserved
 - load segment file offsets may be canonicalized in the reconstructed image
 - this is not a UPX-compatible file format
-- the codecs are simple and favor stub size over maximum compression ratio
+- the experimental LZMA1 runner is only available for Linux x86-64 ELF via `--all`
 
 ## JSON Output
 

@@ -29,6 +29,9 @@ assert_command_succeeds env NEWOS_EXPACK_WORKERS=1 NEWOS_EXPACK_TIMINGS=0 "${TES
 assert_command_succeeds env NEWOS_EXPACK_WORKERS=4 NEWOS_EXPACK_TIMINGS=0 "${TEST_BIN_DIR}/expack" --analyze --all "$WORK_DIR/minimal_macho" > "$WORK_DIR/expack_macho_all_parallel.out"
 assert_files_equal "$WORK_DIR/expack_macho_all_serial.out" "$WORK_DIR/expack_macho_all_parallel.out" "expack multi-worker candidate output differed from width 1"
 assert_file_contains "$WORK_DIR/expack_macho_all_parallel.out" '^  lzrep-opt:' "expack --all did not evaluate lzrep-opt"
+if grep -q 'lzma1-bcj-rip' "$WORK_DIR/expack_macho_all_parallel.out"; then
+    fail "expack offered an ELF-only LZMA1 runner for Mach-O"
+fi
 assert_command_succeeds "${TEST_BIN_DIR}/expack" "$WORK_DIR/minimal_macho" > "$WORK_DIR/expack_macho_container.out"
 assert_file_contains "$WORK_DIR/expack_macho_container.out" '^expack: input .*format Mach-O' "expack did not report Mach-O input statistics while packing"
 assert_file_contains "$WORK_DIR/expack_macho_container.out" '^  lzss/long-match: payload .* packed ' "expack did not report runnable Mach-O LZSS compression candidates while packing"
@@ -136,6 +139,9 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
             if [ "$policy" != default ]; then set -- "--$policy"; fi
             output="$WORK_DIR/ncc.$policy"
             NEWOS_EXPACK_WORKERS=1 "$TEST_BIN_DIR/expack" "$@" "$TEST_BIN_DIR/ncc" "$output" > "$output.log"
+            if grep -q 'lzma1-bcj-rip' "$output.log"; then
+                fail "expack $policy should reserve LZMA1 for --all"
+            fi
             current=$(wc -c < "$output")
             [ "$current" -le "$previous" ] || fail "expack $policy grew the previous ncc result"
             previous=$current
@@ -146,6 +152,22 @@ if [ "$(uname -sm)" = "Linux x86_64" ]; then
         assert_file_contains "$WORK_DIR/ncc.best.log" '^  deflate-bcj-rip: payload ' "missing RIP variant"
         NEWOS_EXPACK_WORKERS=4 "$TEST_BIN_DIR/expack" --best -q "$TEST_BIN_DIR/ncc" "$WORK_DIR/ncc.parallel"
         assert_files_equal "$WORK_DIR/ncc.best" "$WORK_DIR/ncc.parallel" "parallel compression changed the best executable"
+
+        "$TEST_BIN_DIR/expack" --all "$TEST_BIN_DIR/sh" "$WORK_DIR/sh.all" > "$WORK_DIR/sh.all.log"
+        assert_file_contains "$WORK_DIR/sh.all.log" 'codec lzma1-bcj-rip,' "expack --all did not select LZMA1 for the shell"
+        packed=$(wc -c < "$WORK_DIR/sh.all")
+        predicted=$(awk '$1 == "lzma1-bcj-rip:" {print $7}' "$WORK_DIR/sh.all.log")
+        [ "$packed" -eq "$predicted" ] || fail "LZMA1 size estimate did not include the complete runner"
+        status=0
+        EXPACK_TEST=ok "$WORK_DIR/sh.all" -c 'echo "$EXPACK_TEST:$1"; exit 7' sh arg > "$WORK_DIR/sh.all.out" || status=$?
+        [ "$status" -eq 7 ] || fail "LZMA1 shell did not preserve exit status"
+        assert_file_contains "$WORK_DIR/sh.all.out" '^ok:arg$' "LZMA1 shell lost arguments or environment"
+
+        payload=$(awk '$1 == "lzma1-bcj-rip:" {print $3+0}' "$WORK_DIR/sh.all.log")
+        printf '\001' | dd of="$WORK_DIR/sh.all" bs=1 seek="$((packed - payload))" conv=notrunc 2>/dev/null
+        status=0
+        "$WORK_DIR/sh.all" -c 'exit 0' || status=$?
+        [ "$status" -eq 127 ] || fail "LZMA1 runner did not reject a corrupt range header"
     fi
 fi
 

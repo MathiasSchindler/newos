@@ -17,6 +17,7 @@ work=$(mktemp -d tests/tmp/benchmarks/expack.XXXXXXXX)
 echo "Results: $work"
 echo 'mode,tool,codec,input_bytes,output_bytes,pack_us' > "$work/packing.csv"
 echo 'mode,workload,run,elapsed_us,minor_faults' > "$work/launch.csv"
+echo 'mode,tool,codec,payload_bytes,stub_bytes,packed_bytes,elapsed_ns' > "$work/candidates.csv"
 
 measure() {
     if ! "$timer" -v "$@" </dev/null > "$work/stdout" 2> "$work/timing"; then
@@ -48,7 +49,17 @@ for mode in "${modes[@]}"; do
         output="$work/$mode/$tool"
         measure "$packer" "${flags[@]}" "$bin/$tool" "$output"
         if [[ ! -x $output ]]; then echo "Missing packed $tool" >&2; exit 1; fi
-        awk -v mode="$mode" -v tool="$tool" -v us="$elapsed" -v actual="$(stat -c %s "$output")" '
+        awk -v mode="$mode" -v tool="$tool" -v us="$elapsed" -v actual="$(stat -c %s "$output")" \
+            -v candidates="$work/candidates.csv" '
+            /^  [^ ]+: payload / {
+                sub(/:$/, "", $1)
+                payload[$1]=$3+0; stub[$1]=$5+0; packed[$1]=$7
+            }
+            /^  time / {
+                sub(/:$/, "", $2)
+                if (!($2 in packed)) exit 1
+                print mode "," tool "," $2 "," payload[$2] "," stub[$2] "," packed[$2] "," $3 >> candidates
+            }
             /^expack: input .* bytes, output .* bytes, payload .* bytes, codec / {
                 if ($10 != actual) exit 1
                 sub(/,$/, "", $16)

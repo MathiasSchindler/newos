@@ -1,12 +1,12 @@
 #!/bin/sh
 set -eu
 
-output_file=${1:-src/tools/expack/deflate_stub.inc}
-build_dir=${BUILD_DIR:-build/expack-deflate-stub}
+output_file=${1:-src/tools/expack/elf_stubs.inc}
+build_dir=${BUILD_DIR:-build/expack-elf-stubs}
 cc=${CC:-$(command -v clang 2>/dev/null || command -v cc)}
 template_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-template_file=$template_dir/deflate_stub_template.c
-linker_script=$build_dir/deflate_stub.ld
+template_file=$template_dir/elf_stub_template.c
+linker_script=$build_dir/elf_stub.ld
 
 mkdir -p "$build_dir"
 cat > "$linker_script" <<'EOF'
@@ -37,14 +37,13 @@ SECTIONS
 }
 EOF
 
-for rip in 0 1; do
-    "$cc" -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables \
-        -fno-asynchronous-unwind-tables -nostdlib -fno-pie -no-pie -DEXPACK_RIP="$rip" \
-        -Wl,--build-id=none -Wl,-T,"$linker_script" "$template_file" -o "$build_dir/deflate_stub$rip"
-done
-
 generate() {
-python3 - "$build_dir/deflate_stub$1" "$2" <<'PY'
+    variant=$1
+    shift
+    "$cc" -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables \
+        -fno-asynchronous-unwind-tables -nostdlib -fno-pie -no-pie "$@" \
+        -Wl,--build-id=none -Wl,-T,"$linker_script" "$template_file" -o "$build_dir/$variant"
+python3 - "$build_dir/$variant" "$variant" <<'PY'
 import pathlib
 import struct
 import subprocess
@@ -60,6 +59,8 @@ for line in subprocess.check_output(["nm", "-n", str(stub_path)], text=True).spl
         symbols[parts[2]] = int(parts[0], 16)
 if "payload_start" not in symbols:
     raise SystemExit("missing payload_start symbol")
+if symbols.get("_start") != 0x400000 + 120:
+    raise SystemExit("runner entry must immediately follow the ELF headers")
 phoff = struct.unpack_from("<Q", data, 32)[0]
 phentsize = struct.unpack_from("<H", data, 54)[0]
 phnum = struct.unpack_from("<H", data, 56)[0]
@@ -80,10 +81,10 @@ payload_offset = stub.find(payload_marker)
 original_offset = stub.find(original_marker)
 if stub.count(payload_marker) != 1 or stub.count(original_marker) != 1:
     raise SystemExit("expected one of each size patch marker")
-prefix = "EXPACK_DEFLATE_" + variant.upper()
+prefix = "EXPACK_" + variant.upper()
 lines = [f"#define {prefix}_PAYLOAD_SIZE_OFFSET {payload_offset}U",
          f"#define {prefix}_ORIGINAL_SIZE_OFFSET {original_offset}U",
-         f"static const unsigned char expack_deflate_{variant}_stub_x86_64[] = {{"]
+         f"static const unsigned char expack_{variant}_stub_x86_64[] = {{"]
 # Compact decimal initializers also fit ncc's 8192-byte IR line.
 for offset in range(0, len(stub), 24):
     chunk = stub[offset:offset + 24]
@@ -94,8 +95,10 @@ print(f"{variant}: {len(stub)} bytes", file=sys.stderr)
 PY
 }
 {
-    echo '/* Generated from deflate_stub_template.c. */'
-    generate 0 bcj
-    generate 1 bcj_rip
-} > "$build_dir/deflate_stub.inc"
-cp "$build_dir/deflate_stub.inc" "$output_file"
+    echo '/* Generated from elf_stub_template.c by generate_elf_stubs.sh. */'
+    generate deflate_bcj -DEXPACK_RIP=0
+    generate deflate_bcj_rip -DEXPACK_RIP=1
+    # SUBALIGN(1) cannot guarantee alignment for vector loads of model constants.
+    generate lzma1_bcj_rip -DEXPACK_RIP=1 -DEXPACK_LZMA1 -mgeneral-regs-only
+} > "$build_dir/elf_stubs.inc"
+cp "$build_dir/elf_stubs.inc" "$output_file"

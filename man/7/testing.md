@@ -35,9 +35,16 @@ changes.
   for freestanding Linux commands, plus optional fixed-input linker replay;
   see the [benchmark instructions](../../tests/benchmarks/README.md)
 - `make benchmark-expack` — Linux x86-64 compression size, packing time and
-  raw versus packed compiler workloads, with byte-for-byte object checks
-- `make -s benchmark-expack-lzma` — optional host-only LZMA1 payload and
-  decoder study on a previously built tree; requires the liblzma development files
+  raw versus packed compiler workloads, with byte-for-byte object checks.
+  Set `EXPACK_MODES='best all' NEWOS_EXPACK_TIMINGS=1` for the runnable
+  LZMA1 comparison and per-candidate sizes and timings
+- `make -s test-expack-lzma` — experimental raw LZMA1 encoder and decoder
+  checks, including a no-libc `ncc` build after `make freestanding` on Linux x86-64
+- `make -s benchmark-expack-lzma-native` — static PIE payload and codec
+  timing study on the Linux x86-64 tool tree; no liblzma required
+- `make -s benchmark-expack-lzma` — optional hosted comparison with liblzma
+  preset 6 and cross-decoding in both directions; see the
+  [LZMA1 benchmark instructions](../../tests/benchmarks/README.md#optional-lzma1-research)
 - `tests/compiler/` — focused compiler checks and synthetic ncc-vs-gcc
   benchmark cases for code quality, size, and runtime tracking
 - `tests/tmp/` — scratch output and per-suite logs; safe to delete

@@ -1491,7 +1491,41 @@ static unsigned char *expack_make_bcj_transformed_input(const unsigned char *inp
     return transformed;
 }
 
+#include "elf_stubs.inc"
 #include "deflate.c"
+#ifndef EXPACK_LZMA_EXTERNAL
+#include "lzma1/encode.c"
+#include "lzma1/decode.c"
+#if EXPACK_LZMA_PB != 0
+#error "ELF LZMA1 encoding must match the pb=0 runner"
+#endif
+#endif
+
+static int expack_compress_lzma1_transformed(const unsigned char *data, size_t size,
+                                             unsigned char **payload_out, size_t *payload_size_out) {
+    size_t capacity = expack_lzma1_capacity(size);
+    size_t used;
+    unsigned char *payload;
+    unsigned char *decoded;
+
+    if (!capacity) return -1;
+    payload = rt_malloc(capacity);
+    if (!payload) return -1;
+    if (expack_lzma1_encode(data, size, payload, capacity, &used) != 0) {
+        rt_free(payload);
+        return -1;
+    }
+    decoded = rt_malloc(size);
+    if (!decoded || expack_lzma1_decode(payload, used, decoded, size) != 0 || memcmp(decoded, data, size) != 0) {
+        rt_free(decoded);
+        rt_free(payload);
+        return -1;
+    }
+    rt_free(decoded);
+    *payload_out = payload;
+    *payload_size_out = used;
+    return 0;
+}
 
 static int expack_compress_lzss_profile(const ExpackLzssProfile *profile, const unsigned char *input_data, size_t input_size, unsigned char **payload_out, size_t *payload_size_out) {
     size_t bound = compression_lzss_bound(input_size);
@@ -1688,6 +1722,9 @@ static int expack_add_candidate_job(ExpackCandidateJob *jobs, unsigned int *job_
     } else if (codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
         job->candidate.stub = expack_deflate_bcj_rip_stub_x86_64;
         job->candidate.stub_size = sizeof(expack_deflate_bcj_rip_stub_x86_64);
+    } else if (codec == EXPACK_CODEC_LZMA1_BCJ_RIP) {
+        job->candidate.stub = expack_lzma1_bcj_rip_stub_x86_64;
+        job->candidate.stub_size = sizeof(expack_lzma1_bcj_rip_stub_x86_64);
     } else {
         job->candidate.stub = 0;
         job->candidate.stub_size = 0U;
@@ -1715,6 +1752,9 @@ static void expack_run_candidate_job(ExpackCandidateJob *job) {
     } else if (job->codec == EXPACK_CODEC_DEFLATE_BCJ || job->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
         result = expack_compress_deflate_transformed(job->input_data, job->input_size, job->deflate_passes,
                                                      &job->candidate.payload, &job->candidate.payload_size);
+    } else if (job->codec == EXPACK_CODEC_LZMA1_BCJ_RIP) {
+        result = expack_compress_lzma1_transformed(job->input_data, job->input_size,
+                                                   &job->candidate.payload, &job->candidate.payload_size);
     }
     end_ns = platform_get_monotonic_time_ns();
     job->elapsed_ns = end_ns >= start_ns ? end_ns - start_ns : 0ULL;
@@ -1865,6 +1905,8 @@ static int expack_select_best_payload(const ExpackInputFormat *format, const Exp
         if (bcj_rip_transformed == 0) goto cleanup;
         if (!fast && expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_DEFLATE_BCJ_RIP, 0,
                                               EXPACK_LZREP_PARSE_FAST, bcj_rip_transformed, input_size) != 0) goto cleanup;
+        if (try_all_candidates && expack_add_candidate_job(jobs, &job_count, EXPACK_CODEC_LZMA1_BCJ_RIP, 0,
+                                                           EXPACK_LZREP_PARSE_FAST, bcj_rip_transformed, input_size) != 0) goto cleanup;
         for (profile_index = 0U; use_lzss && profile_index < sizeof(expack_lzss_profiles) / sizeof(expack_lzss_profiles[0]); ++profile_index) {
             if (!try_all_candidates && !expack_bcj_rip_profile_in_normal_portfolio(&expack_lzss_profiles[profile_index])) {
                 continue;
@@ -1934,6 +1976,8 @@ static void expack_write_candidate_name(const ExpackCandidate *candidate) {
         rt_write_cstr(1, "deflate-bcj");
     } else if (candidate->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) {
         rt_write_cstr(1, "deflate-bcj-rip");
+    } else if (candidate->codec == EXPACK_CODEC_LZMA1_BCJ_RIP) {
+        rt_write_cstr(1, "lzma1-bcj-rip");
     } else if (candidate->codec == EXPACK_CODEC_LZSS_BCJ) {
         rt_write_cstr(1, "lzss-bcj/");
         expack_write_lzss_profile_name(candidate->lzss_profile->profile_id);

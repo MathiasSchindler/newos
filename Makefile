@@ -234,7 +234,8 @@ SSH_CLIENT_SOURCES := $(shell grep -oE '"src/shared/ssh/ssh_(core|known_hosts|cl
 SSHD_TOOL_SOURCES := $(shell grep -oE '"src/tools/sshd/sshd_[^"]+\.c"' src/compiler/source_manifest.h | tr -d '"')
 EXPACK_SIGNING_SOURCE := src/shared/crypto/sha256.c
 LINKER_SIGNING_SOURCE := $(EXPACK_SIGNING_SOURCE)
-EXPACK_PRIVATE_SOURCES := src/tools/expack/internal.h src/tools/expack/codecs.c src/tools/expack/deflate.c src/tools/expack/deflate_stub.inc src/tools/expack/deflate_stub_template.c src/tools/expack/formats.c src/tools/expack/outputs.c src/tools/expack/outputs_elf.c src/tools/expack/outputs_pe.c src/tools/expack/macho_arm64_runner_template.c src/tools/expack/macho_arm64_lzrep_runner.inc src/tools/expack/macho_arm64_lzss_runner.inc src/tools/expack/macho_arm64_lz4_runner.inc
+EXPACK_LZMA_SOURCES := src/tools/expack/lzma1/encode.c src/tools/expack/lzma1/decode.c
+EXPACK_PRIVATE_SOURCES := src/tools/expack/internal.h src/tools/expack/codecs.c src/tools/expack/deflate.c src/tools/expack/elf_stubs.inc src/tools/expack/elf_stub_template.c $(EXPACK_LZMA_SOURCES) src/tools/expack/lzma1/lzma1.h src/tools/expack/formats.c src/tools/expack/outputs.c src/tools/expack/outputs_elf.c src/tools/expack/outputs_pe.c src/tools/expack/macho_arm64_runner_template.c src/tools/expack/macho_arm64_lzrep_runner.inc src/tools/expack/macho_arm64_lzss_runner.inc src/tools/expack/macho_arm64_lz4_runner.inc
 SSH_CRYPTO_SOURCES := \
 	$(CRYPTO_SOURCES) \
 	src/shared/crypto/curve25519.c \
@@ -326,13 +327,44 @@ endif
 benchmark: host compiler-benchmark
 	sh ./tests/benchmarks/run_benchmarks.sh
 
-.PHONY: benchmark-expack benchmark-expack-lzma
+.PHONY: benchmark-expack benchmark-expack-lzma benchmark-expack-lzma-native test-expack-lzma test-expack-lzma-native
 benchmark-expack: freestanding
 	NEWOS_TEST_BUILD_DIR="$(abspath $(TARGET_BUILD_DIR))" bash tests/benchmarks/expack.sh
 
-benchmark-expack-lzma: $(BUILD_DIR)/expack-study
-	@size "$(BUILD_DIR)/expack-lzma1.o" >&2
-	@"$(BUILD_DIR)/expack-study" $(addprefix $(TARGET_BUILD_DIR)/,$(TOOLS))
+EXPACK_LZMA_PB ?= 2
+EXPACK_LZMA_DIR := $(BUILD_DIR)/expack-lzma-pb$(EXPACK_LZMA_PB)
+EXPACK_LZMA_FLAGS := -DEXPACK_LZMA_PB=$(EXPACK_LZMA_PB) -Isrc/tools/expack/lzma1
+EXPACK_LZMA_OBJECTS := $(EXPACK_LZMA_DIR)/decode.o $(EXPACK_LZMA_DIR)/encode.o
+EXPACK_LZMA_NATIVE := $(BUILD_ROOT)/expack-lzma-linux-x86_64-pb$(EXPACK_LZMA_PB)
+
+benchmark-expack-lzma-native: $(EXPACK_LZMA_NATIVE)-study
+	@"$<" $(addprefix $(TARGET_BUILD_DIR)/,$(TOOLS))
+
+test-expack-lzma-native: $(EXPACK_LZMA_NATIVE)-check
+	@"$<"
+
+$(EXPACK_LZMA_NATIVE)-study: src/tools/expack.c $(EXPACK_PRIVATE_SOURCES)
+$(EXPACK_LZMA_NATIVE)-%: experimental/expack/%.c $(EXPACK_LZMA_SOURCES) \
+		src/tools/expack/lzma1/lzma1.h $(SHARED_DEPS) $(TARGET_PLATFORM_SOURCES) Makefile
+	@test -x "$(TARGET_BUILD_DIR)/ncc" || { echo "Build the Linux x86-64 freestanding tree first" >&2; exit 1; }
+	@"$(TARGET_BUILD_DIR)/ncc" --target linux-x86_64 -O2 -ffreestanding -ffunction-sections -fdata-sections \
+		$(EXPACK_LZMA_FLAGS) -DNEWOS_HAVE_PTHREAD=0 -Isrc/shared -Isrc/compiler -Isrc/platform/posix \
+		-Isrc/platform/linux -Isrc/platform/common -Isrc/arch/x86_64/linux \
+		-nostdlib -static -Wl,--static-pie -Wl,--gc-sections \
+		$< $(EXPACK_LZMA_SOURCES) \
+		$(FREESTANDING_REUSABLE_SOURCES) \
+		$(addprefix $(TARGET_BUILD_DIR)/.obj/,$(addsuffix .o,$(subst /,__,$(TARGET_CRT) $(TARGET_PLATFORM_ASM_SOURCES)))) \
+		-o "$@"
+
+benchmark-expack-lzma: $(EXPACK_LZMA_DIR)/study
+	@size $(EXPACK_LZMA_OBJECTS) >&2
+	@"$<" $(addprefix $(TARGET_BUILD_DIR)/,$(TOOLS))
+
+test-expack-lzma: $(EXPACK_LZMA_DIR)/check
+	@"$<"
+ifneq ($(LINUX_X86_64_NEWLINKER),)
+test-expack-lzma: test-expack-lzma-native
+endif
 
 compiler-benchmark: $(BUILD_DIR)/ncc
 	COMPILER_BENCH_NCC="$(abspath $(BUILD_DIR))/ncc" sh ./tests/compiler/run_compiler_benchmarks.sh
@@ -760,11 +792,17 @@ endif
 $(BUILD_DIR)/expack: src/tools/expack.c $(EXPACK_PRIVATE_SOURCES) $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/shared/crypto/sha256.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_EXPACK_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@
 
-$(BUILD_DIR)/expack-lzma1.o: experimental/expack/lzma1.c | $(BUILD_DIR)
-	$(CC) -std=c11 -Wall -Wextra -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -c $< -o $@
+$(EXPACK_LZMA_DIR):
+	mkdir -p $@
 
-$(BUILD_DIR)/expack-study: experimental/expack/study.c $(BUILD_DIR)/expack-lzma1.o src/tools/expack.c $(EXPACK_PRIVATE_SOURCES) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) $(EXPACK_SIGNING_SOURCE) | $(BUILD_DIR)
-	$(CC) $(HOST_EXPACK_CFLAGS) $< $(BUILD_DIR)/expack-lzma1.o $(SHARED_SOURCES) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -llzma -o $@
+$(EXPACK_LZMA_DIR)/%.o: src/tools/expack/lzma1/%.c src/tools/expack/lzma1/lzma1.h src/shared/runtime.h | $(EXPACK_LZMA_DIR)
+	$(CC) -std=c11 -Wall -Wextra $(if $(filter encode,$*),-O2,-Oz) -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -Isrc/shared $(EXPACK_LZMA_FLAGS) -c $< -o $@
+
+$(EXPACK_LZMA_DIR)/check: experimental/expack/check.c $(EXPACK_LZMA_OBJECTS) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES)
+	$(CC) $(HOST_EXPACK_CFLAGS) $(EXPACK_LZMA_FLAGS) $< $(EXPACK_LZMA_OBJECTS) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
+
+$(EXPACK_LZMA_DIR)/study: experimental/expack/study.c $(EXPACK_LZMA_OBJECTS) src/tools/expack.c $(EXPACK_PRIVATE_SOURCES) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) $(EXPACK_SIGNING_SOURCE)
+	$(CC) $(HOST_EXPACK_CFLAGS) $(EXPACK_LZMA_FLAGS) -DEXPACK_LZMA_REFERENCE $< $(EXPACK_LZMA_OBJECTS) $(SHARED_SOURCES) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -llzma -o $@
 
 $(BUILD_DIR)/readelf: src/tools/readelf.c $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/shared/archive_util.h src/shared/crypto/sha256.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_READELF_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(EXPACK_SIGNING_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@

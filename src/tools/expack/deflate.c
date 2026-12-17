@@ -1,5 +1,3 @@
-#include "deflate_stub.inc"
-
 /* The runner intentionally accepts only the single final dynamic block emitted and verified below. */
 #define EXPACK_DEFLATE_MIN_MATCH 3U
 #define EXPACK_DEFLATE_MAX_MATCH 258U

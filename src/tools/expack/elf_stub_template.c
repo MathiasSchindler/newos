@@ -17,17 +17,14 @@ typedef unsigned long uint64_t;
 #define AT_EMPTY_PATH 0x1000L
 
 extern const uint8_t payload_start[];
-const volatile uint64_t expack_deflate_original_size = 0x1122334455667788ULL;
-const volatile uint64_t expack_deflate_payload_size = 0x8877665544332211ULL;
+const volatile uint64_t expack_original_size = 0x1122334455667788ULL;
+const volatile uint64_t expack_payload_size = 0x8877665544332211ULL;
 
 __asm__(
     ".section .payload,\"a\"\n"
     ".global payload_start\n"
     "payload_start:\n"
     ".previous\n");
-
-typedef struct { const uint8_t *src; size_t src_size; size_t src_pos; uint32_t bits; unsigned int bit_count; } BitReader;
-typedef struct { uint16_t count[16]; uint16_t first[16]; uint16_t index[16]; uint16_t symbols[320]; } HuffmanTable;
 
 static long syscall6(long n, long a, long b, long c, long d, long e, long f) {
     long r;
@@ -39,6 +36,13 @@ static long syscall6(long n, long a, long b, long c, long d, long e, long f) {
 }
 
 static void die(void) { syscall6(SYS_EXIT, 127, 0, 0, 0, 0, 0); for (;;) {} }
+
+#ifdef EXPACK_LZMA1
+#include "lzma1/decode.c"
+#else
+typedef struct { const uint8_t *src; size_t src_size; size_t src_pos; uint32_t bits; unsigned int bit_count; } BitReader;
+typedef struct { uint16_t count[16]; uint16_t first[16]; uint16_t index[16]; uint16_t symbols[320]; } HuffmanTable;
+
 static int br_need(BitReader *br, unsigned int need) {
     while (br->bit_count < need) { if (br->src_pos >= br->src_size) return -1; br->bits |= (uint32_t)br->src[br->src_pos++] << br->bit_count; br->bit_count += 8U; }
     return 0;
@@ -89,6 +93,7 @@ static int inflate_dynamic(const uint8_t *src, size_t src_size, uint8_t *dst, si
     if (dynamic_tables(&br, &lit_table, &dist_table) != 0 || inflate_codes(&br, dst, dst_cap, &dst_pos, &lit_table, &dist_table) != 0) return -1;
     *dst_size_out = dst_pos; return 0;
 }
+#endif
 
 static uint32_t load32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) | ((uint32_t)p[2] << 16U) | ((uint32_t)p[3] << 24U); }
 static void store32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8U); p[2] = (uint8_t)(v >> 16U); p[3] = (uint8_t)(v >> 24U); }
@@ -110,9 +115,22 @@ static void inverse_bcj(uint8_t *data, size_t size) {
 static void write_all(long fd, const uint8_t *data, size_t size) { while (size != 0U) { long n = syscall6(SYS_WRITE, fd, (long)data, (long)size, 0, 0, 0); if (n <= 0) die(); data += (size_t)n; size -= (size_t)n; } }
 
 void entry(void *stack) {
-    uint8_t *image; size_t out_size = 0; long fd; uint64_t argc; char **argv; char **envp; static const char name[] = "expack"; static const char empty[] = ""; size_t original_size = (size_t)expack_deflate_original_size; size_t payload_size = (size_t)expack_deflate_payload_size;
+    uint8_t *image;
+    long fd;
+    uint64_t argc;
+    char **argv;
+    char **envp;
+    static const char name[] = "expack";
+    static const char empty[] = "";
+    size_t original_size = (size_t)expack_original_size;
+    size_t payload_size = (size_t)expack_payload_size;
     image = (uint8_t *)syscall6(SYS_MMAP, 0, (long)original_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); if ((int64_t)image < 0) die();
+#ifdef EXPACK_LZMA1
+    if (expack_lzma1_decode(payload_start, payload_size, image, original_size) != 0) die();
+#else
+    size_t out_size = 0;
     if (inflate_dynamic(payload_start, payload_size, image, original_size, &out_size) != 0 || out_size != original_size) die();
+#endif
     inverse_bcj(image, original_size); fd = syscall6(SYS_MEMFD_CREATE, (long)name, 0, 0, 0, 0, 0); if (fd < 0) die(); write_all(fd, image, original_size); argc = *(uint64_t *)stack; argv = (char **)((uint8_t *)stack + 8U); envp = (char **)((uint8_t *)stack + 16U + argc * 8U); syscall6(SYS_EXECVEAT, fd, (long)empty, (long)argv, (long)envp, AT_EMPTY_PATH, 0); die();
 }
 

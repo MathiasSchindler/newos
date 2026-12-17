@@ -76,6 +76,11 @@ static int expack_candidate_size_offsets(const ExpackCandidate *candidate, unsig
         *payload_size_offset_out = EXPACK_DEFLATE_BCJ_RIP_PAYLOAD_SIZE_OFFSET;
         return 0;
     }
+    if (candidate->codec == EXPACK_CODEC_LZMA1_BCJ_RIP) {
+        *original_size_offset_out = EXPACK_LZMA1_BCJ_RIP_ORIGINAL_SIZE_OFFSET;
+        *payload_size_offset_out = EXPACK_LZMA1_BCJ_RIP_PAYLOAD_SIZE_OFFSET;
+        return 0;
+    }
     return -1;
 }
 
@@ -95,9 +100,10 @@ static int expack_patch_stub(unsigned char *stub, const ExpackCandidate *candida
         candidate->stub_size - original_size_offset < 8U || candidate->stub_size - payload_size_offset < 8U) {
         return -1;
     }
-    if ((candidate->codec == EXPACK_CODEC_DEFLATE_BCJ || candidate->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP) &&
-        (expack_load_stub_u64_le(stub + original_size_offset) != EXPACK_DEFLATE_BCJ_ORIGINAL_SIZE_MARKER ||
-         expack_load_stub_u64_le(stub + payload_size_offset) != EXPACK_DEFLATE_BCJ_PAYLOAD_SIZE_MARKER)) {
+    if ((candidate->codec == EXPACK_CODEC_DEFLATE_BCJ || candidate->codec == EXPACK_CODEC_DEFLATE_BCJ_RIP ||
+         candidate->codec == EXPACK_CODEC_LZMA1_BCJ_RIP) &&
+        (expack_load_stub_u64_le(stub + original_size_offset) != EXPACK_ELF_ORIGINAL_SIZE_MARKER ||
+         expack_load_stub_u64_le(stub + payload_size_offset) != EXPACK_ELF_PAYLOAD_SIZE_MARKER)) {
         return -1;
     }
     if (candidate->codec == EXPACK_CODEC_LZSS) {
