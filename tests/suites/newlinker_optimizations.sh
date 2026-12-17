@@ -463,6 +463,23 @@ C
     "$LINKER" --tiny --gc-sections --lto-cc="$LTO_CC" -m x86_64-linux \
         -o "$WORK_DIR/gcc_lto_start.bin" "$WORK_DIR/gcc_lto_start.o"
     "$WORK_DIR/gcc_lto_start.bin"
+
+    cat > "$WORK_DIR/gcc_lto_pie.c" <<'C'
+__attribute__((noreturn)) void _start(void) {
+    const char *message = "static PIE";
+    __asm__ volatile(
+        "mov $60, %%rax\n"
+        "syscall\n"
+        :
+        : "D"((long)message[0] - 's'), "S"(message)
+        : "rax", "rcx", "r11", "memory");
+    __builtin_unreachable();
+}
+C
+    "$LTO_CC" -flto -ffreestanding -fPIE -c "$WORK_DIR/gcc_lto_pie.c" -o "$WORK_DIR/gcc_lto_pie.o"
+    "$LINKER" --static-pie --gc-sections --lto-cc="$LTO_CC" \
+        -o "$WORK_DIR/gcc_lto_pie.bin" "$WORK_DIR/gcc_lto_pie.o"
+    "$WORK_DIR/gcc_lto_pie.bin"
 fi
 
 echo "NEWLINKER_OPTIMIZATIONS_OK"

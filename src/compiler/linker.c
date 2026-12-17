@@ -89,10 +89,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
             rt_copy_string(lto_prelink_path, sizeof(lto_prelink_path), output_path);
             rt_copy_string(lto_prelink_path + out_len, sizeof(lto_prelink_path) - out_len, ".lto-prelink.o");
             if (lto_kind == LINK_LTO_GCC) {
-                if (run_gcc_lto_prelink(object_paths, object_count, entry_symbol, lto_cc, lto_prelink_path, error_out, error_size) != 0) {
+                if (run_gcc_lto_prelink(object_paths, object_count, entry_symbol, lto_cc, lto_prelink_path, static_pie, error_out, error_size) != 0) {
                     return -1;
                 }
-            } else if (run_clang_lto_prelink_elf64_x86_64(object_paths, object_count, entry_symbol, lto_cc, lto_prelink_path, error_out, error_size) != 0) {
+            } else if (run_clang_lto_prelink_elf64_x86_64(object_paths, object_count, entry_symbol, lto_cc, lto_prelink_path, static_pie, error_out, error_size) != 0) {
                 return -1;
             }
             lto_prelink_single[0] = lto_prelink_path;

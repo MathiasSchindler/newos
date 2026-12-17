@@ -73,10 +73,22 @@ HOST_ARCH_NAME := $(if $(filter arm64 aarch64,$(HOST_ARCH)),aarch64,$(HOST_ARCH)
 LOCAL_MACOS_FREESTANDING := $(if $(filter Darwin,$(HOST_OS)),$(if $(filter aarch64,$(HOST_ARCH_NAME)),1,0),0)
 DEFAULT_HOST_BUILD_DIR := $(BUILD_ROOT)/host-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 BUILD_DIR ?= $(DEFAULT_HOST_BUILD_DIR)
-STATIC_PIE ?= 0
-PIE_SUFFIX := $(if $(filter 1,$(STATIC_PIE)),-pie)
-TARGET_BUILD_DIR ?= $(BUILD_ROOT)/freestanding$(PIE_SUFFIX)-linux-$(TARGET_ARCH)
-SELFHOST_BUILD_DIR ?= $(BUILD_ROOT)/selfhost$(PIE_SUFFIX)-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
+FREESTANDING_USE_NEWLINKER ?= $(if $(filter Linux-x86_64,$(HOST_OS)-$(TARGET_ARCH)),1,0)
+LINUX_X86_64_NEWLINKER := $(filter Linux-x86_64-1,$(HOST_OS)-$(TARGET_ARCH)-$(FREESTANDING_USE_NEWLINKER))
+STATIC_PIE ?= $(if $(LINUX_X86_64_NEWLINKER),1,0)
+FIXED_SUFFIX :=
+ifeq ($(STATIC_PIE),1)
+ifeq ($(LINUX_X86_64_NEWLINKER),)
+$(error STATIC_PIE=1 requires the Linux x86-64 project linker)
+endif
+else ifeq ($(STATIC_PIE),0)
+FIXED_SUFFIX := $(if $(LINUX_X86_64_NEWLINKER),-fixed)
+else
+$(error STATIC_PIE must be 0 or 1)
+endif
+export NEWLINKER_STATIC_PIE := $(STATIC_PIE)
+TARGET_BUILD_DIR ?= $(BUILD_ROOT)/freestanding$(FIXED_SUFFIX)-linux-$(TARGET_ARCH)
+SELFHOST_BUILD_DIR ?= $(BUILD_ROOT)/selfhost$(FIXED_SUFFIX)-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 SELFHOST_HOSTED_BUILD_DIR ?= $(BUILD_ROOT)/selfhost-hosted-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 
 MACOS_BUILD_DIR ?= $(BUILD_ROOT)/macos-$(MACOS_FREESTANDING_ARCH)
@@ -106,13 +118,6 @@ PARALLEL_MAKEFLAGS := $(filter -j,$(MAKEFLAGS)) $(filter -j%,$(MAKEFLAGS)) $(fil
 # Primary goal: build statically linked, dependency-free binaries
 # On macOS: freestanding Mach-O binaries using our linker
 # On Linux: freestanding ELF binaries using our linker
-FREESTANDING_USE_NEWLINKER ?= $(if $(filter Linux,$(HOST_OS)),$(if $(filter x86_64,$(TARGET_ARCH)),1,0),0)
-ifeq ($(STATIC_PIE),1)
-ifneq ($(HOST_OS)-$(TARGET_ARCH)-$(FREESTANDING_USE_NEWLINKER),Linux-x86_64-1)
-$(error STATIC_PIE=1 requires the Linux x86-64 project linker)
-endif
-export NEWLINKER_STATIC_PIE := 1
-endif
 DEFAULT_ALL_TARGETS := freestanding
 TOOLS := sh ls cat clear echo pwd mkdir mount umount rm rmdir cp mv ln chmod chown chgrp mknod uname hostname init getty login dmesg logger stty touch gzip gunzip bzip2 bunzip2 xz unxz zip unzip tar cpio base64 md5sum sha1sum sha256sum sha512sum sleep env kill pgrep pkill shutdown wc head tail ps top sort cut tr grep ripgrep rg ping ping6 ip ss host id whoami find sed awk date tee xargs dd od hexdump basename dirname realpath cmp diff file strings ar nm size readelf readapk objdump strip strace linker expack printf which readlink stat du df tree netcat portscan dhcp nslookup dig ssh scp sshd traceroute whois lsof lsusb usbmon sql jq git ncc man test [ true false expr uniq seq mktemp yes less more watch wget wtf mail editor patch make tac nl paste join comm split csplit shuf fold fmt tsort sync truncate timeout time profiler perf expand unexpand printenv ed bc solve pstree free uptime who users groups column rev httpd service imginfo imgcheck imgmeta c2pa pgpkey pgpmsg pgpquery pdfinfo pdfjoin pdfsplit pdfinfoedit pdfextract pdfgrep pdfcheck xmltokens xmlcheck xmlfmt xmlmin xmlget xmlcut xmlgrep xmlcount xmlsafe xmlstrip xml2lines xmlcanon xmlnscheck xmlvalidate xmlrename xmldel xmlset xml2json xml2yaml xml2csv xmldiff xmlstats xmluniq xmlsort xmljoin xmlsplit xmltail xmlhead xmlquery xmlrecode xmldtdapply xmldtdinfo
 

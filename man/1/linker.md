@@ -21,8 +21,9 @@ section-header table, and the Mach-O backend writes ad-hoc signed executables
 with no intended dylib imports.
 
 The implemented targets are intentionally narrow. Inputs must define `_start` or
-provide an archive member that defines it. Linux output defaults to an `ET_EXEC` ELF64
-file for x86-64; macOS output is a loader-safe arm64 Mach-O executable for the
+provide an archive member that defines it. Standalone ELF links default to
+`ET_EXEC`; the Linux x86-64 userland builds pass `--static-pie` by default.
+macOS output is a loader-safe arm64 Mach-O executable for the
 project runtime and Darwin syscall layer. The PE ARM64 target accepts raw COFF
 objects and project-owned `.def` import files and enters at `mainCRTStartup`.
 
@@ -41,7 +42,7 @@ aliases.
 - `--target=pe-arm64`, `--target=pe-aarch64`, `--target=windows-aarch64` - select the PE32+ ARM64 target
 - `-e SYMBOL`, `--entry=SYMBOL` - use SYMBOL as the entry symbol instead of `_start`
 - `-static`, `--static` - accepted for compatibility; static linking is always used
-- `--static-pie` - experimental ELF64 x86-64 `ET_DYN` executable without an
+- `--static-pie` - ELF64 x86-64 `ET_DYN` executable without an
   interpreter, dynamic segment or startup relocator. Use position-independent
   inputs (for example `-fPIE`) and separate code/data. Live relocations must
   be PC32 or PLT32 references to image symbols after relaxation. The linker
@@ -318,9 +319,12 @@ On Linux x86-64, `make freestanding` is the default newlinker build. It runs
 `scripts/build-freestanding-newlinker.sh`, writes the canonical freestanding tree under
 `build/freestanding-linux-x86_64`, and uses `TARGET_CC` as the object compiler
 with this linker for the final links. Final links default to `--separate-code
---gc-sections --icf=safe --call-graph-order`, so writable tools use W^X load
-segments. Pass `LINKER_FLAGS` explicitly when producing minimum-size `--tiny`
-artifacts. The script supports both GCC and Clang;
+--gc-sections --icf=safe --call-graph-order --static-pie`, so writable tools
+use W^X load segments and the kernel can randomize the image. The ELF LTO
+prelink also uses position-independent code in this mode. Use `STATIC_PIE=0`
+for fixed-address builds, including explicit `LINKER_FLAGS` with `--tiny`.
+When running the script directly, the opt-out is `NEWLINKER_STATIC_PIE=0`.
+The script supports both GCC and Clang;
 when run directly, set `NEWLINKER_CC` to choose the compiler. Its default
 size-focused C flags include `-fmerge-all-constants`; set
 `NEWLINKER_EXTRA_CFLAGS` to override or extend the extra compiler flags. The

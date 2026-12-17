@@ -39,7 +39,7 @@ if [[ -n "${LINKER_FLAGS:-}" ]]; then
 else
   LINKER_FLAGS_ARRAY=("${LINKER_FLAGS_DEFAULT[@]}")
 fi
-if [[ "${NEWLINKER_STATIC_PIE:-0}" == 1 ]]; then
+if [[ "${NEWLINKER_STATIC_PIE:-1}" == 1 && " ${LINKER_FLAGS_ARRAY[*]} " != *" --static-pie "* ]]; then
   LINKER_FLAGS_ARRAY+=(--static-pie)
 fi
 NEWLINKER_SIZE_CFLAGS_ARRAY=()

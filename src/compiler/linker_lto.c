@@ -74,7 +74,7 @@ int detect_lto_ir(const unsigned char *file, size_t size) {
 }
 
 int run_gcc_lto_prelink(const char *const *paths, size_t count, const char *entry_symbol,
-                        const char *lto_cc, const char *out_path,
+                        const char *lto_cc, const char *out_path, int static_pie,
                         char *error_out, size_t error_size) {
     char entry_keep[COMPILER_PATH_CAPACITY];
     char **argv;
@@ -107,8 +107,13 @@ int run_gcc_lto_prelink(const char *const *paths, size_t count, const char *entr
     argv[argc++] = "-fno-asynchronous-unwind-tables";
     argv[argc++] = "-ffunction-sections";
     argv[argc++] = "-fdata-sections";
-    argv[argc++] = "-fno-pic";
-    argv[argc++] = "-fno-pie";
+    if (static_pie) {
+        argv[argc++] = "-fPIE";
+        argv[argc++] = "-fvisibility=hidden";
+    } else {
+        argv[argc++] = "-fno-pic";
+        argv[argc++] = "-fno-pie";
+    }
     argv[argc++] = "-fmerge-all-constants";
     argv[argc++] = "-Wl,--gc-sections";
     argv[argc++] = entry_keep;
@@ -134,7 +139,7 @@ int run_gcc_lto_prelink(const char *const *paths, size_t count, const char *entr
 }
 
 int run_clang_lto_prelink_elf64_x86_64(const char *const *paths, size_t count, const char *entry_symbol,
-                                       const char *lto_cc, const char *out_path,
+                                       const char *lto_cc, const char *out_path, int static_pie,
                                        char *error_out, size_t error_size) {
     char entry_keep[COMPILER_PATH_CAPACITY];
     char **argv;
@@ -167,8 +172,14 @@ int run_clang_lto_prelink_elf64_x86_64(const char *const *paths, size_t count, c
     argv[argc++] = "-fno-asynchronous-unwind-tables";
     argv[argc++] = "-ffunction-sections";
     argv[argc++] = "-fdata-sections";
-    argv[argc++] = "-fno-pic";
-    argv[argc++] = "-fno-pie";
+    if (static_pie) {
+        argv[argc++] = "-fPIE";
+        argv[argc++] = "-fvisibility=hidden";
+        argv[argc++] = "-fno-jump-tables";
+    } else {
+        argv[argc++] = "-fno-pic";
+        argv[argc++] = "-fno-pie";
+    }
     argv[argc++] = "-fmerge-all-constants";
     argv[argc++] = "-Wl,--gc-sections";
     argv[argc++] = entry_keep;

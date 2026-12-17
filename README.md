@@ -24,6 +24,12 @@ The userland has expanded substantially across filesystem, text, process, networ
 
 The repository also includes a lightweight manual browser and a growing set of manual pages for tools, subsystems, and design notes.
 
+On Linux x86-64, `make freestanding` and `make selfhost` default to
+relocation-free static PIE. The normal output paths are unchanged. Use
+`STATIC_PIE=0` for separate fixed-address comparison builds, or
+`make test-static-pie` to verify both PIE trees and a byte-identical rebuild.
+See [build](man/7/build.md) for details.
+
 ## Shared downstream APIs
 
 Shared buffered decimal output is available through

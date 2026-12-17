@@ -77,18 +77,23 @@ The Linux freestanding build is the primary Linux target without libc.
 - includes freestanding stack-canary runtime support, with compiler stack-protector instrumentation controlled by `FREESTANDING_STACK_CFLAGS`
 - is where Linux ABI, start-up, and libc-dependency mistakes become visible
 
-The Linux x86-64 project linker defaults to fixed-address static `ET_EXEC`.
-For relocation-free static PIE, use:
+On Linux x86-64 the project-linked builds default to relocation-free static
+PIE (`STATIC_PIE=1`):
 
 ```sh
-make freestanding STATIC_PIE=1
-make selfhost STATIC_PIE=1
+make freestanding
+make selfhost
 make test-static-pie
 ```
 
-These builds use `build/freestanding-pie-linux-x86_64/` and
-`build/selfhost-pie-linux-x86_64/`, separate from the fixed-address trees.
-The linker emits `ET_DYN` with no interpreter, dynamic segment or runtime
+These builds use `build/freestanding-linux-x86_64/` and
+`build/selfhost-linux-x86_64/`. For fixed-address static `ET_EXEC` comparisons,
+run `make freestanding STATIC_PIE=0` or `make selfhost STATIC_PIE=0`. They
+write `build/freestanding-fixed-linux-x86_64/` and
+`build/selfhost-fixed-linux-x86_64/` respectively. Other targets and the
+system-linker comparison path retain their own defaults.
+
+In PIE mode the linker emits `ET_DYN` with no interpreter, dynamic segment or runtime
 relocations. Linux can randomize the image when ASLR is enabled. GCC and
 Clang receive `-fPIE -fvisibility=hidden`; Clang also gets `-fno-jump-tables`
 to avoid synthesized pointer tables. `ncc` emits PC-relative code directly.
