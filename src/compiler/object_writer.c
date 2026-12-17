@@ -718,6 +718,10 @@ static int assemble_instruction(ObjectAssembler *assembler, const char *line) {
     if (names_equal(line, "popq %rax")) return encode_pop_reg(assembler, 0);
     if (names_equal(line, "leave")) return append_byte(assembler, OBJECT_SECTION_TEXT, 0xC9U);
     if (names_equal(line, "ret")) return append_byte(assembler, OBJECT_SECTION_TEXT, 0xC3U);
+    if (names_equal(line, "pause")) {
+        return append_byte(assembler, OBJECT_SECTION_TEXT, 0xF3U) == 0 &&
+               append_byte(assembler, OBJECT_SECTION_TEXT, 0x90U) == 0 ? 0 : -1;
+    }
     if (names_equal(line, "syscall")) {
         return append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
                append_byte(assembler, OBJECT_SECTION_TEXT, 0x05U) == 0 ? 0 : -1;

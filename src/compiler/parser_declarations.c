@@ -761,6 +761,13 @@ static int declare_symbol(
     symbol_type.array_inner_length = declarator->array_inner_length;
     symbol_type.array_stride = declarator->array_stride;
 
+    if (!is_typedef && symbol_type.aggregate_layout_id != 0U && symbol_type.aggregate_name[0] == '\0') {
+        /* Untagged objects still need a distinct layout name in the linear IR. */
+        rt_copy_string(symbol_type.aggregate_name, sizeof(symbol_type.aggregate_name), "__anon_");
+        rt_unsigned_to_string(symbol_type.aggregate_layout_id, symbol_type.aggregate_name + sizeof("__anon_") - 1U,
+                              sizeof(symbol_type.aggregate_name) - (sizeof("__anon_") - 1U));
+    }
+
     if (is_typedef) {
         if ((symbol_type.base == COMPILER_BASE_STRUCT || symbol_type.base == COMPILER_BASE_UNION) &&
             symbol_type.aggregate_name[0] == '\0') {

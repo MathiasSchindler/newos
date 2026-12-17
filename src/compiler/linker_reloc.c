@@ -168,14 +168,15 @@ static int apply_relocation_table(LinkObject *object,
                                   uint64_t rela_offset,
                                   uint64_t rela_size,
                                   uint64_t rela_entsize,
-                                  uint64_t target_size,
-                                  uint64_t out_target_offset,
+                                  const LinkSection *target,
                                   int static_pie,
                                   unsigned char *output,
                                   char *error_out,
                                   size_t error_size) {
     uint64_t entry_count;
     uint64_t reloc_index;
+    uint64_t target_size = target->size;
+    uint64_t out_target_offset = target->out_offset;
 
     if (rela_size == 0) {
         return 0;
@@ -200,6 +201,20 @@ static int apply_relocation_table(LinkObject *object,
         }
         if (type == R_X86_64_NONE) {
             continue;
+        }
+        if (type == R_X86_64_REX_GOTPCRELX) {
+            /* A static definition has no interposition: mov foo@GOTPCREL(%rip),%reg
+               can use the address directly via a same-length lea. */
+            unsigned char *code = output + out_target_offset;
+            if ((target->flags & SHF_EXECINSTR) == 0ULL || !range_valid(offset, 4ULL, target_size) ||
+                offset < 3ULL || addend != -4LL ||
+                (code[offset - 3U] != 0x48U && code[offset - 3U] != 0x4cU) ||
+                code[offset - 2U] != 0x8bU || (code[offset - 1U] & 0xc7U) != 0x05U) {
+                set_link_error(error_out, error_size, "unsupported GOTPCRELX instruction", object->path);
+                return -1;
+            }
+            code[offset - 2U] = 0x8dU;
+            type = R_X86_64_PC32;
         }
         if (static_pie) {
             const unsigned char *definition = symbol;
@@ -300,7 +315,7 @@ int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *o
             if (target->kind == LINK_SECTION_BSS) {
                 continue;
             }
-            if (apply_relocation_table(object, rela->offset, rela->size, rela->entsize, target->size, target->out_offset, static_pie, output, error_out, error_size) != 0) {
+            if (apply_relocation_table(object, rela->offset, rela->size, rela->entsize, target, static_pie, output, error_out, error_size) != 0) {
                 return -1;
             }
         }

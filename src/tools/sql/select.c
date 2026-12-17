@@ -884,8 +884,8 @@ static int sql_compute_group_aggregates_single_key(SqlDatabase *db,
     unsigned int aggregate_index;
     size_t state_count;
     size_t state_bytes;
-    unsigned int key_table = (unsigned int)query->group_by[0].table_index;
-    unsigned int key_column = (unsigned int)query->group_by[0].column_index;
+    unsigned int key_table;
+    unsigned int key_column;
 
     if (!sql_query_group_aggregates_can_use_lookup(query)) {
         return 0;
@@ -893,6 +893,8 @@ static int sql_compute_group_aggregates_single_key(SqlDatabase *db,
     if (query->aggregate_count == 0U || group_count == 0U) {
         return 1;
     }
+    key_table = (unsigned int)query->group_by[0].table_index;
+    key_column = (unsigned int)query->group_by[0].column_index;
     if (sql_multiply_size((size_t)group_count, (size_t)query->aggregate_count, &state_count) != 0) {
         return -1;
     }

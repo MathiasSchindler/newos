@@ -2,11 +2,11 @@
 
 #include "runtime.h"
 
-static const char *tls13_client_hello_error = "none";
+static const char *tls13_client_hello_error;
 static unsigned char *tls13_client_hello_storage;
 
 const char *tls13_client_hello_last_error(void) {
-	return tls13_client_hello_error;
+	return tls13_client_hello_error != 0 ? tls13_client_hello_error : "none";
 }
 
 struct wbuf {

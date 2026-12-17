@@ -61,6 +61,7 @@
 #define R_X86_64_PLT32 4U
 #define R_X86_64_32    10U
 #define R_X86_64_32S   11U
+#define R_X86_64_REX_GOTPCRELX 42U
 
 /* ── ELF structure sizes ─────────────────────────────────────────────────── */
 #define ELF64_EHDR_SIZE 64U

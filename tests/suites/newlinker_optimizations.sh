@@ -217,6 +217,33 @@ if "$LINKER" --static-pie -o "$WORK_DIR/absolute" "$WORK_DIR/absolute.o" 2>"$WOR
 fi
 grep -q 'static PIE requires PC-relative' "$WORK_DIR/absolute.err"
 
+cat > "$WORK_DIR/got.s" <<'ASM'
+.globl _start
+_start:
+    mov callback@GOTPCREL(%rip), %r8
+    call *%r8
+    mov %eax, %edi
+    mov $60, %eax
+    syscall
+ASM
+cat > "$WORK_DIR/callback.s" <<'ASM'
+.globl callback
+callback:
+    xor %eax, %eax
+    ret
+ASM
+cc -c "$WORK_DIR/got.s" -o "$WORK_DIR/got.o"
+cc -c "$WORK_DIR/callback.s" -o "$WORK_DIR/callback.o"
+"$LINKER" --static-pie --gc-sections -o "$WORK_DIR/got" "$WORK_DIR/got.o" "$WORK_DIR/callback.o"
+"$WORK_DIR/got"
+sed 's/mov callback/add callback/' "$WORK_DIR/got.s" > "$WORK_DIR/nonload.s"
+cc -c "$WORK_DIR/nonload.s" -o "$WORK_DIR/nonload.o"
+if "$LINKER" --static-pie -o "$WORK_DIR/nonload" "$WORK_DIR/nonload.o" "$WORK_DIR/callback.o" 2>"$WORK_DIR/nonload.err"; then
+    echo "linker relaxed a GOT reference other than a pointer load" >&2
+    exit 1
+fi
+grep -Eq 'unsupported GOTPCRELX instruction|static PIE requires PC-relative' "$WORK_DIR/nonload.err"
+
 cat > "$WORK_DIR/call_graph_order.s" <<'ASM'
 .globl _start
 .section .text.start,"ax",@progbits

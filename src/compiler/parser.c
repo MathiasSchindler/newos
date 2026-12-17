@@ -344,6 +344,10 @@ int token_starts_decl_specifier(const CompilerParser *parser) {
 }
 
 int looks_like_declaration(const CompilerParser *parser) {
+    if (current_is_identifier(parser) &&
+        (token_text_equals(&parser->current, "__asm__") || token_text_equals(&parser->current, "__asm"))) {
+        return 0;
+    }
     return token_starts_decl_specifier(parser);
 }
 

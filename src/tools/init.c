@@ -103,7 +103,7 @@ static void write_exit_message(int status) {
 }
 
 int main(int argc, char **argv) {
-    static char *default_argv[] = { (char *)"/bin/sh", 0 };
+    char *default_argv[2];
     char *shell_argv[4];
     char *const *child_argv = default_argv;
     InitEnvSetting env_settings[INIT_MAX_ENV_SETTINGS];
@@ -119,6 +119,8 @@ int main(int argc, char **argv) {
     ToolOptState options;
     int parse_result;
 
+    default_argv[0] = (char *)"/bin/sh";
+    default_argv[1] = 0;
     tool_opt_init(&options, argc, argv, tool_base_name(argv[0]), INIT_USAGE);
 
     while ((parse_result = tool_opt_next(&options)) == TOOL_OPT_FLAG) {

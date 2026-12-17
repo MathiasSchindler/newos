@@ -43,10 +43,11 @@ int parse_statement(CompilerParser *parser) {
     if (current_is_identifier(parser) &&
         (token_text_equals(&parser->current, "__asm__") || token_text_equals(&parser->current, "__asm"))) {
         int is_syscall_asm = 0;
+        int is_pause_asm = 0;
         if (advance(parser) != 0) {
             return -1;
         }
-        if (current_is_keyword(parser, "volatile")) {
+        if (current_is_keyword(parser, "volatile") || token_text_equals(&parser->current, "__volatile__")) {
             if (advance(parser) != 0) {
                 return -1;
             }
@@ -57,11 +58,15 @@ int parse_statement(CompilerParser *parser) {
                 return -1;
             }
             is_syscall_asm = token_is_string_literal_text(&template_token, "syscall");
+            is_pause_asm = token_is_string_literal_text(&template_token, "pause");
         }
         if (skip_balanced_group(parser, "(", ")") != 0 || expect_punct(parser, ";") != 0) {
             return -1;
         }
         if (is_syscall_asm && emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-syscall", "")) != 0) {
+            return -1;
+        }
+        if (is_pause_asm && emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-pause", "")) != 0) {
             return -1;
         }
         return 0;

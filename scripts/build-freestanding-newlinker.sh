@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -u
+# Manifest sorting determines object order and which section becomes an ICF master.
+export LC_ALL=C
 WORK=${WORK:-build/freestanding-linux-newlinker}
 OBJROOT="$WORK/.obj"
 LOGROOT="$WORK/.logs"
@@ -36,6 +38,9 @@ if [[ -n "${LINKER_FLAGS:-}" ]]; then
   read -r -a LINKER_FLAGS_ARRAY <<< "$LINKER_FLAGS"
 else
   LINKER_FLAGS_ARRAY=("${LINKER_FLAGS_DEFAULT[@]}")
+fi
+if [[ "${NEWLINKER_STATIC_PIE:-0}" == 1 ]]; then
+  LINKER_FLAGS_ARRAY+=(--static-pie)
 fi
 NEWLINKER_SIZE_CFLAGS_ARRAY=()
 if [[ "$NEWLINKER_IS_NCC" != "1" ]]; then
@@ -159,6 +164,11 @@ if [[ "$NEWLINKER_IS_NCC" == "1" ]]; then
 else
   CFLAGS=("${NEWLINKER_TARGET_FLAGS[@]}" -std=c11 -Wall -Wextra -Wpedantic -Oz -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fno-pic -fno-pie "${NEWLINKER_NO_ADDRSIG_FLAGS[@]}" "${NEWLINKER_EXTRA_CFLAGS_ARRAY[@]}" -DNEWOS_HAVE_PTHREAD=0 -Isrc/shared -Isrc/compiler -Isrc/platform/posix -Isrc/platform/linux -Isrc/platform/common -Isrc/arch/x86_64/linux)
   ASMFLAGS=("${NEWLINKER_TARGET_FLAGS[@]}" -DNEWOS_DISABLE_STACK_GUARD_INIT=1 -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections -fno-pic -fno-pie "${NEWLINKER_NO_ADDRSIG_FLAGS[@]}" -Isrc/shared -Isrc/compiler -Isrc/platform/posix -Isrc/platform/linux -Isrc/platform/common -Isrc/arch/x86_64/linux)
+fi
+if [[ "$NEWLINKER_IS_NCC" != 1 && " ${LINKER_FLAGS_ARRAY[*]} " == *" --static-pie "* ]]; then
+  CFLAGS+=(-fPIE -fvisibility=hidden)
+  # Clang otherwise synthesizes switch tables containing absolute pointers.
+  if [[ "$NEWLINKER_IS_GCC" != 1 ]]; then CFLAGS+=(-fno-jump-tables); fi
 fi
 if [[ "$NEWLINKER_PROFILE" == "1" || "$NEWLINKER_PROFILE" == "yes" || "$NEWLINKER_PROFILE" == "true" ]]; then
   CFLAGS+=(-finstrument-functions -fno-omit-frame-pointer -fno-inline)

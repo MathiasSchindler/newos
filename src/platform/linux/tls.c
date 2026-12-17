@@ -7,11 +7,11 @@
 
 #include <stddef.h>
 
-static const char *linux_tls_error = "none";
+static const char *linux_tls_error;
 static char linux_tls_peer_status_storage[160] = "not-verified-native";
 
 const char *platform_tls_last_error(void) {
-    return linux_tls_error;
+    return linux_tls_error != 0 ? linux_tls_error : "none";
 }
 
 const char *platform_tls_peer_verification_status(void) {

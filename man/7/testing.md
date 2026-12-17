@@ -23,6 +23,11 @@ changes.
 - `tests/suites/` — remaining non-Phase-1 suites
 - `tests/suites/freestanding.sh` — libc-free binary smoke checks, including a
   static-PIE shape check and an `httpd`/`wget` loopback round trip
+- `make test-static-pie` — Linux x86-64 only. Builds and checks both PIE
+  trees, runs the self-host, freestanding and linker optimization suites, then uses the self-built
+  `ncc` and `linker` for another build with the object cache off. Compares
+  every tool and object byte-for-byte. Requires host `readelf`, Bash and a
+  system assembler for the assembly sources.
 - `tests/suites/userland.sh` — isolated shell-session checks run through
   `scripts/test.sh` and `scripts/run-userland.sh`
 - `tests/benchmarks/` — performance comparisons against host-system tools

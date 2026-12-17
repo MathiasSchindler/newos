@@ -78,18 +78,22 @@ The Linux freestanding build is the primary Linux target without libc.
 - is where Linux ABI, start-up, and libc-dependency mistakes become visible
 
 The Linux x86-64 project linker defaults to fixed-address static `ET_EXEC`.
-To experiment with relocation-free static PIE, use a **separate** output
-directory (the builder replaces its output tree):
+For relocation-free static PIE, use:
 
 ```sh
-NEWLINKER_EXTRA_CFLAGS='-fPIE -fvisibility=hidden' \
-LINKER_FLAGS='--static-pie --gc-sections --icf=safe --call-graph-order' \
-make freestanding TARGET_BUILD_DIR=build/static-pie-sample TOOLS='true cat head wc printenv'
+make freestanding STATIC_PIE=1
+make selfhost STATIC_PIE=1
+make test-static-pie
 ```
 
-The ELF output still has no interpreter or dynamic segment. Compiling with
-`-fPIE` alone does not guarantee eligibility: tools with absolute pointers
-in live data, for example, fail the link. See [linker](../1/linker.md).
+These builds use `build/freestanding-pie-linux-x86_64/` and
+`build/selfhost-pie-linux-x86_64/`, separate from the fixed-address trees.
+The linker emits `ET_DYN` with no interpreter, dynamic segment or runtime
+relocations. Linux can randomize the image when ASLR is enabled. GCC and
+Clang receive `-fPIE -fvisibility=hidden`; Clang also gets `-fno-jump-tables`
+to avoid synthesized pointer tables. `ncc` emits PC-relative code directly.
+Keep static string tables inline and avoid initialized address fields:
+unsupported live fixups fail the link. See [linker](../1/linker.md).
 
 ## WINDOWS FREESTANDING BUILD
 

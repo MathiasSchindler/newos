@@ -23,6 +23,9 @@ Recognises the following types by magic bytes or content inspection:
 
 - ELF executable and object files
 - ELF class, byte order, object type, and common machine architectures
+- static PIE identification for little-endian ELF64 images with the program
+  headers in the probe buffer, an executable entry and no interpreter or
+  dynamic segment
 - 7-Zip, bzip2, xz archives
 - Mach-O word size, file type, common CPU families, universal/fat architecture
 	counts, and arm64e slices

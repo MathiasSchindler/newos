@@ -385,7 +385,7 @@ static const char *macho_section_type_name(unsigned int type) {
 static const char *elf_type_name(unsigned short type) {
     if (type == 1U) return "REL (Relocatable)";
     if (type == 2U) return "EXEC (Executable)";
-    if (type == 3U) return "DYN (Shared object)";
+    if (type == 3U) return "DYN (Shared object or PIE)";
     if (type == 4U) return "CORE";
     return "UNKNOWN";
 }

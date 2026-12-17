@@ -537,12 +537,13 @@ void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size
                 names_equal(parser->current.text, "->"))) {
             if (names_equal(parser->current.text, "[")) {
                 char indexed[128];
+                int depth = 1;
                 expr_next(parser);
-                while (parser->current.kind != EXPR_TOKEN_EOF &&
-                       !(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "]"))) {
-                    expr_next(parser);
-                }
-                if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "]")) {
+                while (parser->current.kind != EXPR_TOKEN_EOF && depth > 0) {
+                    if (parser->current.kind == EXPR_TOKEN_PUNCT) {
+                        if (names_equal(parser->current.text, "[")) ++depth;
+                        else if (names_equal(parser->current.text, "]")) --depth;
+                    }
                     expr_next(parser);
                 }
                 copy_indexed_result_type(buffer, indexed, sizeof(indexed));
@@ -1038,5 +1039,12 @@ int expr_try_cached_identifier_index(ExprParser *parser,
 
     *parser = snapshot;
     expr_next(parser);
+    /* The cached path produced the address of the pointer slot, not its pointee. */
+    if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "->") &&
+        type_is_pointer_like(element_type) && !member_result_decays_to_address(element_type)) {
+        if (emit_load_from_address_register(parser->state, backend_is_aarch64(parser->state) ? "x0" : "%rax", 0) != 0) {
+            return -1;
+        }
+    }
     return 1;
 }

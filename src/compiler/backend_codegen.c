@@ -2025,6 +2025,16 @@ int compiler_backend_emit_assembly(CompilerBackend *backend, const CompilerIr *i
             continue;
         }
 
+        if (starts_with(line, "asm-pause")) {
+            backend_invalidate_block_cache(&state);
+            if (backend_is_aarch64(&state)) {
+                backend_set_error(backend, "pause inline asm is only supported on x86_64");
+                return -1;
+            }
+            if (emit_instruction(&state, "pause") != 0) return -1;
+            continue;
+        }
+
         if (starts_with(line, "asm-syscall")) {
             backend_invalidate_block_cache(&state);
             if (emit_x86_64_syscall_inline_asm(&state) != 0) {

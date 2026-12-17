@@ -73,8 +73,10 @@ HOST_ARCH_NAME := $(if $(filter arm64 aarch64,$(HOST_ARCH)),aarch64,$(HOST_ARCH)
 LOCAL_MACOS_FREESTANDING := $(if $(filter Darwin,$(HOST_OS)),$(if $(filter aarch64,$(HOST_ARCH_NAME)),1,0),0)
 DEFAULT_HOST_BUILD_DIR := $(BUILD_ROOT)/host-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 BUILD_DIR ?= $(DEFAULT_HOST_BUILD_DIR)
-TARGET_BUILD_DIR ?= $(BUILD_ROOT)/freestanding-linux-$(TARGET_ARCH)
-SELFHOST_BUILD_DIR ?= $(BUILD_ROOT)/selfhost-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
+STATIC_PIE ?= 0
+PIE_SUFFIX := $(if $(filter 1,$(STATIC_PIE)),-pie)
+TARGET_BUILD_DIR ?= $(BUILD_ROOT)/freestanding$(PIE_SUFFIX)-linux-$(TARGET_ARCH)
+SELFHOST_BUILD_DIR ?= $(BUILD_ROOT)/selfhost$(PIE_SUFFIX)-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 SELFHOST_HOSTED_BUILD_DIR ?= $(BUILD_ROOT)/selfhost-hosted-$(HOST_OS_NAME)-$(HOST_ARCH_NAME)
 
 MACOS_BUILD_DIR ?= $(BUILD_ROOT)/macos-$(MACOS_FREESTANDING_ARCH)
@@ -105,6 +107,12 @@ PARALLEL_MAKEFLAGS := $(filter -j,$(MAKEFLAGS)) $(filter -j%,$(MAKEFLAGS)) $(fil
 # On macOS: freestanding Mach-O binaries using our linker
 # On Linux: freestanding ELF binaries using our linker
 FREESTANDING_USE_NEWLINKER ?= $(if $(filter Linux,$(HOST_OS)),$(if $(filter x86_64,$(TARGET_ARCH)),1,0),0)
+ifeq ($(STATIC_PIE),1)
+ifneq ($(HOST_OS)-$(TARGET_ARCH)-$(FREESTANDING_USE_NEWLINKER),Linux-x86_64-1)
+$(error STATIC_PIE=1 requires the Linux x86-64 project linker)
+endif
+export NEWLINKER_STATIC_PIE := 1
+endif
 DEFAULT_ALL_TARGETS := freestanding
 TOOLS := sh ls cat clear echo pwd mkdir mount umount rm rmdir cp mv ln chmod chown chgrp mknod uname hostname init getty login dmesg logger stty touch gzip gunzip bzip2 bunzip2 xz unxz zip unzip tar cpio base64 md5sum sha1sum sha256sum sha512sum sleep env kill pgrep pkill shutdown wc head tail ps top sort cut tr grep ripgrep rg ping ping6 ip ss host id whoami find sed awk date tee xargs dd od hexdump basename dirname realpath cmp diff file strings ar nm size readelf readapk objdump strip strace linker expack printf which readlink stat du df tree netcat portscan dhcp nslookup dig ssh scp sshd traceroute whois lsof lsusb usbmon sql jq git ncc man test [ true false expr uniq seq mktemp yes less more watch wget wtf mail editor patch make tac nl paste join comm split csplit shuf fold fmt tsort sync truncate timeout time profiler perf expand unexpand printenv ed bc solve pstree free uptime who users groups column rev httpd service imginfo imgcheck imgmeta c2pa pgpkey pgpmsg pgpquery pdfinfo pdfjoin pdfsplit pdfinfoedit pdfextract pdfgrep pdfcheck xmltokens xmlcheck xmlfmt xmlmin xmlget xmlcut xmlgrep xmlcount xmlsafe xmlstrip xml2lines xmlcanon xmlnscheck xmlvalidate xmlrename xmldel xmlset xml2json xml2yaml xml2csv xmldiff xmlstats xmluniq xmlsort xmljoin xmlsplit xmltail xmlhead xmlquery xmlrecode xmldtdapply xmldtdinfo
 
@@ -287,7 +295,7 @@ HOST_COMPAT_TARGETS := $(if $(filter $(BUILD_DIR),$(DEFAULT_HOST_BUILD_DIR)),$(B
 .DEFAULT_GOAL := all
 .SECONDEXPANSION:
 
-.PHONY: all host freestanding selfhost selfhost-hosted test test-selfhost benchmark compiler-benchmark clean
+.PHONY: all host freestanding selfhost selfhost-hosted test test-selfhost test-static-pie benchmark compiler-benchmark clean
 
 TEST_MATH_TARGETS := $(BUILD_DIR)/mathtest $(if $(filter Linux,$(HOST_OS)),$(TARGET_BUILD_DIR)/mathtest)
 TEST_RUNTIME_TARGETS := $(if $(filter 1,$(LOCAL_MACOS_FREESTANDING)),$(MACOS_BUILD_DIR)/taskclaimtest $(MACOS_BUILD_DIR)/toolsharedtest,$(if $(filter Linux,$(HOST_OS)),$(TARGET_BUILD_DIR)/concurrencytest $(TARGET_BUILD_DIR)/taskclaimtest $(TARGET_BUILD_DIR)/toolsharedtest))
@@ -301,6 +309,14 @@ test: $(DEFAULT_ALL_TARGETS) $(TEST_MATH_TARGETS) $(TEST_RUNTIME_TARGETS)
 test-selfhost: selfhost
 	NEWOS_INCEPTION_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" sh ./tests/suites/inception.sh
 	NEWOS_TEST_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" PHASE1_JOBS=1 sh ./tests/phase1/run_phase1_tests.sh tools/compiler/native
+
+ifeq ($(STATIC_PIE),1)
+test-static-pie: freestanding test-selfhost
+	PARALLEL_JOBS="$(PARALLEL_JOBS)" TOOLS="$(TOOLS)" bash tests/suites/static_pie.sh "$(abspath $(TARGET_BUILD_DIR))" "$(abspath $(SELFHOST_BUILD_DIR))"
+else
+test-static-pie:
+	+@$(MAKE) --no-print-directory STATIC_PIE=1 test-static-pie
+endif
 
 benchmark: host compiler-benchmark
 	sh ./tests/benchmarks/run_benchmarks.sh

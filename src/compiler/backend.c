@@ -526,7 +526,7 @@ static const char *x86_reg8_name(const char *reg) {
 }
 
 const char *backend_x86_cached_register_name(int index) {
-    static const char *regs[] = {"%rbx", "%r12", "%r13", "%r14", "%r15"};
+    static const char regs[][5] = {"%rbx", "%r12", "%r13", "%r14", "%r15"};
     if (index < 0 || index >= (int)(sizeof(regs) / sizeof(regs[0]))) {
         return 0;
     }

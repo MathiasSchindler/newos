@@ -10,7 +10,7 @@
 #define CPIO_MODE_REGULAR 0100000ULL
 #define CPIO_MODE_SYMLINK 0120000ULL
 
-static const char *archive_path = "-";
+static const char *archive_path;
 static int cpio_json;
 
 static void print_usage(void) {
@@ -316,6 +316,7 @@ int main(int argc, char **argv) {
     int argi = 1;
     int mode = 0;
 
+    archive_path = "-";
     while (argi < argc) {
         if (rt_strcmp(argv[argi], "-t") == 0) mode = 't';
         else if (rt_strcmp(argv[argi], "-i") == 0) mode = 'i';

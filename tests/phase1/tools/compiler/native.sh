@@ -14,6 +14,16 @@ EOF
 compile_and_check_native "$WORK_DIR/sample.c" "$WORK_DIR/sample_native_bin" "42" "compiler linker did not produce a runnable executable"
 
 if [ "$RUN_TARGET" = "linux-x86_64" ]; then
+    cat > "$WORK_DIR/pause.c" <<'EOF'
+int main(void) {
+    __asm__ __volatile__("pause" ::: "memory");
+    return 0;
+}
+EOF
+    "$TEST_BIN_DIR/ncc" --target "$RUN_TARGET" -S "$WORK_DIR/pause.c" -o "$WORK_DIR/pause.s"
+    assert_file_contains "$WORK_DIR/pause.s" '^[[:space:]]*pause$' "compiler dropped the spin-loop pause"
+    compile_and_check_native "$WORK_DIR/pause.c" "$WORK_DIR/pause_bin" 0 "native pause encoding failed"
+
     cat > "$WORK_DIR/tiny_leaf_return.c" <<'EOF'
 int main(int argc, char **argv) {
     (void)argc;
@@ -43,6 +53,40 @@ int main(void) {
 EOF
 
 compile_and_check_native "$WORK_DIR/flow.c" "$WORK_DIR/flow_native_bin" "4" "compiler linker did not preserve control-flow semantics"
+
+cat > "$WORK_DIR/link_layout.c" <<'EOF'
+typedef unsigned int uint32_t;
+typedef struct { long value; long next; long extra; } Entry;
+typedef struct { Entry *entries; } Table;
+static long distance(Entry *entry, Table *table) {
+    return entry - table->entries;
+}
+static int same_kind(unsigned long long a, unsigned long long b) {
+    return (uint32_t)a == (uint32_t)b;
+}
+int main(void) {
+    Entry values[3];
+    Entry *slots[3];
+    Table t;
+    unsigned int indices[2] = { 1, 3 };
+    unsigned int i;
+    union { unsigned int low; unsigned long long bits; } word = { .bits = 0x100000007ULL };
+    struct { int x; int y; } pair = { .y = 4, .x = 1 };
+    t.entries = &values[1];
+    if (distance(&values[0], &t) != -1 || distance(&values[2], &t) != 1) return 1;
+    if (sizeof(slots[0]) != sizeof(Entry *)) return 2;
+    t.entries[indices[0] - 1].next = 17;
+    if (values[1].next != 17) return 3;
+    for (i = 0; i < 3; ++i) {
+        slots[i] = &values[i];
+        slots[i]->value = i + 10;
+    }
+    if (values[2].value != 12) return 6;
+    if (word.bits != 0x100000007ULL || !same_kind(word.bits, 7)) return 4;
+    return pair.y - pair.x == 3 ? 0 : 5;
+}
+EOF
+compile_and_check_native "$WORK_DIR/link_layout.c" "$WORK_DIR/link_layout_bin" 0 "compiler lost linker element, member or relocation semantics"
 
 cat > "$WORK_DIR/double_local_arithmetic.c" <<'EOF'
 int main(void) {
@@ -1172,6 +1216,7 @@ int main(void) {
     rows[1][0] = 'X';
 
     if (sizeof(rows[0]) != 16) return 1;
+    if (sizeof(*rows) != 16) return 5;
     if (sizeof(pointers[0]) != 8) return 2;
     if (rows[1][0] != 'X') return 3;
     return pointers[0][0] == storage[0][0] ? 0 : 4;
@@ -2034,6 +2079,9 @@ EOF
         native_archive_status=$?
     fi
     assert_text_equals "$native_archive_status" "42" "native linker did not pull a referenced object from an ar archive"
+    "$TEST_BIN_DIR/ncc" --target linux-x86_64 -nostdlib -static -Wl,--static-pie \
+        "$WORK_DIR/native_archive_start.o" "$WORK_DIR/libnative_helper.a" -o "$WORK_DIR/native_pie"
+    assert_text_equals "$(od -An -tu2 -j16 -N2 "$WORK_DIR/native_pie" | tr -d ' ')" "3" "ncc did not forward static PIE to its native linker"
 
     cat > "$WORK_DIR/native_gc_sections.s" <<'EOF'
 .globl _start

@@ -2692,7 +2692,7 @@ int compiler_ir_optimize(CompilerIr *ir) {
             continue;
         }
 
-        if (ir_starts_with(line, "asm-syscall")) {
+        if (ir_starts_with(line, "asm-syscall") || ir_starts_with(line, "asm-pause")) {
             ir_clear_local_values(&state);
             i += 1U;
             continue;

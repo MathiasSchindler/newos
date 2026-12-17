@@ -119,7 +119,7 @@ static int filter_allows_level(const DmesgLevelFilter *filter, unsigned int leve
 }
 
 static const char *level_name(unsigned int level) {
-    static const char *names[] = {
+    static const char names[][7] = {
         "emerg", "alert", "crit", "err", "warn", "notice", "info", "debug"
     };
 

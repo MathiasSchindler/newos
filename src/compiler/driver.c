@@ -159,6 +159,10 @@ static void apply_native_linker_option_token(CompilerLinkerOptions *link_options
         link_options->tiny = 1;
         return;
     }
+    if (text_equals(token, "--static-pie")) {
+        link_options->static_pie = 1;
+        return;
+    }
     if (text_equals(token, "--separate-code") || text_equals(token, "--page-align")) {
         link_options->tiny = 0;
         return;

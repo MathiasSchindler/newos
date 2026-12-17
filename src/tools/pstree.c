@@ -14,10 +14,10 @@ typedef struct {
 } PstreeProcess;
 
 typedef struct {
-    const char *branch_middle;
-    const char *branch_last;
-    const char *prefix_middle;
-    const char *prefix_last;
+    char branch_middle[11];
+    char branch_last[11];
+    char prefix_middle[7];
+    char prefix_last[5];
 } PstreeStyle;
 
 static void print_usage(const char *program_name) {

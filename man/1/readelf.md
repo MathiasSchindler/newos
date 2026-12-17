@@ -20,6 +20,10 @@ also recognizes Mach-O 64-bit little-endian files and Mach-O universal binaries,
 reporting useful compatibility views for project diagnostics and for the macOS
 project-linked tool set.
 
+The ELF header type `DYN` can denote either a shared object or a PIE. The
+project's static PIEs have no interpreter or dynamic segment; use `-l` to
+inspect the load segments.
+
 ELF executables without a section header table are accepted. This covers tiny
 freestanding outputs from the project linker, where program loading metadata is
 enough to run the binary and section metadata has intentionally been omitted.

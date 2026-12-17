@@ -25,7 +25,7 @@ int editor_highlight_enabled(const char *path) {
 }
 
 static int editor_highlight_is_keyword(const char *text, size_t length) {
-    static const char *keywords[] = {
+    static const char keywords[][9] = {
         "auto", "break", "case", "char", "const", "continue", "default", "do",
         "double", "else", "enum", "extern", "float", "for", "goto", "if", "int",
         "long", "register", "return", "short", "signed", "sizeof", "static", "struct",

@@ -8,6 +8,7 @@ static char **linux_env_entries;
 static size_t linux_env_capacity;
 static size_t linux_env_count;
 static int linux_random_fd = -2;
+static const char linux_exec_prefixes[][10] = { "./", "/bin/", "/usr/bin/" };
 
 typedef struct {
     long tv_sec;
@@ -283,6 +284,7 @@ const char *platform_getenv_entry(size_t index) {
 
 int platform_setenv(const char *name, const char *value, int overwrite) {
     int index;
+    unsigned char *owned;
     size_t name_len;
     size_t value_len;
     char *entry;
@@ -293,6 +295,7 @@ int platform_setenv(const char *name, const char *value, int overwrite) {
     index = linux_find_env_index(name);
     if (index >= 0 && !overwrite) return 0;
     if (linux_reserve_env() != 0) return -1;
+    owned = linux_env_owned();
     if (value == 0) value = "";
     name_len = rt_strlen(name);
     value_len = rt_strlen(value);
@@ -304,16 +307,17 @@ int platform_setenv(const char *name, const char *value, int overwrite) {
     if (index < 0) {
         index = (int)linux_env_count++;
         linux_env_entries[linux_env_count] = 0;
-    } else if (linux_env_owned()[index]) {
+    } else if (owned[index]) {
         rt_free(linux_env_entries[index]);
     }
     linux_env_entries[index] = entry;
-    linux_env_owned()[index] = 1;
+    owned[index] = 1;
     return 0;
 }
 
 int platform_unsetenv(const char *name) {
     int index;
+    unsigned char *owned;
     size_t i;
 
     if (!linux_is_valid_env_name(name)) {
@@ -324,10 +328,11 @@ int platform_unsetenv(const char *name) {
         return 0;
     }
     if (linux_reserve_env() != 0) return -1;
-    if (linux_env_owned()[index]) rt_free(linux_env_entries[index]);
+    owned = linux_env_owned();
+    if (owned[index]) rt_free(linux_env_entries[index]);
     for (i = (size_t)index; i + 1U < linux_env_count; ++i) {
         linux_env_entries[i] = linux_env_entries[i + 1U];
-        linux_env_owned()[i] = linux_env_owned()[i + 1U];
+        owned[i] = owned[i + 1U];
     }
     linux_env_entries[--linux_env_count] = 0;
     return 0;
@@ -730,11 +735,10 @@ int platform_spawn_process_ex(
             linux_try_exec(argv[0], argv);
         } else {
             char candidate[512];
-            const char *prefixes[] = { "./", "/bin/", "/usr/bin/" };
             unsigned long i;
 
-            for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-                if (linux_join_path(prefixes[i], argv[0], candidate, sizeof(candidate)) == 0) {
+            for (i = 0; i < sizeof(linux_exec_prefixes) / sizeof(linux_exec_prefixes[0]); ++i) {
+                if (linux_join_path(linux_exec_prefixes[i], argv[0], candidate, sizeof(candidate)) == 0) {
                     linux_try_exec(candidate, argv);
                 }
             }
@@ -1223,10 +1227,9 @@ int platform_trace_syscalls(char *const argv[], PlatformSyscallTraceCallback cal
             linux_try_exec(argv[0], argv);
         } else {
             char candidate[512];
-            const char *prefixes[] = { "./", "/bin/", "/usr/bin/" };
             unsigned long i;
-            for (i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
-                if (linux_join_path(prefixes[i], argv[0], candidate, sizeof(candidate)) == 0) {
+            for (i = 0; i < sizeof(linux_exec_prefixes) / sizeof(linux_exec_prefixes[0]); ++i) {
+                if (linux_join_path(linux_exec_prefixes[i], argv[0], candidate, sizeof(candidate)) == 0) {
                     linux_try_exec(candidate, argv);
                 }
             }

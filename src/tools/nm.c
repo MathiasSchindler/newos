@@ -64,7 +64,7 @@ static int nm_sort_numeric = 1;
 static int nm_undefined_only;
 static int nm_external_only;
 static int nm_json;
-static const char *nm_current_format = "elf";
+static const char *nm_current_format;
 static unsigned long long nm_object_base;
 
 static int add_symbol(const char *name, unsigned long long value, unsigned long long size, unsigned char info, unsigned short shndx, char type);

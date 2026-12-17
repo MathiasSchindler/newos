@@ -199,6 +199,31 @@ static const char *elf_machine_name(unsigned int machine) {
     return "unknown architecture";
 }
 
+static int elf64_static_pie(const unsigned char *buffer, size_t length) {
+    unsigned long long entry;
+    unsigned long long offset;
+    unsigned int count;
+    unsigned int stride;
+    unsigned int i;
+    int executable = 0;
+
+    if (length < 64U || buffer[4] != 2U || buffer[5] != 1U) return 0;
+    entry = tool_read_u64_le(buffer + 24);
+    offset = tool_read_u64_le(buffer + 32);
+    stride = tool_read_u16_le(buffer + 54);
+    count = tool_read_u16_le(buffer + 56);
+    if (entry == 0ULL || stride < 56U || offset > length || count > (length - offset) / stride) return 0;
+    for (i = 0U; i < count; ++i) {
+        const unsigned char *ph = buffer + offset + i * stride;
+        unsigned int type = tool_read_u32_le(ph);
+        unsigned long long address = tool_read_u64_le(ph + 16);
+        if (type == 2U || type == 3U) return 0;
+        if (type == 1U && (tool_read_u32_le(ph + 4) & 1U) != 0U && entry >= address &&
+            entry - address < tool_read_u64_le(ph + 32)) executable = 1;
+    }
+    return executable;
+}
+
 static int describe_elf(const unsigned char *buffer, size_t length, FileTypeInfo *info) {
     unsigned int file_class;
     unsigned int data;
@@ -219,9 +244,11 @@ static int describe_elf(const unsigned char *buffer, size_t length, FileTypeInfo
     dynamic_set("ELF ");
     dynamic_append(file_class == 1U ? "32-bit " : "64-bit ");
     dynamic_append(data == 1U ? "LSB " : "MSB ");
-    dynamic_append(elf_type_name(type));
+    int static_pie = type == 3U && elf64_static_pie(buffer, length);
+    dynamic_append(static_pie ? "executable" : elf_type_name(type));
     dynamic_append(", ");
     dynamic_append(elf_machine_name(machine));
+    if (static_pie) dynamic_append(", static PIE");
     info->description = dynamic_description;
     info->mime = "application/x-executable";
     info->magic = "ELF";

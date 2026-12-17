@@ -2530,8 +2530,8 @@ static int git_write_two_digits(char *out, unsigned int value) {
 /* Print the native "Author:" line plus a formatted "Date:" line from a commit
  * identity line of the form "NAME <EMAIL> TIMESTAMP TZ". */
 static int git_write_author_and_date(const char *author) {
-    static const char *const weekdays[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    static const char *const months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const char weekdays[7][4] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char months[12][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
     const char *name;
     const char *email;
     size_t name_len;

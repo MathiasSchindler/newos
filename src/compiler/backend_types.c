@@ -768,12 +768,12 @@ void backend_copy_dereferenced_type_text(const char *base_type, char *buffer, si
     while (length > 0U && buffer[length - 1U] == ' ') {
         buffer[--length] = '\0';
     }
-    while (length > 0U && buffer[length - 1U] == '*') {
+    if (length > 0U && buffer[length - 1U] == '*') {
         buffer[--length] = '\0';
-        break;
-    }
-    while (length > 0U && buffer[length - 1U] == ' ') {
-        buffer[--length] = '\0';
+        while (length > 0U && buffer[length - 1U] == ' ') {
+            buffer[--length] = '\0';
+        }
+        return;
     }
     if (text_contains(buffer, "[")) {
         char indexed[128];
@@ -820,30 +820,15 @@ long long backend_type_storage_bytes(const BackendState *state, const char *type
         return element_size * (long long)length;
     }
 
-    if (!info.has_pointer) {
-        aggregate_size = lookup_aggregate_size(state, type);
-        if (aggregate_size > 0) {
-            return aggregate_size;
-        }
-        aggregate_size = named_aggregate_element_size(state, type);
-        if (aggregate_size > 0) {
-            return aggregate_size;
-        }
-    }
-
-    if (starts_with(type, "struct:") || starts_with(type, "union:")) {
-        aggregate_size = lookup_aggregate_size(state, type);
-        if (aggregate_size > 0) {
-            return aggregate_size;
-        }
-        aggregate_size = named_aggregate_element_size(state, type);
-        if (aggregate_size > 0) {
-            return aggregate_size;
-        }
-        return BACKEND_STRUCT_STACK_BYTES;
-    }
     if (info.has_pointer) {
-        return 8;
+        return backend_stack_slot_size(state);
+    }
+    aggregate_size = named_aggregate_element_size(state, type);
+    if (aggregate_size > 0) {
+        return aggregate_size;
+    }
+    if (starts_with(type, "struct:") || starts_with(type, "union:")) {
+        return BACKEND_STRUCT_STACK_BYTES;
     }
     if (names_equal(type, "size_t") || names_equal(type, "ssize_t") || names_equal(type, "ptrdiff_t") ||
         names_equal(type, "intptr_t") || names_equal(type, "uintptr_t") || names_equal(type, "usize") ||

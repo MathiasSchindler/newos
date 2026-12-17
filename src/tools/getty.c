@@ -161,7 +161,7 @@ static int sync_login_environment(const char *login_name) {
 }
 
 int main(int argc, char **argv) {
-    static char *default_argv[] = { (char *)"/bin/sh", 0 };
+    char *default_argv[2];
     char *program_argv[64];
     size_t program_capacity = sizeof(program_argv) / sizeof(program_argv[0]);
     size_t program_count = 0U;
@@ -179,6 +179,8 @@ int main(int argc, char **argv) {
     ToolOptState options;
     int parse_result;
 
+    default_argv[0] = (char *)"/bin/sh";
+    default_argv[1] = 0;
     tool_opt_init(&options, argc, argv, tool_base_name(argv[0]), GETTY_USAGE);
 
     while ((parse_result = tool_opt_next(&options)) == TOOL_OPT_FLAG) {

@@ -23,6 +23,8 @@ compiler.
 - object emission for Linux/x86-64 ELF and macOS/AArch64 Mach-O
 - self-hosted rebuilds of all 214 current tools as static no-libc Linux/x86-64
   executables, including `ncc` itself, using the in-tree linker for final links
+- Linux/x86-64 binary64 scalar arithmetic and calls, local aggregate member
+  designators, and the `pause` inline assembly used by the task pool
 - native macOS/AArch64 object and executable validation for focused compiler
   frontend and backend coverage
 
@@ -68,9 +70,10 @@ The practical progression looks like this:
   separate self-host tree
 4. remove the remaining bootstrap and external assembler dependencies
 
-The current stage-3 check rebuilds the complete canonical tool list, runs a
+The `make test-selfhost` check rebuilds the complete canonical tool list, runs a
 no-libc smoke suite, and runs the native compiler regression suite through the
-resulting `ncc`. It does not yet remove the initial host-compiler bootstrap,
+resulting `ncc`. `make test-static-pie` also rebuilds the PIE tree with the
+resulting compiler and linker and checks for byte identity. Neither removes the initial host-compiler bootstrap,
 Bash orchestration, or the external assembler used for `.S` sources.
 
 ## CONTRIBUTOR NOTES
@@ -85,7 +88,7 @@ Bash orchestration, or the external assembler used for `.S` sources.
 ## LIMITATIONS
 
 - `ncc` targets the project's C subset, not full ISO C11 compatibility
-- floating-point types, literals, arithmetic, conversions, and ABI classification are not implemented; declarations using `double` currently lower as 8-byte integers and cannot execute the shared math API correctly
+- floating-point support is a subset, not full ISO C floating-point semantics
 - `linux-aarch64` assembly generation exists, but direct object emission is not finished yet
 - Optimization, debug-info emission, and linker sophistication are still modest
 

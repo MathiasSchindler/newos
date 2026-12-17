@@ -44,7 +44,10 @@ aliases.
 - `--static-pie` - experimental ELF64 x86-64 `ET_DYN` executable without an
   interpreter, dynamic segment or startup relocator. Use position-independent
   inputs (for example `-fPIE`) and separate code/data. Live relocations must
-  be PC32 or PLT32 references to image symbols. Absolute pointers, including
+  be PC32 or PLT32 references to image symbols after relaxation. The linker
+  converts a 64-bit RIP-relative `mov` with `R_X86_64_REX_GOTPCRELX` and
+  addend -4 into a direct `lea` without creating a GOT. Other GOT instruction
+  forms are rejected. Absolute pointers, including
   initialized pointer tables, are rejected rather than fixed at runtime.
   This does not make hand-coded absolute addresses position independent.
 - `@FILE` - read additional whitespace-separated arguments from FILE; single and double quotes are honored

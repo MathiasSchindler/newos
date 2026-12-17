@@ -56,6 +56,8 @@ choices are isolated in the backend and target-description layers under
 - `--dump-tokens`, `--dump-ast`, `--dump-ir` — print intermediate compiler
   stages for inspection
 - `--target TARGET` — choose a backend target
+- `-nostdlib -static -Wl,--static-pie` — request a relocation-free static PIE
+  from the native Linux x86-64 linker; supply a suitable `_start` object
 - `-flto`, `--lto` — during executable linking, compile multiple C inputs as a
   single ncc whole-program object when it is safe to do so
 - `--help` — print command usage and supported targets

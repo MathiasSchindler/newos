@@ -443,13 +443,12 @@ static int expr_parse_sizeof(ExprParser *parser) {
                             expr_next(parser);
                         }
                     }
-                    while (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "*")) {
-                        append_sizeof_type_token(type_text, sizeof(type_text), "", "*");
-                        expr_next(parser);
-                    }
                 } else {
                     rt_copy_string(type_text, sizeof(type_text), parser->current.text);
                     expr_next(parser);
+                }
+                while (!known_type_found && expr_match_punct(parser, "*")) {
+                    append_sizeof_type_token(type_text, sizeof(type_text), "", "*");
                 }
                 while (parser->current.kind == EXPR_TOKEN_PUNCT &&
                        (names_equal(parser->current.text, "[") || names_equal(parser->current.text, ".") ||
@@ -1586,6 +1585,15 @@ static int expr_parse_unary(ExprParser *parser) {
             } else if (cast_depth == 1 && parser->current.kind == EXPR_TOKEN_IDENTIFIER) {
                 if (names_equal(parser->current.text, "unsigned")) {
                     saw_unsigned = 1;
+                } else if (names_equal(parser->current.text, "uint32_t")) {
+                    saw_unsigned = 1;
+                    saw_int = 1;
+                } else if (names_equal(parser->current.text, "uint16_t")) {
+                    saw_unsigned = 1;
+                    saw_short = 1;
+                } else if (names_equal(parser->current.text, "uint8_t")) {
+                    saw_unsigned = 1;
+                    saw_char = 1;
                 } else if (names_equal(parser->current.text, "char")) {
                     saw_char = 1;
                 } else if (names_equal(parser->current.text, "short")) {
@@ -2620,6 +2628,16 @@ static int expr_parse_additive(ExprParser *parser) {
 
         rhs_pointer_like = rhs_type[0] != '\0' && (text_contains(rhs_type, "*") || text_contains(rhs_type, "["));
 
+        if (lhs_pointer_like && rhs_pointer_like && names_equal(op, "-")) {
+            int scale = array_index_scale(parser->state, lhs_type, should_prefer_word_index("", lhs_type));
+            if (emit_binary_op(parser->state, "-") != 0) return -1;
+            if (scale > 1 && (emit_push_value(parser->state) != 0 ||
+                              emit_load_immediate(parser->state, scale) != 0 ||
+                              emit_binary_op(parser->state, "/") != 0)) return -1;
+            rt_copy_string(lhs_type, sizeof(lhs_type), "long");
+            lhs_unsigned = 0;
+            continue;
+        }
         if (lhs_pointer_like && !rhs_pointer_like) {
             int scale = array_index_scale(parser->state, lhs_type, should_prefer_word_index("", lhs_type));
             if (emit_scale_current_value(parser->state, scale) != 0) {
@@ -4168,21 +4186,24 @@ static int emit_named_object_initializer_store(BackendState *state, const char *
         expr_next(&parser);
     }
 
-    for (i = 0; i < state->aggregate_member_count; ++i) {
-        int access_size;
-
-        if (!names_equal(state->aggregate_members[i].aggregate_name, aggregate_name)) {
-            continue;
+    i = 0U;
+    while (parser.current.kind != EXPR_TOKEN_EOF && !expr_match_punct(&parser, "}")) {
+        int designated = expr_match_punct(&parser, ".");
+        if (designated) {
+            if (parser.current.kind != EXPR_TOKEN_IDENTIFIER) return -1;
+            i = 0U;
+        }
+        while (i < state->aggregate_member_count &&
+               (!names_equal(state->aggregate_members[i].aggregate_name, aggregate_name) ||
+                (designated && !names_equal(state->aggregate_members[i].name, parser.current.text)))) {
+            ++i;
+        }
+        if (i == state->aggregate_member_count) return -1;
+        if (designated) {
+            expr_next(&parser);
+            if (!expr_match_punct(&parser, "=")) return -1;
         }
         matched = 1;
-        if (parser.current.kind == EXPR_TOKEN_PUNCT && names_equal(parser.current.text, "}")) {
-            break;
-        }
-
-        access_size = type_access_size(state->aggregate_members[i].type_text,
-                                       should_prefer_word_index(state->aggregate_members[i].name,
-                                                                state->aggregate_members[i].type_text));
-        (void)access_size;
         if (emit_initializer_value_at_offset(&parser,
                                              state,
                                              name,
@@ -4190,9 +4211,8 @@ static int emit_named_object_initializer_store(BackendState *state, const char *
                                              state->aggregate_members[i].type_text) != 0) {
             return -1;
         }
-        if (parser.current.kind == EXPR_TOKEN_PUNCT && names_equal(parser.current.text, ",")) {
-            expr_next(&parser);
-        }
+        ++i;
+        if (!expr_match_punct(&parser, ",")) break;
     }
 
     if (parser.current.kind == EXPR_TOKEN_PUNCT && names_equal(parser.current.text, "}")) {
