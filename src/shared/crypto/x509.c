@@ -1111,13 +1111,15 @@ int crypto_x509_verify_chain(
             goto cleanup;
         }
     }
-    if (x509_verify_chain_with_anchor_cache(parsed, chain_count, now_epoch_seconds, trust_pem, trust_pem_length, status, status_size) == 0) {
-        verify_result = 0;
-        goto cleanup;
-    }
-    if (g_x509_trust_anchor_cache.trust_pem != trust_pem || g_x509_trust_anchor_cache.trust_pem_length != trust_pem_length) {
-        verify_result = x509_verify_chain_by_scanning_pem(parsed, chain_count, now_epoch_seconds, trust_pem, trust_pem_length, status, status_size);
-        goto cleanup;
+    /* A server may append a cross-signed root. An earlier certificate can
+     * already have a valid signature from a CA in our local trust store. */
+    for (size_t depth = chain_count; depth > 0; --depth) {
+        verify_result = x509_verify_chain_with_anchor_cache(parsed, depth, now_epoch_seconds, trust_pem, trust_pem_length, status, status_size);
+        if (verify_result != 0 && (g_x509_trust_anchor_cache.trust_pem != trust_pem ||
+                                   g_x509_trust_anchor_cache.trust_pem_length != trust_pem_length)) {
+            verify_result = x509_verify_chain_by_scanning_pem(parsed, depth, now_epoch_seconds, trust_pem, trust_pem_length, status, status_size);
+        }
+        if (verify_result == 0) break;
     }
 cleanup:
     return verify_result;

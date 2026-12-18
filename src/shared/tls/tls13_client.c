@@ -555,11 +555,13 @@ int tls13_client_handshake(struct Tls13Client *c, const char *sni, size_t sni_le
 	unsigned long long s_ap_seq = 0;
 	int have_active_ap = 0;
 
-	// Pre-decrypt one record to select active keys.
+	// A server need not send a ticket. Never block the first request waiting for one.
 	{
 		c->last_error = "native tls pre-decrypting record to select active keys";
 		size_t rlen = 0;
-		if (record_read_timeout(c->fd, c->timeout_ms, rhdr, payload, sizeof(payload), &rlen)) {
+		size_t ready;
+		if (platform_poll_fds(&c->fd, 1U, &ready, 0) > 0 &&
+		    record_read_timeout(c->fd, c->timeout_ms, rhdr, payload, sizeof(payload), &rlen)) {
 			unsigned char rtype = rhdr[0];
 			if (rtype == TLS_CONTENT_APPLICATION_DATA) {
 				unsigned char record[5 + 65536];
@@ -659,6 +661,7 @@ long tls13_client_write_app(struct Tls13Client *c, const unsigned char *buf, siz
 }
 
 long tls13_client_read_app(struct Tls13Client *c, unsigned char *buf, size_t cap) {
+	unsigned int empty_records = 0;
 	if (!c || !c->handshake_done) return -1;
 	if (!buf || cap == 0) return -1;
 	if (c->pending_app_offset < c->pending_app_len) {
@@ -715,6 +718,11 @@ long tls13_client_read_app(struct Tls13Client *c, unsigned char *buf, size_t cap
 		}
 
 		if (inner_type == TLS_CONTENT_APPLICATION_DATA) {
+			/* RFC 8446 section 5.1: empty application fragments are not EOF. */
+			if (pt_len == 0) {
+				if (++empty_records > 32) return tls13_client_fail(c, "too many empty TLS records");
+				continue;
+			}
 			return tls13_client_deliver_app(c, buf, cap, pt, pt_len);
 		}
 		if (inner_type == TLS_CONTENT_ALERT) {

@@ -47,7 +47,8 @@ typedef struct {
     int output_fd;
     int should_close_output;
     char output_path[512];
-    char header_buffer[WGET_HEADER_CAPACITY];
+    /* The read completing the headers can also contain a full block of body data. */
+    char header_buffer[WGET_HEADER_CAPACITY + WGET_BUFFER_CAPACITY + 1];
     size_t header_length;
     size_t content_length;
     size_t body_written;
@@ -721,7 +722,12 @@ static int wget_http_consume(WgetHttpState *state, const char *buffer, size_t si
         memcpy(state->header_buffer + state->header_length, buffer, size);
         state->header_length += size;
         state->header_buffer[state->header_length] = '\0';
-        if (tool_find_http_header_end(state->header_buffer, state->header_length, &body_offset) != 0) return 0;
+        int incomplete = tool_find_http_header_end(state->header_buffer, state->header_length, &body_offset);
+        if ((incomplete && state->header_length >= WGET_HEADER_CAPACITY) || body_offset > WGET_HEADER_CAPACITY) {
+            tool_write_error("wget", "response headers too large: ", state->url->host);
+            return -1;
+        }
+        if (incomplete) return 0;
 
         state->header_complete = 1;
         {
@@ -859,6 +865,7 @@ static int fetch_http_body(
 
     if (request_length >= sizeof(request) - 1U ||
         tool_http_connection_write_all(&connection, request, request_length) != 0) {
+        tool_write_error("wget", "cannot send request: ", url->host);
         tool_http_connection_close(&connection);
         return -1;
     }
@@ -905,6 +912,11 @@ static int fetch_http_body(
         if (!state.done) state.result = wget_http_eof_result(&state);
     }
 
+    if (state.result < 0 && !state.header_complete) {
+        rt_write_cstr(2, "wget: incomplete HTTP headers, bytes received: ");
+        rt_write_uint(2, state.header_length);
+        rt_write_char(2, '\n');
+    }
     tool_http_connection_close(&connection);
     output_fd = state.output_fd;
     should_close_output = state.should_close_output;
