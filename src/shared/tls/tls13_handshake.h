@@ -19,6 +19,7 @@
 #define TLS13_EXT_RECORD_SIZE_LIMIT 0x001c
 
 #define TLS13_GROUP_X25519 0x001d
+#define TLS13_GROUP_SECP256R1 0x0017
 #define TLS13_CLIENT_HELLO_CAPACITY 2048U
 
 struct Tls13ServerHello {
@@ -30,7 +31,7 @@ struct Tls13ServerHello {
 
 	unsigned short selected_version; // from supported_versions
 	unsigned short key_share_group;  // from key_share
-	unsigned char key_share[32];
+	unsigned char key_share[65];
 	unsigned short key_share_len;
 };
 
@@ -54,9 +55,14 @@ const unsigned char *tls13_build_client_hello(
 	size_t *out_len
 );
 const char *tls13_client_hello_last_error(void);
+const unsigned char *tls13_build_client_hello_shares(
+	const char *sni, size_t sni_len, const unsigned char random32[32],
+	const unsigned char *legacy_session_id, size_t legacy_session_id_len,
+	const unsigned char x25519_pub[32], const unsigned char *p256_pub, size_t *out_len
+);
 
 // Parses a TLS 1.3 ServerHello handshake message (handshake header included).
-// Only extracts supported_versions and key_share (x25519) extensions.
+// Extracts supported_versions and key_share (X25519 or secp256r1) extensions.
 // Returns 0 on success, -1 on parse error.
 int tls13_parse_server_hello(
 	const unsigned char *msg, size_t msg_len,

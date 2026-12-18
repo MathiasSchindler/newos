@@ -2,6 +2,7 @@
 
 #include "crypto/crypto_util.h"
 #include "crypto/curve25519.h"
+#include "crypto/p256.h"
 #include "crypto/hkdf_sha256.h"
 #include "crypto/sha256.h"
 #include "crypto/x509.h"
@@ -290,7 +291,14 @@ int tls13_client_handshake(struct Tls13Client *c, const char *sni, size_t sni_le
 
 	const unsigned char *ch;
 	size_t ch_len = 0;
+#ifdef NEWOS_TLS13_OFFER_P256
+	unsigned char p256_priv[32], p256_pub[65];
+	if (!getrandom_best_effort(p256_priv, sizeof(p256_priv)) || crypto_p256_ephemeral_public(p256_priv, p256_pub))
+		return tls13_client_fail(c, "native tls secp256r1 key generation failed");
+	ch = tls13_build_client_hello_shares(sni ? sni : "", sni ? sni_len : 0, ch_random, 0, 0, x25519_pub, p256_pub, &ch_len);
+#else
 	ch = tls13_build_client_hello(sni ? sni : "", sni ? sni_len : 0, ch_random, 0, 0, x25519_pub, &ch_len);
+#endif
 	if (ch == 0) {
 		return tls13_client_fail(c, tls13_client_hello_last_error());
 	}
@@ -355,10 +363,19 @@ int tls13_client_handshake(struct Tls13Client *c, const char *sni, size_t sni_le
 	tls13_transcript_final(&t, chsh_hash);
 
 	if (sh.selected_version != 0x0304) return tls13_client_fail(c, "native tls server did not select TLS 1.3; TLS 1.2 is not implemented yet");
-	if (sh.key_share_group != TLS13_GROUP_X25519 || sh.key_share_len != 32) return tls13_client_fail(c, "native tls server did not select x25519");
-
 	unsigned char ecdhe[32];
-	if (crypto_x25519_scalarmult(ecdhe, x25519_priv, sh.key_share) != 0) return tls13_client_fail(c, "native tls x25519 shared secret failed");
+	if (sh.key_share_group == TLS13_GROUP_X25519 && sh.key_share_len == 32) {
+		if (crypto_x25519_scalarmult(ecdhe, x25519_priv, sh.key_share) != 0) return tls13_client_fail(c, "native tls x25519 shared secret failed");
+#ifdef NEWOS_TLS13_OFFER_P256
+	} else if (sh.key_share_group == TLS13_GROUP_SECP256R1 && sh.key_share_len == 65) {
+		if (crypto_p256_ephemeral_shared(p256_priv, sh.key_share, ecdhe))
+			return tls13_client_fail(c, "native tls invalid secp256r1 share");
+#endif
+	} else return tls13_client_fail(c, "native tls invalid key share");
+	crypto_secure_bzero(x25519_priv, sizeof(x25519_priv));
+#ifdef NEWOS_TLS13_OFFER_P256
+	crypto_secure_bzero(p256_priv, sizeof(p256_priv));
+#endif
 	c->last_error = "native tls waiting for encrypted handshake";
 
 	unsigned char zeros32[32];
@@ -371,6 +388,7 @@ int tls13_client_handshake(struct Tls13Client *c, const char *sni, size_t sni_le
 
 	unsigned char handshake_secret[32];
 	crypto_hkdf_sha256_extract(handshake_secret, derived, sizeof(derived), ecdhe, sizeof(ecdhe));
+	crypto_secure_bzero(ecdhe, sizeof(ecdhe));
 
 	unsigned char c_hs[32];
 	unsigned char s_hs[32];

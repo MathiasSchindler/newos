@@ -2,6 +2,7 @@
 #include "io_loop.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "tool_download.h"
 
 #define WGET_SCHEME_HTTP  1
 #define WGET_SCHEME_HTTPS 2
@@ -28,6 +29,10 @@ typedef struct {
     int quiet;
     int show_headers;
     int output_to_stdout;
+    size_t limit;
+    const char *if_modified_since;
+    ToolDownload *download;
+    unsigned long long deadline;
 } WgetOptions;
 
 typedef ToolHttpConnection WgetConnection;
@@ -60,10 +65,12 @@ typedef struct {
 
 static int open_output_for_url(const WgetOptions *options, const WgetUrl *url, char *path_out, size_t path_out_size, int *fd_out);
 
+#ifndef NEWOS_TOOL_LIBRARY
 static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-q] [-S] [-T TIMEOUT] [-O FILE] [--if-none-match ETAG] URL...");
 }
 
+#endif
 static int wget_valid_etag(const char *etag) {
     size_t i, size;
     if (etag == 0) return 0;
@@ -650,6 +657,7 @@ static int wget_chunk_consume(WgetHttpState *state, const char *buffer, size_t s
         if (state->chunk_phase == 1) {
             size_t count = size - offset;
             if (count > state->chunk_remaining) count = state->chunk_remaining;
+            if (state->options->limit && count > state->options->limit - state->body_written) return -1;
             if (write_body_bytes(state->output_fd, buffer + offset, count, 0, 0, &state->body_written) != 0) return -1;
             state->chunk_remaining -= count;
             offset += count;
@@ -681,6 +689,29 @@ static void wget_http_finish(WgetHttpState *state, int result) {
     rt_io_loop_stop(&state->loop);
 }
 
+static int response_field(const char *headers, const char *name, char *out, size_t capacity) {
+    size_t length = rt_strlen(name);
+    out[0] = 0;
+    while (*headers) {
+        size_t end = 0;
+        while (headers[end] && headers[end] != '\n') ++end;
+        if (end > length && headers[length] == ':' &&
+            tool_name_equals_ignore_case_ascii_n(headers, length, name)) {
+            size_t begin = length + 1;
+            if (headers[end - 1] == '\r') --end;
+            while (begin < end && headers[begin] == ' ') ++begin;
+            if (end - begin >= capacity) return -1;
+            for (size_t i = begin; i < end; ++i)
+                if (!is_safe_header_field_value_char((unsigned char)headers[i])) return -1;
+            memcpy(out, headers + begin, end - begin);
+            out[end - begin] = 0;
+            break;
+        }
+        headers += end + (headers[end] == '\n');
+    }
+    return 0;
+}
+
 static int wget_http_consume(WgetHttpState *state, const char *buffer, size_t size) {
     if (!state->header_complete) {
         size_t body_offset = 0U;
@@ -702,12 +733,17 @@ static int wget_http_consume(WgetHttpState *state, const char *buffer, size_t si
             if (state->options->response_etag != 0 &&
                 wget_etag_header(state->header_buffer, state->options->response_etag,
                                  state->options->response_etag_size) != 0) return -1;
+            ToolDownload *reply = state->options->download;
+            if (reply && (response_field(state->header_buffer, "Last-Modified", reply->modified, sizeof(reply->modified)) ||
+                          response_field(state->header_buffer, "Retry-After", reply->retry_after, sizeof(reply->retry_after)))) return -1;
             state->header_buffer[body_offset] = saved_char;
         }
 
         if (status_code >= 300 && status_code < 400 && state->redirect_url[0] != '\0') return 1;
         if (state->options->response_status != 0) *state->options->response_status = status_code;
-        if (status_code == 304 && state->options->if_none_match != 0) return 2;
+        if (status_code == 304 && (state->options->if_none_match || state->options->if_modified_since)) return 2;
+        if (state->options->download && status_code != 200) return -1;
+        if (state->options->limit && state->has_content_length && state->content_length > state->options->limit) return -1;
         if (status_code < 200 || status_code >= 300) return -1;
         if (open_output_for_url(state->options, state->url, state->output_path, sizeof(state->output_path), &state->output_fd) != 0) return -1;
         state->should_close_output = state->output_fd > 1;
@@ -716,6 +752,7 @@ static int wget_http_consume(WgetHttpState *state, const char *buffer, size_t si
         size = state->header_length - body_offset;
     }
     if (state->chunked) return wget_chunk_consume(state, buffer, size);
+    if (state->options->limit && size > state->options->limit - state->body_written) return -1;
     if (write_body_bytes(state->output_fd, buffer, size, state->has_content_length,
                          state->content_length, &state->body_written) != 0) {
         return -1;
@@ -776,14 +813,20 @@ static int fetch_http_body(
     int output_fd = -1;
     int should_close_output = 0;
     char output_path[512];
-    char request[2048];
+    char request[4096];
     size_t request_length = 0;
     char buffer[WGET_BUFFER_CAPACITY];
     long bytes_read = 0;
     WgetHttpState state;
     int consume_result = 0;
 
-    if (tool_http_connection_connect(&connection, url->host, url->port, url->scheme == WGET_SCHEME_HTTPS) != 0) {
+    if (tool_http_connection_connect_timeout(&connection, url->host, url->port, url->scheme == WGET_SCHEME_HTTPS,
+                                             options->download ? (unsigned int)options->timeout_ms : 30000U) != 0) {
+        return -1;
+    }
+    if (options->download && rt_strcmp(platform_tls_peer_verification_status(), "trusted") != 0) {
+        tool_write_error("wget", "unverified peer: ", url->host);
+        tool_http_connection_close(&connection);
         return -1;
     }
 
@@ -805,6 +848,11 @@ static int fetch_http_body(
         }
         request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, "If-None-Match: ");
         request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, options->if_none_match);
+        request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, "\r\n");
+    }
+    if (options->if_modified_since) {
+        request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, "If-Modified-Since: ");
+        request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, options->if_modified_since);
         request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, "\r\n");
     }
     request_length = tool_buffer_append_cstr(request, sizeof(request), request_length, "\r\n");
@@ -835,7 +883,16 @@ static int fetch_http_body(
         rt_io_loop_destroy(&state.loop);
     } else {
         for (;;) {
+            if (options->download && platform_get_monotonic_time_ns() >= options->deadline) {
+                tool_write_error("wget","transfer deadline exceeded: ",url->host);
+                state.done = 1;
+                break;
+            }
             bytes_read = tool_http_connection_read(&connection, buffer, sizeof(buffer));
+            if (options->download && bytes_read < 0) {
+                state.done = 1;
+                break;
+            }
             if (bytes_read < 0 && state.header_complete) bytes_read = 0;
             if (bytes_read <= 0) break;
             consume_result = wget_http_consume(&state, buffer, (size_t)bytes_read);
@@ -852,7 +909,7 @@ static int fetch_http_body(
     output_fd = state.output_fd;
     should_close_output = state.should_close_output;
     rt_copy_string(output_path, sizeof(output_path), state.output_path);
-    if (should_close_output) (void)platform_close(output_fd);
+    if (should_close_output && platform_close(output_fd) != 0) return -1;
     return state.result;
 }
 
@@ -911,7 +968,8 @@ static int fetch_one_url(const char *source_url, const WgetOptions *options) {
         if (options->response_etag != 0) options->response_etag[0] = '\0';
         if (options->response_status != 0) *options->response_status = 0;
 
-        if (parse_url(current_url, &url) != 0) {
+        if (parse_url(current_url, &url) != 0 ||
+            (options->download && (url.scheme != WGET_SCHEME_HTTPS || !is_safe_redirect_location(current_url)))) {
             tool_write_error("wget", "unsupported URL ", current_url);
             return 1;
         }
@@ -981,6 +1039,30 @@ static int fetch_one_url(const char *source_url, const WgetOptions *options) {
     return 1;
 }
 
+int tool_download_https(const char *url, const char *path, size_t limit, unsigned int deadline_seconds,
+                        const ToolDownload *previous, ToolDownload *response) {
+    WgetOptions options = {0};
+    if (!response || response == previous || !limit || !deadline_seconds || !path || rt_strlen(path) >= 512U || !url) return -1;
+    rt_memset(response, 0, sizeof(*response));
+    options.output_path = path;
+    options.quiet = 1;
+    options.timeout_ms = 20000;
+    options.deadline = platform_get_monotonic_time_ns() + deadline_seconds * 1000000000ULL;
+    options.limit = limit;
+    options.download = response;
+    options.response_status = &response->status;
+    options.response_etag = response->etag;
+    options.response_etag_size = sizeof(response->etag);
+    if (previous && previous->etag[0]) options.if_none_match = previous->etag;
+    if (previous && previous->modified[0]) {
+        for (const char *p = previous->modified; *p; ++p)
+            if ((unsigned char)*p < 32 || (unsigned char)*p > 126) return -1;
+        options.if_modified_since = previous->modified;
+    }
+    return fetch_one_url(url, &options) == 0 ? 0 : -1;
+}
+
+#ifndef NEWOS_TOOL_LIBRARY
 int main(int argc, char **argv) {
     ToolOptState options_state;
     WgetOptions options;
@@ -1055,3 +1137,4 @@ int main(int argc, char **argv) {
 
     return exit_code;
 }
+#endif

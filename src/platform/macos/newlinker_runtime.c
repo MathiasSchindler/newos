@@ -44,6 +44,12 @@ typedef unsigned int macos_newlinker_socklen_t;
  * materialization for Darwin/libc-shaped names that ld64 otherwise drops. */
 #define MACOS_NEWLINKER_RETAIN_EXPORT __attribute__((used, visibility("default")))
 
+/* Darwin code generation can lower aggregate initializers to bzero after LTO. */
+MACOS_NEWLINKER_RETAIN_EXPORT void bzero(void *buffer, size_t size) {
+	volatile unsigned char *bytes = buffer;
+	while (size) bytes[--size] = 0;
+}
+
 struct sockaddr {
 	unsigned char sa_len;
 	unsigned char sa_family;

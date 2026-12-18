@@ -1,6 +1,12 @@
 #include "pdf.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "tool_pdf_text.h"
+
+typedef struct {
+    const PdfObjectSpan *stream;
+    unsigned short *codes;
+} TextMap;
 
 typedef struct {
     const char *pattern;
@@ -13,8 +19,16 @@ typedef struct {
     int multiple;
     const char *path;
     int matched;
+    PdfBuffer *output;
+    size_t limit;
+    int in_text;
+    const PdfDocument *document;
+    const PdfObjectSpan *page;
+    TextMap maps[32];
+    unsigned short *codes;
 } PdfGrepContext;
 
+#ifndef NEWOS_TOOL_LIBRARY
 static void print_usage(void) {
     tool_write_usage("pdfgrep", "[-i] [-l] [-q] [-n] [-C NUM] PATTERN [PDF ...]");
 }
@@ -71,6 +85,7 @@ static int starts_with(const char *text, const char *prefix) {
     return rt_strncmp(text, prefix, length) == 0;
 }
 
+#endif
 static int append_pending_byte(PdfBuffer *pending, unsigned int value) {
     if (pending->size + 1U < pending->size) return -1;
     if (pending->size + 1U > pending->capacity && tool_byte_buffer_reserve(pending, pending->size + 1U) != 0) return -1;
@@ -111,11 +126,11 @@ static size_t append_literal(const unsigned char *data, size_t size, size_t offs
             } else if (ch == (unsigned char)'\n') {
                 continue;
             }
-            (void)append_pending_byte(pending, ch);
+            if (append_pending_byte(pending, ch)) return (size_t)-1;
         } else {
             if (ch == (unsigned char)'(') depth += 1;
             if (ch == (unsigned char)')') depth -= 1;
-            if (depth > 0) (void)append_pending_byte(pending, ch);
+            if (depth > 0 && append_pending_byte(pending, ch)) return (size_t)-1;
         }
     }
     return offset;
@@ -137,14 +152,14 @@ static size_t append_hex_string(const unsigned char *data, size_t size, size_t o
         if (high < 0) high = value;
         else {
             unsigned char ch = (unsigned char)((high << 4) | value);
-            (void)append_pending_byte(pending, ch);
+            if (append_pending_byte(pending, ch)) return (size_t)-1;
             high = -1;
         }
         offset += 1U;
     }
     if (high >= 0) {
         unsigned char ch = (unsigned char)(high << 4);
-        (void)append_pending_byte(pending, ch);
+        if (append_pending_byte(pending, ch)) return (size_t)-1;
     }
     if (offset < size && data[offset] == (unsigned char)'>') offset += 1U;
     return offset;
@@ -162,7 +177,88 @@ static int token_is_text_scope(const unsigned char *data, size_t start, size_t e
     return (length == 2U && (data[start] == (unsigned char)'B' || data[start] == (unsigned char)'E') && data[start + 1U] == (unsigned char)'T');
 }
 
+static int hex16(const unsigned char *p, size_t n, size_t *offset, unsigned int *out) {
+    size_t i = pdf_skip_ws(p,n,*offset);
+    if (n-i < 6 || p[i] != '<' || p[i+5] != '>') return -1;
+    *out = 0;
+    for (int j = 1; j <= 4; ++j) {
+        int v = tool_hex_value(p[i+j]);
+        if (v < 0) return -1;
+        *out = *out * 16 + (unsigned int)v;
+    }
+    *offset = i+6;
+    return 0;
+}
+
+/* Two-byte CID fonts with BMP bfchar and sequential bfrange mappings. */
+static int read_map(TextMap *map, const unsigned char *p, size_t n) {
+    size_t i = 0;
+    unsigned int remaining = 65536;
+    while (i < n) {
+        int range = pdf_keyword_at(p,n,i,"beginbfrange");
+        if (!range && !pdf_keyword_at(p,n,i,"beginbfchar")) { ++i; continue; }
+        i += range ? 12 : 11;
+        for (;;) {
+            unsigned int lo, hi, cp;
+            if (hex16(p,n,&i,&lo)) break;
+            hi = lo;
+            if ((range && hex16(p,n,&i,&hi)) || hex16(p,n,&i,&cp)) break;
+            if (hi < lo || hi-lo >= remaining || cp+hi-lo > 65535) return -1;
+            remaining -= hi-lo+1;
+            if (!map->codes) {
+                map->codes = rt_malloc_array(65536,sizeof(*map->codes));
+                if (!map->codes) return -1;
+                rt_memset(map->codes,0,65536*sizeof(*map->codes));
+            }
+            for (unsigned int code = lo; code <= hi; ++code) map->codes[code] = (unsigned short)cp++;
+        }
+    }
+    return 0;
+}
+
+static int select_font(PdfGrepContext *ctx, const char *name) {
+    ctx->codes = 0;
+    const PdfObjectSpan *ref = pdf_font_unicode_map(ctx->document,ctx->page,name);
+    if (!ref) return 0;
+    for (size_t i = 0; i < sizeof(ctx->maps)/sizeof(ctx->maps[0]); ++i) {
+        TextMap *map = &ctx->maps[i];
+        if (!map->stream) {
+            PdfBuffer stream = {0};
+            map->stream = ref;
+            int rc = pdf_object_stream_data(ctx->document,ref,1,&stream);
+            if (!rc) rc = stream.size > 1024U*1024U ? -1 : read_map(map,stream.data,stream.size);
+            pdf_buffer_free(&stream);
+            if (rc) return -1;
+        }
+        if (map->stream == ref) {
+            ctx->codes = map->codes;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 static int emit_pending(PdfGrepContext *context, const PdfObjectSpan *object, PdfBuffer *pending) {
+    if (context->output) {
+        PdfBuffer *out = context->output;
+        for (size_t i = 0; context->in_text && i < pending->size; ++i) {
+            unsigned char byte = pending->data[i];
+            unsigned int cp = byte < 32 || byte == 127 ? ' ' : rt_windows_1252_decode(byte);
+            if (context->codes) {
+                if (++i >= pending->size) return -1;
+                cp = context->codes[byte*256U + pending->data[i]];
+                if (cp < 32 || (cp >= 0xd800 && cp <= 0xdfff)) cp = 0xfffd;
+            }
+            char encoded[4];
+            size_t length;
+            if (cp == ' ' && (!out->size || out->data[out->size - 1] == ' ')) continue;
+            if (rt_utf8_encode(cp, encoded, sizeof(encoded), &length) ||
+                length > context->limit - out->size || tool_byte_buffer_append(out, encoded, length)) return -1;
+        }
+        pending->size = 0;
+        return 0;
+    }
+#ifndef NEWOS_TOOL_LIBRARY
     size_t match_offset = 0U;
     size_t pattern_size = rt_strlen(context->pattern);
 
@@ -200,14 +296,21 @@ static int emit_pending(PdfGrepContext *context, const PdfObjectSpan *object, Pd
     pending->size = 0U;
     if (pending->data != 0) pending->data[0] = 0U;
     return context->quiet || context->list_files ? 1 : 0;
+#else
+    (void)object;
+    return -1;
+#endif
 }
 
 static int scan_text_stream(PdfGrepContext *context, const PdfObjectSpan *object, const unsigned char *data, size_t size) {
     PdfBuffer pending;
     size_t offset = 0U;
     int stop = 0;
+    char font[PDF_NAME_CAPACITY] = {0};
 
     pdf_buffer_init(&pending);
+    context->in_text = 0;
+    context->codes = 0;
     while (offset < size && !stop) {
         if (pdf_is_space(data[offset])) {
             offset += 1U;
@@ -218,8 +321,13 @@ static int scan_text_stream(PdfGrepContext *context, const PdfObjectSpan *object
         } else if (data[offset] == (unsigned char)'<' && offset + 1U < size && data[offset + 1U] != (unsigned char)'<') {
             offset = append_hex_string(data, size, offset, &pending);
         } else if (data[offset] == (unsigned char)'/') {
+            size_t start = offset;
             offset += 1U;
             while (offset < size && !pdf_is_delim(data[offset])) offset += 1U;
+            if (context->output && offset-start < sizeof(font)) {
+                memcpy(font,data+start,offset-start);
+                font[offset-start] = 0;
+            }
         } else if (data[offset] == (unsigned char)'\'' || data[offset] == (unsigned char)'"') {
             stop = emit_pending(context, object, &pending);
             offset += 1U;
@@ -229,18 +337,60 @@ static int scan_text_stream(PdfGrepContext *context, const PdfObjectSpan *object
             size_t start = offset;
 
             while (offset < size && !pdf_is_delim(data[offset])) offset += 1U;
-            if (token_is_text_show(data, start, offset)) {
+            if (context->output && offset-start == 2 && data[start] == 'T' && data[start+1] == 'f') {
+                if (select_font(context,font)) stop = -1;
+            } else if (token_is_text_show(data, start, offset)) {
                 stop = emit_pending(context, object, &pending);
             } else if (token_is_text_scope(data, start, offset)) {
+                context->in_text = data[start] == 'B';
                 pending.size = 0U;
                 if (pending.data != 0) pending.data[0] = 0U;
             }
         }
     }
+    if (offset == (size_t)-1) stop = -1;
     pdf_buffer_free(&pending);
     return stop;
 }
 
+int tool_pdf_simple_text(const unsigned char *data, size_t size, PdfBuffer *out, size_t limit) {
+    PdfDocument document;
+    PdfGrepContext context = {0};
+    size_t budget = 128U * 1024U * 1024U;
+    int result = -1;
+    if (!limit || out->size) return -1;
+    int parsed = pdf_document_parse_for_text(data, size, &document);
+    if (parsed) return parsed;
+    context.output = out;
+    context.limit = limit;
+    context.document = &document;
+    for (size_t i = 0; i < document.objects_len; ++i) {
+        PdfObjectSpan *object = &document.objects[i];
+        PdfBuffer stream = {0};
+        if (object->owned_data || object->stream_offset >= document.size ||
+            (object->type[0] && rt_strcmp(object->subtype, "Form"))) continue;
+        context.page = pdf_content_page(&document,object);
+        if (!context.page && document.pages_len && rt_strcmp(object->subtype,"Form")) continue;
+        if (!pdf_object_stream_data(&document, object, 1, &stream)) {
+            size_t before = out->size;
+            if (stream.size > budget || scan_text_stream(&context, object, stream.data, stream.size) ||
+                (out->size != before && (out->size == limit || tool_byte_buffer_append_char(out, '\n')))) {
+                result = PDF_TEXT_STREAM_ERROR;
+                pdf_buffer_free(&stream);
+                goto done;
+            }
+            budget -= stream.size;
+        }
+        pdf_buffer_free(&stream);
+    }
+    result = out->size ? tool_byte_buffer_terminate(out) : PDF_TEXT_EMPTY;
+done:
+    for (size_t i = 0; i < sizeof(context.maps)/sizeof(context.maps[0]); ++i) rt_free(context.maps[i].codes);
+    pdf_document_free(&document);
+    return result;
+}
+
+#ifndef NEWOS_TOOL_LIBRARY
 static int process_path(const char *path, PdfGrepContext *context) {
     unsigned char *data;
     size_t size;
@@ -264,8 +414,15 @@ static int process_path(const char *path, PdfGrepContext *context) {
         pdf_buffer_init(&stream);
         result = pdf_object_stream_data(&document, object, 1, &stream);
         if (result == 0) {
-            if (scan_text_stream(context, object, stream.data, stream.size)) {
+            int scan = scan_text_stream(context, object, stream.data, stream.size);
+            if (scan) {
                 pdf_buffer_free(&stream);
+                if (scan < 0) {
+                    tool_write_error("pdfgrep", "cannot allocate text buffer: ", path ? path : "stdin");
+                    pdf_document_free(&document);
+                    rt_free(data);
+                    return 2;
+                }
                 break;
             }
         }
@@ -343,3 +500,4 @@ int main(int argc, char **argv) {
     }
     return had_error ? 2 : status;
 }
+#endif

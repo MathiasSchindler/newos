@@ -44,6 +44,14 @@ searches simple visible text strings in content streams. Context is byte-based
 within the simplified text gathered for one text-showing operation; it is not a
 page-layout or line-oriented context mode.
 
+For downstream text extraction rather than per-operation grep, compile
+`src/tools/pdfgrep.c` with `NEWOS_TOOL_LIBRARY` and use
+`tool_pdf_simple_text` in `tool_pdf_text.h`. It joins consecutive text
+fragments in stream order, handles direct and array page contents and
+supports two-byte `ToUnicode` mappings with BMP `bfchar` and sequential
+`bfrange` entries. It does not reconstruct visual layout or perform OCR.
+This API does not change the grep command's matching behavior.
+
 ## EXAMPLES
 
 ```

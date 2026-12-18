@@ -454,6 +454,22 @@ int xml_token_attr_slice(const XmlToken *token, const char *attr_name, const cha
     return 0;
 }
 
+static int xml_declares_11(const XmlParser *parser) {
+    const char *p = parser->input;
+    size_t n = parser->length;
+    size_t i = n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3) ? 3 : 0;
+    if (n - i < 6 || memcmp(p+i, "<?xml", 5) || !xml_is_space(p[i+5])) return 0;
+    i += 6;
+    while (i < n && xml_is_space(p[i])) ++i;
+    if (n - i < 7 || memcmp(p+i, "version", 7)) return 0;
+    i += 7;
+    while (i < n && xml_is_space(p[i])) ++i;
+    if (i == n || p[i++] != '=') return 0;
+    while (i < n && xml_is_space(p[i])) ++i;
+    return n - i >= 5 && (p[i] == '\'' || p[i] == '"') &&
+           !memcmp(p+i+1, "1.1", 3) && p[i+4] == p[i];
+}
+
 static int xml_parse_entity(XmlParser *parser, size_t *index_io) {
     size_t index = *index_io;
     if (index >= parser->length || parser->input[index] != '&') {
@@ -500,7 +516,8 @@ static int xml_parse_entity(XmlParser *parser, size_t *index_io) {
                 index += 1U;
             }
         }
-        if (!xml_is_codepoint_allowed(value)) {
+        /* XML 1.1 permits restricted controls as references, never literal bytes. */
+        if (!xml_is_codepoint_allowed(value) && !(value > 0 && value < 32 && xml_declares_11(parser))) {
             xml_set_error(parser, "invalid character reference");
             return -1;
         }

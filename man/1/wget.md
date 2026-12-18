@@ -21,6 +21,10 @@ external dependencies or a hosted libc requirement in the tool itself.
 
 - fetch from plain `http://` URLs
 - fetch from `https://` URLs through the shared freestanding TLS client
+- The project-linked macOS client verifies TLS 1.3 peers against a PEM CA
+  bundle. Set `SSL_CERT_FILE` before starting the program to select a current
+  local bundle instead of `/etc/ssl/cert.pem`. A configured but unreadable
+  bundle fails verification rather than falling back.
 - copy from `file://` URLs
 - save to a chosen file with `-O FILE`
 - stream the fetched content to stdout with `-O -`
@@ -68,5 +72,14 @@ wget -S -T 2s http://127.0.0.1:8080/status
 JSON mode limitation: full structured output for this tool is not implemented yet. Until a tool-specific event schema is added, callers should treat normal stdout as the documented text or binary output and use `--json` only where the implementation accepts it for shared usage and diagnostic events. See `json-output` for the common envelope and compatibility rules.
 
 ## SEE ALSO
+
+Downstream builds can compile `src/tools/wget.c` with `NEWOS_TOOL_LIBRARY`
+and use `tool_download_https` from `tool_download.h` without a CLI entry
+point. It requires a trusted peer at each redirect, supports ETag and
+Last-Modified validation and enforces a size budget. Supply a temporary
+output path and publish only after checking the result. For interoperability
+with servers that do not accept X25519, `NEWOS_TLS13_OFFER_P256` on the
+TLS 1.3 client adds a second, ephemeral key share. The in-tree P-256
+arithmetic is variable-time. This option is not enabled by default.
 
 netcat, cat, cp

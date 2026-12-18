@@ -27,7 +27,6 @@ static void macos_tls_set_peer_status(const char *message) {
     rt_copy_string(macos_tls_peer_status_storage, sizeof(macos_tls_peer_status_storage), message != 0 ? message : "unknown");
 }
 
-#if !defined(NEWOS_MACOS_NEWLINKER)
 static unsigned char *macos_tls_read_file(const char *path, size_t *length_out) {
     unsigned char *buffer;
     size_t used = 0U;
@@ -89,6 +88,12 @@ static unsigned char *macos_tls_load_trust_pem(size_t *length_out) {
         *length_out = cached_length;
         return cached_pem;
     }
+    const char *configured = platform_getenv("SSL_CERT_FILE");
+    if (configured && configured[0]) {
+        cached_pem = macos_tls_read_file(configured, &cached_length);
+        *length_out = cached_length;
+        return cached_pem;
+    }
     buffer = macos_tls_read_file("/etc/ssl/cert.pem", length_out);
     if (buffer != 0) {
         cached_pem = buffer;
@@ -136,9 +141,7 @@ static int macos_tls_verify_peer_certs(const CryptoX509DerCert *certs, size_t ce
     macos_tls_set_peer_status(result == 0 ? "trusted" : status);
     return result;
 }
-#endif
 
-#if !defined(NEWOS_MACOS_NEWLINKER)
 static int macos_tls_verify_native_peer(Tls13Client *native, const char *host) {
     CryptoX509DerCert certs[TLS13_MAX_PEER_CERTS];
     size_t cert_count;
@@ -147,6 +150,7 @@ static int macos_tls_verify_native_peer(Tls13Client *native, const char *host) {
     return macos_tls_verify_peer_certs(certs, cert_count, host);
 }
 
+#if !defined(NEWOS_MACOS_NEWLINKER)
 static int macos_tls_verify_native12_peer(Tls12Client *native, const char *host) {
     CryptoX509DerCert certs[TLS12_MAX_PEER_CERTS];
     size_t cert_count;
@@ -264,9 +268,6 @@ int platform_tls_connect_timeout(PlatformTlsClient *client, const char *host, un
             (void)platform_close(socket_fd);
             return -1;
         }
-#if defined(NEWOS_MACOS_NEWLINKER)
-        macos_tls_set_peer_status("not-verified-newlinker");
-#else
         if (macos_tls_verify_native12_peer(native12, host) != 0) {
             if (macos_native_tls_insecure_opt_in()) {
                 macos_tls_set_error("none");
@@ -277,7 +278,6 @@ int platform_tls_connect_timeout(PlatformTlsClient *client, const char *host, un
             return -1;
             }
         }
-#endif
         client->opaque[0] = native12;
         client->opaque[1] = (void *)12;
         client->socket_fd = socket_fd;
@@ -286,20 +286,17 @@ int platform_tls_connect_timeout(PlatformTlsClient *client, const char *host, un
         return 0;
 #endif
     }
-#if defined(NEWOS_MACOS_NEWLINKER)
-    macos_tls_set_peer_status("not-verified-newlinker");
-#else
     if (macos_tls_verify_native_peer(native, host) != 0) {
-        if (macos_native_tls_insecure_opt_in()) {
-            macos_tls_set_error("none");
-        } else {
+#if !defined(NEWOS_MACOS_NEWLINKER)
+        if (!macos_native_tls_insecure_opt_in())
+#endif
+        {
         macos_tls_set_error("certificate verification failed");
         rt_free(native);
         (void)platform_close(socket_fd);
         return -1;
         }
     }
-#endif
     client->opaque[0] = native;
     client->opaque[1] = (void *)13;
     client->socket_fd = socket_fd;

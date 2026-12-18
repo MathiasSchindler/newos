@@ -267,6 +267,59 @@ static int pdfw_find_object_span(const PdfDocument *document, unsigned int numbe
     return 0;
 }
 
+static const PdfObjectSpan *pdfw_read_ref(const PdfDocument *doc, const unsigned char *p, size_t n, size_t *off) {
+    unsigned long long number, generation;
+    size_t index, i = pdf_skip_ws(p, n, *off);
+    if (pdf_parse_u64(p, n, &i, &number) || number > 0xffffffffU) return 0;
+    i = pdf_skip_ws(p, n, i);
+    if (pdf_parse_u64(p, n, &i, &generation) || generation > 0xffffffffU) return 0;
+    i = pdf_skip_ws(p, n, i);
+    if (i >= n || p[i] != 'R' || !pdfw_find_object_span(doc, (unsigned int)number, (unsigned int)generation, &index)) return 0;
+    *off = i + 1;
+    return &doc->objects[index];
+}
+
+const PdfObjectSpan *pdf_content_page(const PdfDocument *doc, const PdfObjectSpan *content) {
+    for (size_t j = 0; j < doc->objects_len; ++j) {
+        const PdfObjectSpan *page = &doc->objects[j];
+        if (rt_strcmp(page->type, "Page")) continue;
+        const unsigned char *p = pdfw_span_data(doc, page, 0) + page->body_start;
+        size_t n = page->body_end - page->body_start, i;
+        if (!pdf_find_top_key(p, n, "/Contents", &i)) continue;
+        i = pdf_skip_ws(p, n, i + 9);
+        int array = i < n && p[i] == '[';
+        if (array) ++i;
+        do {
+            const PdfObjectSpan *ref = pdfw_read_ref(doc, p, n, &i);
+            if (!ref) break;
+            if (ref == content) return page;
+        } while (array);
+    }
+    return 0;
+}
+
+const PdfObjectSpan *pdf_font_unicode_map(const PdfDocument *doc, const PdfObjectSpan *page, const char *font) {
+    const char *keys[] = {"/Resources", "/Font", font, "/ToUnicode"};
+    if (!page) return 0;
+    const unsigned char *p = pdfw_span_data(doc, page, 0) + page->body_start;
+    size_t n = page->body_end - page->body_start;
+    for (size_t k = 0; k < 4; ++k) {
+        size_t i;
+        if (!pdf_find_top_key(p, n, keys[k], &i)) return 0;
+        i = pdf_skip_ws(p, n, i + rt_strlen(keys[k]));
+        if (k < 3 && n - i >= 2 && p[i] == '<' && p[i+1] == '<') {
+            p += i;
+            n -= i;
+        } else {
+            const PdfObjectSpan *ref = pdfw_read_ref(doc, p, n, &i);
+            if (!ref || k == 3) return ref;
+            p = pdfw_span_data(doc, ref, 0) + ref->body_start;
+            n = ref->body_end - ref->body_start;
+        }
+    }
+    return 0;
+}
+
 static int pdfw_find_top_u64_value(const unsigned char *data, size_t size, const char *key, unsigned long long *value_out) {
     size_t key_offset;
     size_t value_offset;
@@ -483,14 +536,16 @@ int pdf_document_scan_with_options(const unsigned char *data, size_t size, PdfDo
     return 0;
 }
 
-int pdf_document_parse(const unsigned char *data, size_t size, PdfDocument *document) {
+static int pdfw_parse(const unsigned char *data, size_t size, PdfDocument *document, int rewriting) {
     if (pdf_document_scan(data, size, document) != 0) return PDF_DOCUMENT_PARSE_UNREADABLE;
     if (document->info.encrypted != 0ULL) {
         pdf_document_free(document);
         return PDF_DOCUMENT_PARSE_ENCRYPTED;
     }
     if (document->info.object_stream_count != 0ULL) {
-        if (pdfw_materialize_object_streams(document) != 0 || document->info.pages_len > document->pages_len) {
+        /* Incremental updates may repeat a page number in a compressed and a direct object.
+         * Text extraction uses unique page references; rewriting still requires all spans. */
+        if (pdfw_materialize_object_streams(document) != 0 || (rewriting && document->info.pages_len > document->pages_len)) {
             pdf_document_free(document);
             return PDF_DOCUMENT_PARSE_OBJECT_STREAM_UNSUPPORTED;
         }
@@ -500,6 +555,14 @@ int pdf_document_parse(const unsigned char *data, size_t size, PdfDocument *docu
         return PDF_DOCUMENT_PARSE_UNREADABLE;
     }
     return 0;
+}
+
+int pdf_document_parse(const unsigned char *data, size_t size, PdfDocument *document) {
+    return pdfw_parse(data, size, document, 1);
+}
+
+int pdf_document_parse_for_text(const unsigned char *data, size_t size, PdfDocument *document) {
+    return pdfw_parse(data, size, document, 0);
 }
 
 int pdf_document_info_has_fields(const PdfDocumentInfo *info) {

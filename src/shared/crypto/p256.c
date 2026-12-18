@@ -426,6 +426,31 @@ static void p256_to_be(unsigned char bytes[32], const P256Int *value) {
     }
 }
 
+int crypto_p256_ephemeral_public(const unsigned char scalar[32], unsigned char public_key[65]) {
+    P256Int d, x, y;
+    p256_from_be(&d, scalar);
+    if (p256_is_zero(&d) || p256_cmp(&d, &P256_N) >= 0 ||
+        !p256_scalar_mult_affine(&x, &y, &d, &P256_GX, &P256_GY)) return -1;
+    public_key[0] = 4;
+    p256_to_be(public_key + 1, &x);
+    p256_to_be(public_key + 33, &y);
+    return 0;
+}
+
+int crypto_p256_ephemeral_shared(const unsigned char scalar[32], const unsigned char peer[65], unsigned char shared[32]) {
+    P256Int d, x, y, rx, ry;
+    if (peer[0] != 4) return -1;
+    p256_from_be(&d, scalar);
+    p256_from_be(&x, peer + 1);
+    p256_from_be(&y, peer + 33);
+    if (p256_is_zero(&d) || p256_cmp(&d, &P256_N) >= 0 ||
+        p256_cmp(&x, &P256_P) >= 0 || p256_cmp(&y, &P256_P) >= 0 ||
+        !p256_point_is_on_curve(&x, &y) ||
+        !p256_scalar_mult_affine(&rx, &ry, &d, &x, &y)) return -1;
+    p256_to_be(shared, &rx);
+    return 0;
+}
+
 int crypto_p256_ecdsa_sha256_verify(
     const unsigned char public_key[CRYPTO_P256_UNCOMPRESSED_PUBLIC_KEY_SIZE],
     const unsigned char digest[32],

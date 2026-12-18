@@ -84,12 +84,7 @@ static const unsigned char *rfc8448_sig_algs_ptr(void) {
 		"\x05\x01\x06\x01\x02\x01\x04\x02\x05\x02\x06\x02\x02\x02";
 }
 
-static const unsigned char *tls13_x25519_key_share_prefix_ptr(void) {
-	return (const unsigned char *)"\x00\x0a\x00\x04\x00\x02\x00\x1d\x00\x33\x00\x26\x00\x24\x00\x1d\x00\x20";
-}
-
 #define RFC8448_SIG_ALGS_LEN 30u
-#define TLS13_X25519_KEY_SHARE_PREFIX_LEN 18u
 
 const unsigned char *tls13_build_client_hello(
 	const char *sni, size_t sni_len,
@@ -97,6 +92,15 @@ const unsigned char *tls13_build_client_hello(
 	const unsigned char *legacy_session_id, size_t legacy_session_id_len,
 	const unsigned char x25519_pub[32],
 	size_t *out_len
+) {
+	return tls13_build_client_hello_shares(sni, sni_len, random32, legacy_session_id,
+		legacy_session_id_len, x25519_pub, 0, out_len);
+}
+
+const unsigned char *tls13_build_client_hello_shares(
+	const char *sni, size_t sni_len, const unsigned char random32[32],
+	const unsigned char *legacy_session_id, size_t legacy_session_id_len,
+	const unsigned char x25519_pub[32], const unsigned char *p256_pub, size_t *out_len
 ) {
     unsigned char *out;
 
@@ -149,8 +153,24 @@ const unsigned char *tls13_build_client_hello(
 	out[sn_len_off + 0U] = (unsigned char)((pos - sn_start) >> 8);
 	out[sn_len_off + 1U] = (unsigned char)(pos - sn_start);
 
-	CH_BYTES(tls13_x25519_key_share_prefix_ptr(), TLS13_X25519_KEY_SHARE_PREFIX_LEN, "client hello key share prefix failed");
+	unsigned int group_bytes = p256_pub ? 4U : 2U;
+	unsigned int share_bytes = 4U + 32U + (p256_pub ? 4U + 65U : 0U);
+	CH_U16(TLS13_EXT_SUPPORTED_GROUPS, "supported groups failed");
+	CH_U16(group_bytes + 2U, "supported groups length failed");
+	CH_U16(group_bytes, "group list length failed");
+	CH_U16(TLS13_GROUP_X25519, "x25519 group failed");
+	if (p256_pub) CH_U16(TLS13_GROUP_SECP256R1, "secp256r1 group failed");
+	CH_U16(TLS13_EXT_KEY_SHARE, "key shares failed");
+	CH_U16(share_bytes + 2U, "key shares length failed");
+	CH_U16(share_bytes, "key share list length failed");
+	CH_U16(TLS13_GROUP_X25519, "x25519 key share failed");
+	CH_U16(32U, "x25519 length failed");
 	CH_BYTES(x25519_pub, 32U, "client hello key exchange failed");
+	if (p256_pub) {
+		CH_U16(TLS13_GROUP_SECP256R1, "secp256r1 key share failed");
+		CH_U16(65U, "secp256r1 length failed");
+		CH_BYTES(p256_pub, 65U, "secp256r1 public key failed");
+	}
 	CH_U16(TLS13_EXT_SUPPORTED_VERSIONS, "client hello supported versions extension type failed");
 	CH_U16(3, "client hello supported versions extension length failed");
 	CH_U8(2, "client hello supported versions list length failed");
