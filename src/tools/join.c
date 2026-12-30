@@ -3,688 +3,329 @@
 #include "tool_util.h"
 
 typedef struct {
+    const char *text;
+    size_t length;
+} Field;
+
+typedef struct {
     int source;
-    unsigned long long field_no;
-} JoinOutputField;
+    size_t index;
+} Selection;
 
 typedef struct {
-    unsigned long long left_field;
-    unsigned long long right_field;
-    char delimiter;
-    int ignore_case;
-    int print_unpaired_left;
-    int print_unpaired_right;
-    int only_unpaired_left;
-    int only_unpaired_right;
-    int use_output_list;
-    const char *empty_replacement;
-    ToolArray output_fields;
-} JoinOptions;
+    size_t key[2];
+    int unpaired[2], only_unpaired, ignore_case, check_order;
+    Field delimiter, empty;
+    ToolArray selections;
+} Options;
 
 typedef struct {
-    char *line;
-    char *key;
-} JoinRecord;
-
-static ToolOutputBuffer join_output;
-
-static int collect_lines_from_fd(int fd, ToolArray *records) {
-    ToolRecordReader reader;
     ToolByteBuffer line;
-    int result = 0;
+    ToolArray fields;
+    Field key;
+} Record;
 
-    tool_record_reader_init(&reader, fd, '\n');
-    tool_byte_buffer_init(&line);
-    for (;;) {
-        int has_line = 0;
-        JoinRecord *record;
-        if (tool_record_reader_next_buffer(&reader, &line, &has_line) != 0) {
-            result = -1;
-            break;
-        }
-        if (!has_line) break;
-        record = (JoinRecord *)tool_array_append(records);
-        if (record == 0) {
-            result = -1;
-            break;
-        }
-        record->line = (char *)rt_malloc(line.size + 1U);
-        if (record->line == 0) {
-            records->count -= 1U;
-            result = -1;
-            break;
-        }
-        memcpy(record->line, line.data, line.size + 1U);
-    }
-    tool_byte_buffer_free(&line);
-    return result;
+typedef struct {
+    ToolRecordReader reader;
+    const char *path;
+    int close_input;
+    Record rows[2];
+    Record *current;
+} Input;
+
+static Field field_at(const Record *row, size_t index) {
+    if (!row || index >= row->fields.count) return (Field){"", 0};
+    return ((const Field *)row->fields.data)[index];
 }
 
-static void print_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-i] [-a1|-a 1] [-a2|-a 2] [-v1|-v 1] [-v2|-v 2] [-1 FIELD] [-2 FIELD] [-j FIELD] [-t CHAR] [-e EMPTY] [-o LIST] file1 file2");
-}
-
-static size_t join_decode_codepoint(const char *text, size_t length, size_t start, unsigned int *codepoint_out) {
-    size_t index = start;
-
-    if (start >= length) {
-        if (codepoint_out != 0) {
-            *codepoint_out = 0U;
-        }
-        return 0U;
-    }
-
-    if (rt_utf8_decode(text, length, &index, codepoint_out) != 0 || index <= start) {
-        if (codepoint_out != 0) {
-            *codepoint_out = (unsigned char)text[start];
-        }
-        return 1U;
-    }
-
-    return index - start;
-}
-
-
-static int compare_keys(const char *left, const char *right, int ignore_case) {
-    size_t left_index = 0U;
-    size_t right_index = 0U;
-    size_t left_length = rt_strlen(left);
-    size_t right_length = rt_strlen(right);
-
-    while (left_index < left_length || right_index < right_length) {
-        unsigned int lhs = 0U;
-        unsigned int rhs = 0U;
-        size_t left_advance;
-        size_t right_advance;
-
-        if (left_index >= left_length) {
-            return -1;
-        }
-        if (right_index >= right_length) {
-            return 1;
-        }
-
-        left_advance = join_decode_codepoint(left, left_length, left_index, &lhs);
-        right_advance = join_decode_codepoint(right, right_length, right_index, &rhs);
-
-        if (ignore_case) {
-            lhs = rt_unicode_simple_fold(lhs);
-            rhs = rt_unicode_simple_fold(rhs);
-        }
-
-        if (lhs != rhs) {
-            return lhs < rhs ? -1 : 1;
-        }
-
-        left_index += left_advance;
-        right_index += right_advance;
-    }
-
-    return 0;
-}
-
-static int parse_delimiter(const char *text, char *delimiter_out) {
-    if (text[0] == '\0') {
-        return -1;
-    }
-    if (text[0] == '\\' && text[1] == 't' && text[2] == '\0') {
-        *delimiter_out = '\t';
-        return 0;
-    }
-    if (text[1] != '\0') {
-        return -1;
-    }
-    *delimiter_out = text[0];
-    return 0;
-}
-
-static int parse_join_source(const char *text, int *source_out) {
-    if (rt_strcmp(text, "1") == 0) {
-        *source_out = 1;
-        return 0;
-    }
-    if (rt_strcmp(text, "2") == 0) {
-        *source_out = 2;
-        return 0;
-    }
-
-    return -1;
-}
-
-static int extract_field(const char *line, unsigned long long field_no, char delimiter, char *out, size_t out_size) {
-    size_t i = 0;
-    size_t line_length = rt_strlen(line);
-    unsigned long long current_field = 1ULL;
-    size_t out_len = 0;
-
-    if (delimiter == '\0') {
-        while (line[i] != '\0') {
-            size_t advance = 0U;
-
-            while (line[i] != '\0' && tool_unicode_space_at(line, line_length, i, &advance)) {
-                i += advance;
-            }
-
-            if (line[i] == '\0') {
-                break;
-            }
-
-            if (current_field == field_no) {
-                while (line[i] != '\0' && !tool_unicode_space_at(line, line_length, i, &advance)) {
-                    if (out_len + advance < out_size) {
-                        size_t j;
-                        for (j = 0; j < advance; ++j) {
-                            out[out_len++] = line[i + j];
-                        }
-                    }
-                    i += advance;
-                }
-                out[out_len] = '\0';
-                return 0;
-            }
-
-            while (line[i] != '\0' && !tool_unicode_space_at(line, line_length, i, &advance)) {
-                i += advance;
-            }
-            current_field += 1ULL;
-        }
+static unsigned int folded(Field f, size_t *pos) {
+    unsigned int cp = (unsigned char)f.text[*pos];
+    if (cp < 128U) {
+        ++*pos;
     } else {
-        size_t start = 0;
-
-        while (1) {
-            if (current_field == field_no) {
-                while (line[start] != '\0' && line[start] != delimiter) {
-                    if (out_len + 1U < out_size) {
-                        out[out_len++] = line[start];
-                    }
-                    start += 1;
-                }
-                out[out_len] = '\0';
-                return 0;
-            }
-
-            while (line[start] != '\0' && line[start] != delimiter) {
-                start += 1;
-            }
-
-            if (line[start] == '\0') {
-                break;
-            }
-
-            start += 1;
-            current_field += 1ULL;
+        size_t start = *pos;
+        if (rt_utf8_decode(f.text, f.length, pos, &cp)) {
+            *pos = start + 1U;
+            return 0x110000U + (unsigned char)f.text[start];
         }
     }
-
-    out[0] = '\0';
-    return -1;
+    return rt_unicode_simple_fold(cp);
 }
 
-static int write_separator(char delimiter, int *first_out) {
-    if (*first_out) {
-        *first_out = 0;
-        return 0;
+static int compare(Field a, Field b, int ignore_case) {
+    if (!ignore_case) {
+        size_t n = a.length < b.length ? a.length : b.length;
+        int cmp = memcmp(a.text, b.text, n);
+        if (cmp) return cmp;
+        return (a.length > b.length) - (a.length < b.length);
     }
-
-    return tool_output_buffer_write_char(&join_output, delimiter == '\0' ? ' ' : delimiter);
+    size_t i = 0, j = 0;
+    while (i < a.length && j < b.length) {
+        unsigned int x = folded(a, &i), y = folded(b, &j);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    return (i < a.length) - (j < b.length);
 }
 
-static int emit_text_field(const char *text, size_t len, char delimiter, int *first_out) {
-    if (write_separator(delimiter, first_out) != 0) {
-        return -1;
-    }
-
-    return tool_output_buffer_write(&join_output, text, len);
-}
-
-static int emit_fields_except(const char *line, unsigned long long skip_field, char delimiter, int *first_out) {
-    size_t i = 0;
-    size_t line_length;
-    unsigned long long field_no = 1ULL;
-
-    if (line == 0) {
-        return 0;
-    }
-    line_length = rt_strlen(line);
-
-    if (delimiter == '\0') {
-        while (line[i] != '\0') {
-            size_t start;
-            size_t len = 0;
-            size_t advance = 0U;
-
-            while (line[i] != '\0' && tool_unicode_space_at(line, line_length, i, &advance)) {
-                i += advance;
-            }
-
-            if (line[i] == '\0') {
-                break;
-            }
-
-            start = i;
-            while (line[i] != '\0' && !tool_unicode_space_at(line, line_length, i, &advance)) {
-                i += advance;
-                len += advance;
-            }
-
-            if (field_no != skip_field) {
-                if (emit_text_field(line + start, len, delimiter, first_out) != 0) {
-                    return -1;
-                }
-            }
-
-            field_no += 1ULL;
-        }
-    } else {
-        size_t start = 0;
-
-        while (1) {
-            size_t len = 0;
-            while (line[start + len] != '\0' && line[start + len] != delimiter) {
-                len += 1;
-            }
-
-            if (field_no != skip_field) {
-                if (emit_text_field(line + start, len, delimiter, first_out) != 0) {
-                    return -1;
-                }
-            }
-
-            if (line[start + len] == '\0') {
-                break;
-            }
-
-            start += len + 1U;
-            field_no += 1ULL;
-        }
-    }
-
+static int add_field(Record *row, size_t start, size_t end) {
+    ToolArray *fields = &row->fields;
+    Field *field = fields->count < fields->capacity ? &((Field *)fields->data)[fields->count++] :
+                                                    tool_array_append(fields);
+    if (!field) return -1;
+    *field = (Field){(const char *)row->line.data + start, end - start};
     return 0;
 }
 
-static int parse_output_list(const char *text, JoinOptions *options) {
-    size_t index = 0;
-
-    options->output_fields.count = 0U;
-    while (text[index] != '\0') {
-        char token[32];
-        size_t token_len = 0;
-        JoinOutputField field;
-
-        while (text[index] == ',' || rt_is_space(text[index])) {
-            index += 1;
-        }
-
-        if (text[index] == '\0') {
-            break;
-        }
-
-        while (text[index] != '\0' && text[index] != ',' && !rt_is_space(text[index])) {
-            if (token_len + 1U >= sizeof(token)) {
-                return -1;
-            }
-            token[token_len++] = text[index++];
-        }
-        token[token_len] = '\0';
-
-        if (rt_strcmp(token, "0") == 0) {
-            field.source = 0;
-            field.field_no = 0ULL;
-        } else if ((token[0] == '1' || token[0] == '2') && token[1] == '.') {
-            field.source = token[0] - '0';
-            if (rt_parse_uint(token + 2, &field.field_no) != 0 || field.field_no == 0ULL) {
-                return -1;
-            }
+static int split(Record *row, Field delim) {
+    const char *s = (const char *)row->line.data;
+    size_t n = row->line.size, start = 0;
+    row->fields.count = 0;
+    for (size_t i = 0; i < n;) {
+        size_t step = 1;
+        int separator;
+        if (delim.length) {
+            separator = s[i] == delim.text[0] && delim.length <= n - i &&
+                        (delim.length == 1 || !memcmp(s + i, delim.text, delim.length));
+            if (separator) step = delim.length;
         } else {
-            return -1;
+            separator = (unsigned char)s[i] < 128U ? tool_ascii_is_space(s[i]) :
+                        tool_unicode_space_at(s, n, i, &step);
         }
-
-        {
-            JoinOutputField *stored = (JoinOutputField *)tool_array_append(&options->output_fields);
-            if (stored == 0) return -1;
-            *stored = field;
+        if (separator) {
+            if ((delim.length || start < i) && add_field(row, start, i)) return -1;
+            start = i + step;
         }
+        i += step;
     }
-
-    options->use_output_list = options->output_fields.count > 0U ? 1 : 0;
-    return options->use_output_list ? 0 : -1;
+    return delim.length || start < n ? add_field(row, start, n) : 0;
 }
 
-static int emit_optional_value(const char *text, int found, const JoinOptions *options, int *first_out) {
-    if (emit_text_field(found ? text : options->empty_replacement, found ? rt_strlen(text) : rt_strlen(options->empty_replacement), options->delimiter, first_out) != 0) {
+/* Keep the previous row valid for one lookahead. Return 1 for a repeated
+   key, 0 for a new key or EOF, and -1 on error. */
+static int advance(Input *in, const Options *opts, int side) {
+    Record *previous = in->current;
+    Record *next = previous == &in->rows[0] ? &in->rows[1] : &in->rows[0];
+    int present;
+    if (tool_record_reader_next_buffer(&in->reader, &next->line, &present) ||
+        (present && split(next, opts->delimiter))) {
+        tool_write_error("join", "cannot read ", in->path);
         return -1;
     }
-    return 0;
-}
-
-static int emit_selected_line(const char *left, const char *right, const JoinOptions *options) {
-    int first = 1;
-    size_t i;
-    size_t value_size = 1U;
-    char *value;
-
-    if (left != 0 && rt_strlen(left) + 1U > value_size) value_size = rt_strlen(left) + 1U;
-    if (right != 0 && rt_strlen(right) + 1U > value_size) value_size = rt_strlen(right) + 1U;
-    value = (char *)rt_malloc(value_size);
-    if (value == 0) return -1;
-
-    for (i = 0; i < options->output_fields.count; ++i) {
-        const JoinOutputField *field = (const JoinOutputField *)tool_array_get_const(&options->output_fields, i);
-        int found = 0;
-
-        if (field->source == 0) {
-            if (left != 0 && extract_field(left, options->left_field, options->delimiter, value, value_size) == 0) {
-                found = 1;
-            } else if (right != 0 && extract_field(right, options->right_field, options->delimiter, value, value_size) == 0) {
-                found = 1;
-            }
-        } else if (field->source == 1) {
-            if (left != 0 && extract_field(left, field->field_no, options->delimiter, value, value_size) == 0) {
-                found = 1;
-            }
-        } else if (field->source == 2) {
-            if (right != 0 && extract_field(right, field->field_no, options->delimiter, value, value_size) == 0) {
-                found = 1;
-            }
-        }
-
-        if (emit_optional_value(value, found, options, &first) != 0) {
-            rt_free(value);
-            return -1;
-        }
+    in->current = present ? next : 0;
+    if (!present) return 0;
+    next->key = field_at(next, opts->key[side]);
+    if (!previous) return 0;
+    int cmp = compare(previous->key, next->key, opts->ignore_case);
+    if (cmp > 0 && opts->check_order) {
+        tool_write_error("join", "input is not sorted: ", in->path);
+        return -1;
     }
-
-    rt_free(value);
-    return tool_output_buffer_write_char(&join_output, '\n');
+    return cmp == 0;
 }
 
-static int emit_default_line(const char *left, const char *right, const JoinOptions *options) {
-    size_t key_size = 1U;
-    char *key;
-    int first = 1;
-    int found = 0;
+static int emit_field(ToolOutputBuffer *out, const Options *opts, Field f, int separate) {
+    Field d = opts->delimiter;
+    if (!d.length) d = (Field){" ", 1};
+    if (separate && tool_output_buffer_write(out, d.text, d.length)) return -1;
+    if (!f.length) f = opts->empty;
+    return tool_output_buffer_write(out, f.text, f.length);
+}
 
-    if (left != 0 && rt_strlen(left) + 1U > key_size) key_size = rt_strlen(left) + 1U;
-    if (right != 0 && rt_strlen(right) + 1U > key_size) key_size = rt_strlen(right) + 1U;
-    key = (char *)rt_malloc(key_size);
-    if (key == 0) return -1;
-
-    if (left != 0 && extract_field(left, options->left_field, options->delimiter, key, key_size) == 0) {
-        found = 1;
-    } else if (right != 0 && extract_field(right, options->right_field, options->delimiter, key, key_size) == 0) {
-        found = 1;
+static int emit(ToolOutputBuffer *out, const Options *opts, const Record *left, const Record *right) {
+    Field key = left ? left->key : right->key;
+    if (opts->selections.count) {
+        const Selection *list = (const Selection *)opts->selections.data;
+        for (size_t i = 0; i < opts->selections.count; ++i) {
+            Field value = list[i].source == 0 ? key :
+                          field_at(list[i].source == 1 ? left : right, list[i].index);
+            if (emit_field(out, opts, value, i != 0)) return -1;
+        }
     } else {
-        key[0] = '\0';
+        if (emit_field(out, opts, key, 0)) return -1;
+        for (int side = 0; side < 2; ++side) {
+            const Record *row = side ? right : left;
+            if (!row) continue;
+            const Field *fields = (const Field *)row->fields.data;
+            for (size_t i = 0; i < row->fields.count; ++i)
+                if (i != opts->key[side] && emit_field(out, opts, fields[i], 1)) return -1;
+        }
     }
-
-    if (emit_optional_value(key, found, options, &first) != 0 ||
-        emit_fields_except(left, options->left_field, options->delimiter, &first) != 0 ||
-        emit_fields_except(right, options->right_field, options->delimiter, &first) != 0 ||
-        tool_output_buffer_write_char(&join_output, '\n') != 0) {
-        rt_free(key);
-        return -1;
-    }
-
-    rt_free(key);
-    return 0;
+    return tool_output_buffer_write_char(out, '\n');
 }
 
-static int emit_output_line(const char *left, const char *right, const JoinOptions *options) {
-    if (options->use_output_list) {
-        return emit_selected_line(left, right, options);
-    }
-
-    return emit_default_line(left, right, options);
+static void free_record(Record *row) {
+    tool_byte_buffer_free(&row->line);
+    tool_array_free(&row->fields);
 }
 
-static JoinRecord *join_record(ToolArray *records, size_t index) {
-    return (JoinRecord *)tool_array_get(records, index);
-}
+static int merge(Input inputs[2], const Options *opts, ToolOutputBuffer *out) {
+    Input *left = &inputs[0], *right = &inputs[1];
+    ToolArray replay;
+    tool_array_init(&replay, sizeof(Record));
+    int status = 1;
+    if (advance(left, opts, 0) < 0 || advance(right, opts, 1) < 0) goto done;
+    while (left->current || right->current) {
+        int cmp = !left->current ? 1 : !right->current ? -1 :
+                  compare(left->current->key, right->current->key, opts->ignore_case);
+        if (cmp) {
+            int side = cmp > 0;
+            if (opts->unpaired[side] && emit(out, opts, side ? 0 : left->current, side ? right->current : 0))
+                goto write_error;
+            if (advance(&inputs[side], opts, side) < 0) goto done;
+            continue;
+        }
 
-static void free_records(ToolArray *records) {
-    size_t i;
-    for (i = 0U; i < records->count; ++i) {
-        JoinRecord *record = join_record(records, i);
-        rt_free(record->line);
-        rt_free(record->key);
-    }
-    tool_array_free(records);
-}
-
-static int build_keys(ToolArray *records, unsigned long long field, char delimiter) {
-    size_t i;
-    for (i = 0U; i < records->count; ++i) {
-        JoinRecord *record = join_record(records, i);
-        size_t size = rt_strlen(record->line) + 1U;
-        record->key = (char *)rt_malloc(size);
-        if (record->key == 0) return -1;
-        if (extract_field(record->line, field, delimiter, record->key, size) != 0) record->key[0] = '\0';
-    }
-    return 0;
-}
-
-static int join_files(const char *left_path, const char *right_path, const JoinOptions *options) {
-    ToolArray left_records;
-    ToolArray right_records;
-    int left_fd;
-    int left_close;
-    int right_fd;
-    int right_close;
-    size_t left_index = 0U;
-    size_t right_index = 0U;
-    int result = -1;
-
-    tool_output_buffer_init(&join_output, 1);
-    tool_array_init(&left_records, sizeof(JoinRecord));
-    tool_array_init(&right_records, sizeof(JoinRecord));
-
-    if (tool_open_input(left_path, &left_fd, &left_close) != 0) {
-        tool_write_error("join", "cannot open ", left_path);
-        return -1;
-    }
-
-    if (collect_lines_from_fd(left_fd, &left_records) != 0) {
-        tool_close_input(left_fd, left_close);
-        tool_write_error("join", "read error on ", left_path);
-        goto cleanup;
-    }
-    tool_close_input(left_fd, left_close);
-
-    if (tool_open_input(right_path, &right_fd, &right_close) != 0) {
-        tool_write_error("join", "cannot open ", right_path);
-        goto cleanup;
-    }
-
-    if (collect_lines_from_fd(right_fd, &right_records) != 0) {
-        tool_close_input(right_fd, right_close);
-        tool_write_error("join", "read error on ", right_path);
-        goto cleanup;
-    }
-    tool_close_input(right_fd, right_close);
-
-    if (build_keys(&left_records, options->left_field, options->delimiter) != 0 ||
-        build_keys(&right_records, options->right_field, options->delimiter) != 0) goto cleanup;
-
-    while (left_index < left_records.count && right_index < right_records.count) {
-        int comparison = compare_keys(join_record(&left_records, left_index)->key, join_record(&right_records, right_index)->key, options->ignore_case);
-
-        if (comparison < 0) {
-            if (options->print_unpaired_left && emit_output_line(join_record(&left_records, left_index)->line, 0, options) != 0) {
-                goto cleanup;
-            }
-            left_index += 1U;
-        } else if (comparison > 0) {
-            if (options->print_unpaired_right && emit_output_line(0, join_record(&right_records, right_index)->line, options) != 0) {
-                goto cleanup;
-            }
-            right_index += 1U;
-        } else {
-            size_t left_start = left_index;
-            size_t right_start = right_index;
-            size_t left_end;
-            size_t right_end;
-
-            while (left_index < left_records.count && compare_keys(join_record(&left_records, left_start)->key, join_record(&left_records, left_index)->key, options->ignore_case) == 0) {
-                left_index += 1U;
-            }
-            while (right_index < right_records.count && compare_keys(join_record(&right_records, right_start)->key, join_record(&right_records, right_index)->key, options->ignore_case) == 0) {
-                right_index += 1U;
-            }
-            left_end = left_index;
-            right_end = right_index;
-
-            if (!options->only_unpaired_left && !options->only_unpaired_right) {
-                size_t left_group;
-                for (left_group = left_start; left_group < left_end; ++left_group) {
-                    size_t right_group;
-                    for (right_group = right_start; right_group < right_end; ++right_group) {
-                        if (emit_output_line(join_record(&left_records, left_group)->line, join_record(&right_records, right_group)->line, options) != 0) {
-                            goto cleanup;
-                        }
+        Record *first = left->current;
+        int more_left = advance(left, opts, 0), more_right;
+        if (more_left < 0) goto done;
+        size_t saved = 0;
+        do {
+            Record *match = right->current;
+            if (!opts->only_unpaired && emit(out, opts, first, match)) goto write_error;
+            more_right = advance(right, opts, 1);
+            if (more_right < 0) goto done;
+            /* Only a duplicate left key needs the right run again. Swap its
+               buffers into the cache so field pointers never need rebasing. */
+            if (more_left && !opts->only_unpaired) {
+                Record *slot = tool_array_get(&replay, saved);
+                if (!slot) {
+                    slot = tool_array_append(&replay);
+                    if (!slot) {
+                        tool_write_error("join", "out of memory", 0);
+                        goto done;
                     }
+                    tool_array_init(&slot->fields, sizeof(Field));
                 }
+                Record spare = *slot;
+                *slot = *match;
+                *match = spare;
+                ++saved;
             }
+        } while (more_right);
+        while (more_left) {
+            const Record *rows = (const Record *)replay.data;
+            for (size_t i = 0; i < saved; ++i)
+                if (emit(out, opts, left->current, &rows[i])) goto write_error;
+            more_left = advance(left, opts, 0);
+            if (more_left < 0) goto done;
         }
     }
+    if (tool_output_buffer_flush(out)) goto write_error;
+    status = 0;
+    goto done;
+write_error:
+    tool_write_error("join", "write error", 0);
+done:
+    for (size_t i = 0; i < replay.count; ++i) free_record(tool_array_get(&replay, i));
+    tool_array_free(&replay);
+    return status;
+}
 
-    while (left_index < left_records.count) {
-        if (options->print_unpaired_left && emit_output_line(join_record(&left_records, left_index)->line, 0, options) != 0) {
-            goto cleanup;
-        }
-        left_index += 1U;
+static int join_files(char **paths, const Options *opts) {
+    Input inputs[2];
+    ToolOutputBuffer out;
+    int opened = 0, status = 1;
+    if (tool_path_is_dash(paths[0]) && tool_path_is_dash(paths[1])) {
+        tool_write_error("join", "stdin specified twice", 0);
+        return 1;
     }
-
-    while (right_index < right_records.count) {
-        if (options->print_unpaired_right && emit_output_line(0, join_record(&right_records, right_index)->line, options) != 0) {
-            goto cleanup;
+    for (; opened < 2; ++opened) {
+        Input *in = &inputs[opened];
+        int fd;
+        in->path = paths[opened];
+        if (tool_open_input(in->path, &fd, &in->close_input)) {
+            tool_write_error("join", "cannot open ", in->path);
+            goto done;
         }
-        right_index += 1U;
+        tool_record_reader_init(&in->reader, fd, '\n');
+        in->current = 0;
+        for (int i = 0; i < 2; ++i) {
+            tool_byte_buffer_init(&in->rows[i].line);
+            tool_array_init(&in->rows[i].fields, sizeof(Field));
+        }
     }
+    tool_output_buffer_init(&out, 1);
+    status = merge(inputs, opts, &out);
+done:
+    for (int i = 0; i < opened; ++i) {
+        tool_close_input(inputs[i].reader.fd, inputs[i].close_input);
+        free_record(&inputs[i].rows[0]);
+        free_record(&inputs[i].rows[1]);
+    }
+    return status;
+}
 
-    result = tool_output_buffer_flush(&join_output);
-cleanup:
-    free_records(&left_records);
-    free_records(&right_records);
-    return result;
+static int parse_field(const char **cursor, size_t *index) {
+    const char *p = *cursor;
+    size_t n = 0;
+    while (*p >= '0' && *p <= '9') {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (n > ((size_t)-1 - digit) / 10U) return -1;
+        n = n * 10U + digit;
+    }
+    if (!n) return -1;
+    *cursor = p;
+    *index = n - 1U;
+    return 0;
+}
+
+static int parse_list(ToolArray *list, const char *p) {
+    size_t initial = list->count;
+    while (*p) {
+        if (*p == ',' || rt_is_space(*p)) { ++p; continue; }
+        Selection *field = tool_array_append(list);
+        if (!field) return -1;
+        field->source = *p++ - '0';
+        if (field->source != 0) {
+            if ((field->source != 1 && field->source != 2) || *p++ != '.' ||
+                parse_field(&p, &field->index)) return -1;
+        }
+        if (*p && *p != ',' && !rt_is_space(*p)) return -1;
+    }
+    return list->count == initial ? -1 : 0;
 }
 
 int main(int argc, char **argv) {
-    JoinOptions options;
-    int argi = 1;
-
-    options.left_field = 1ULL;
-    options.right_field = 1ULL;
-    options.delimiter = '\0';
-    options.ignore_case = 0;
-    options.print_unpaired_left = 0;
-    options.print_unpaired_right = 0;
-    options.only_unpaired_left = 0;
-    options.only_unpaired_right = 0;
-    options.use_output_list = 0;
-    options.empty_replacement = "";
-    tool_array_init(&options.output_fields, sizeof(JoinOutputField));
-
-    while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
-        if (rt_strcmp(argv[argi], "-i") == 0 || rt_strcmp(argv[argi], "--ignore-case") == 0) {
-            options.ignore_case = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-a1") == 0) {
-            options.print_unpaired_left = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-a2") == 0) {
-            options.print_unpaired_right = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-a") == 0) {
-            int source = 0;
-            if (argi + 1 >= argc || parse_join_source(argv[argi + 1], &source) != 0) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            if (source == 1) {
-                options.print_unpaired_left = 1;
-            } else {
-                options.print_unpaired_right = 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-v1") == 0) {
-            options.print_unpaired_left = 1;
-            options.only_unpaired_left = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-v2") == 0) {
-            options.print_unpaired_right = 1;
-            options.only_unpaired_right = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-v") == 0) {
-            int source = 0;
-            if (argi + 1 >= argc || parse_join_source(argv[argi + 1], &source) != 0) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            if (source == 1) {
-                options.print_unpaired_left = 1;
-                options.only_unpaired_left = 1;
-            } else {
-                options.print_unpaired_right = 1;
-                options.only_unpaired_right = 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-1") == 0) {
-            if (argi + 1 >= argc || tool_parse_uint_arg(argv[argi + 1], &options.left_field, "join", "field") != 0 || options.left_field == 0ULL) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-2") == 0) {
-            if (argi + 1 >= argc || tool_parse_uint_arg(argv[argi + 1], &options.right_field, "join", "field") != 0 || options.right_field == 0ULL) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-j") == 0) {
-            unsigned long long field = 0ULL;
-            if (argi + 1 >= argc || tool_parse_uint_arg(argv[argi + 1], &field, "join", "field") != 0 || field == 0ULL) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            options.left_field = field;
-            options.right_field = field;
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-t") == 0) {
-            if (argi + 1 >= argc || parse_delimiter(argv[argi + 1], &options.delimiter) != 0) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-e") == 0) {
-            if (argi + 1 >= argc) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            options.empty_replacement = argv[argi + 1];
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-o") == 0) {
-            if (argi + 1 >= argc || parse_output_list(argv[argi + 1], &options) != 0) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "--") == 0) {
-            argi += 1;
-            break;
-        } else {
-            print_usage(argv[0]);
-            return 1;
-        }
+    Options opts = {0};
+    int i = 1, status = 1;
+    opts.check_order = 1;
+    tool_array_init(&opts.selections, sizeof(Selection));
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        const char *arg = argv[i++];
+        if (!rt_strcmp(arg, "--")) break;
+        if (!rt_strcmp(arg, "--help")) { status = 0; goto usage; }
+        if (!rt_strcmp(arg, "-i") || !rt_strcmp(arg, "--ignore-case")) { opts.ignore_case = 1; continue; }
+        if (!rt_strcmp(arg, "--nocheck-order")) { opts.check_order = 0; continue; }
+        if (!arg[2] && i == argc) goto usage;
+        const char *value = arg[2] ? arg + 2 : argv[i++];
+        char flag = arg[1];
+        if (flag == 'a' || flag == 'v') {
+            if ((*value != '1' && *value != '2') || value[1]) goto usage;
+            opts.unpaired[*value - '1'] = 1;
+            if (flag == 'v') opts.only_unpaired = 1;
+        } else if (flag == '1' || flag == '2' || flag == 'j') {
+            size_t index;
+            if (parse_field(&value, &index) || *value) goto usage;
+            if (flag != '2') opts.key[0] = index;
+            if (flag != '1') opts.key[1] = index;
+        } else if (flag == 't') {
+            if (!rt_strcmp(value, "\\t")) value = "\t";
+            size_t n = rt_strlen(value), end = 0;
+            unsigned int cp;
+            if (n != 1 && (rt_utf8_decode(value, n, &end, &cp) || end != n)) goto usage;
+            opts.delimiter = (Field){value, n};
+        } else if (flag == 'e') {
+            opts.empty = (Field){value, rt_strlen(value)};
+        } else if (flag == 'o') {
+            if (parse_list(&opts.selections, value)) goto usage;
+        } else goto usage;
     }
-
-    if (argc - argi != 2) {
-        print_usage(argv[0]);
-        return 1;
-    }
-
-    {
-        int result = join_files(argv[argi], argv[argi + 1], &options) == 0 ? 0 : 1;
-        tool_array_free(&options.output_fields);
-        return result;
-    }
+    if (argc - i != 2) goto usage;
+    status = join_files(argv + i, &opts);
+    goto done;
+usage:
+    tool_write_usage("join", "[-i] [--nocheck-order] [-a N] [-v N] [-1 N] [-2 N] [-j N] [-t C] [-e STR] [-o LIST] FILE1 FILE2");
+done:
+    tool_array_free(&opts.selections);
+    return status;
 }

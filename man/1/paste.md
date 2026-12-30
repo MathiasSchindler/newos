@@ -12,7 +12,9 @@ paste [-sz] [-d DELIMS] [file ...]
 
 ## DESCRIPTION
 
-paste reads corresponding lines from multiple files and writes them joined by a delimiter. In serial mode (`-s`) lines from each file are joined into one output line instead.
+paste reads corresponding records from multiple files and writes them joined by a delimiter. Shorter files supply empty fields until all inputs are exhausted. In serial mode (`-s`), each nonempty file produces one output record. A final unterminated record is included and output records are always terminated.
+
+With no operands, paste reads standard input. Each `-` takes the next record from the same input stream, so `paste - -` pairs consecutive lines, leaving the last field empty for an odd number of lines.
 
 ## CURRENT CAPABILITIES
 
@@ -24,15 +26,14 @@ paste reads corresponding lines from multiple files and writes them joined by a 
 
 ## OPTIONS
 
-- `-s` — serial mode: concatenate all lines of each file into a single line before merging files
-- `-z` — use NUL as the line terminator instead of newline
-- `-d DELIMS` — delimiter string; characters are used cyclically to separate fields (default tab)
+- `-s`, `--serial` — concatenate records within each file, skipping empty files
+- `-z`, `--zero-terminated` — use NUL as the record terminator instead of newline
+- `-d DELIMS`, `--delimiters=DELIMS` — cycle through UTF-8 characters (default tab), restarting for each output record. The list must not be empty. `\0` omits a separator, not a NUL byte. Other escapes include `\t`, `\n`, `\r`, `\b`, `\f`, `\v` and `\\`.
 
 ## LIMITATIONS
 
-- the number of simultaneous input files is limited by available memory and the process file-descriptor limit
-- no support for multi-byte delimiter sequences (each character in DELIMS is a single-byte delimiter)
-- delimiter escape handling is intentionally smaller than GNU/BSD `paste`
+- parallel mode opens all named files before producing output and fails if any cannot be opened; the descriptor limit applies
+- serial mode opens one file at a time and continues after an open failure, returning nonzero status
 
 ## EXAMPLES
 
