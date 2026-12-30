@@ -7,15 +7,11 @@
 
 #include "awk/awk_impl.h"
 
-#define AWK_PROGRAM_CAPACITY (32U * 1024U)
-
 static void print_usage(const char *program_name) {
     rt_write_cstr(2, "Usage: ");
     rt_write_cstr(2, program_name);
     rt_write_line(2, " [-F SEP] [-v VAR=VALUE] [-f PROGRAM_FILE]... ['program'] [file ...]");
 }
-
-
 
 static int append_program_text(char *buffer, size_t *length, size_t capacity, const char *text) {
     size_t i = 0;
@@ -65,7 +61,7 @@ static int append_program_file(char *buffer, size_t *length, size_t capacity, co
         size_t offset = 0U;
 
         while (offset < (size_t)bytes_read) {
-            if (*length + 2U > capacity) {
+            if (chunk[offset] == '\0' || *length + 2U > capacity) {
                 tool_close_input(fd, should_close);
                 return -1;
             }
@@ -78,11 +74,24 @@ static int append_program_file(char *buffer, size_t *length, size_t capacity, co
     return bytes_read < 0 ? -1 : 0;
 }
 
+static int assign_option(AwkState *state, const char *name, const char *text) {
+    size_t capacity = rt_strlen(text) + 1U;
+    char *decoded = rt_malloc(capacity);
+    size_t length;
+    int result = -1;
+
+    if (!decoded) return -1;
+    if (tool_parse_escaped_string(text, decoded, capacity, &length) == 0 && rt_strlen(decoded) == length) {
+        AwkText value = {decoded, length};
+        result = awk_assign_variable(state, name, value, 1);
+    }
+    rt_free(decoded);
+    return result;
+}
+
 static int parse_v_assignment(const char *text, AwkState *state) {
     char name[AWK_MAX_TEXT];
-    char value[AWK_MAX_TEXT];
     size_t split = 0U;
-    size_t out = 0U;
 
     if (text == 0) {
         return -1;
@@ -103,20 +112,11 @@ static int parse_v_assignment(const char *text, AwkState *state) {
     }
     name[split] = '\0';
 
-    if (tool_parse_escaped_string(text + split + 1U, value, sizeof(value), &out) != 0) {
-        return -1;
-    }
-
-    (void)out;
-    return awk_assign_variable(state, name, value);
+    return assign_option(state, name, text + split + 1U);
 }
 
-int main(int argc, char **argv) {
+static int run_awk(int argc, char **argv, AwkState *state) {
     AwkProgram program;
-    AwkState state;
-    AwkRecord edge_record;
-    unsigned long long line_number = 0;
-    unsigned long long last_nf = 0;
     char program_text[AWK_PROGRAM_CAPACITY];
     size_t program_length = 0U;
     int argi = 1;
@@ -124,7 +124,6 @@ int main(int argc, char **argv) {
     int i;
     int exit_code = 0;
 
-    init_state(&state);
     program_text[0] = '\0';
 
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
@@ -139,10 +138,8 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (rt_strcmp(argv[argi], "-F") == 0 || (argv[argi][1] == 'F' && argv[argi][2] != '\0')) {
-            char fs_value[AWK_MAX_TEXT];
             value = (rt_strcmp(argv[argi], "-F") == 0) ? ((argi + 1 < argc) ? argv[argi + 1] : 0) : argv[argi] + 2;
-            if (value == 0 || tool_parse_escaped_string(value, fs_value, sizeof(fs_value), 0) != 0 ||
-                awk_assign_variable(&state, "FS", fs_value) != 0) {
+            if (value == 0 || assign_option(state, "FS", value) != 0) {
                 tool_write_error("awk", "invalid field separator", 0);
                 print_usage(argv[0]);
                 return 1;
@@ -152,7 +149,7 @@ int main(int argc, char **argv) {
         }
         if (rt_strcmp(argv[argi], "-v") == 0 || (argv[argi][1] == 'v' && argv[argi][2] != '\0')) {
             value = (rt_strcmp(argv[argi], "-v") == 0) ? ((argi + 1 < argc) ? argv[argi + 1] : 0) : argv[argi] + 2;
-            if (value == 0 || parse_v_assignment(value, &state) != 0) {
+            if (value == 0 || parse_v_assignment(value, state) != 0) {
                 tool_write_error("awk", "invalid -v assignment: ", value != 0 ? value : "");
                 print_usage(argv[0]);
                 return 1;
@@ -182,53 +179,46 @@ int main(int argc, char **argv) {
     }
 
     if (program_text[0] == '\0' || parse_program(program_text, &program) != 0) {
-        print_usage(argv[0]);
+        tool_write_error("awk", "invalid or unsupported program", 0);
         return 1;
     }
 
-    state.argc = (unsigned long long)(argc - argi + 1);
-    init_record(&edge_record, "", 0, &state);
-    if (execute_clauses(&program, AWK_CLAUSE_BEGIN, &edge_record, &state) != 0) {
-        return 1;
-    }
+    state->argc = (unsigned long long)(argc - argi + 1);
+    if (execute_clauses(&program, AWK_CLAUSE_BEGIN, state) != 0) return 1;
+    if (!program.reads_input) goto flush;
 
-    if (argi == argc) {
-        awk_set_filename(&state, "-");
-        if (awk_stream(0, &program, &state, &line_number, &last_nf) != 0) {
-            return 1;
+    i = argi;
+    do {
+        const char *path = i < argc ? argv[i] : "-";
+        int fd, should_close, result;
+        if (tool_open_input(path, &fd, &should_close) != 0) {
+            tool_write_error("awk", "cannot open ", path);
+            exit_code = 1;
+            continue;
         }
+        state->filename = path;
+        state->fnr = 0ULL;
+        result = awk_stream(fd, &program, state);
+        tool_close_input(fd, should_close);
+        if (result != 0) return 1;
+    } while (++i < argc);
+    if (execute_clauses(&program, AWK_CLAUSE_END, state) != 0) return 1;
+flush:
+    if (tool_output_buffer_flush(&state->output) != 0) {
+        tool_write_error("awk", "write error", 0);
+        return 1;
+    }
+    return exit_code;
+}
+
+int main(int argc, char **argv) {
+    AwkState state;
+    int exit_code = 1;
+    if (init_state(&state) != 0) {
+        tool_write_error("awk", "cannot initialize state", 0);
     } else {
-        for (i = argi; i < argc; ++i) {
-            int fd;
-            int should_close;
-
-            awk_set_filename(&state, argv[i]);
-            if (tool_open_input(argv[i], &fd, &should_close) != 0) {
-                rt_write_cstr(2, "awk: cannot open ");
-                rt_write_line(2, argv[i]);
-                exit_code = 1;
-                continue;
-            }
-
-            if (awk_stream(fd, &program, &state, &line_number, &last_nf) != 0) {
-                rt_write_cstr(2, "awk: read error on ");
-                rt_write_line(2, argv[i]);
-                exit_code = 1;
-            }
-
-            tool_close_input(fd, should_close);
-        }
+        exit_code = run_awk(argc, argv, &state);
     }
-
-    init_record(&edge_record, "", line_number, &state);
-    edge_record.nf = last_nf;
-    if (execute_clauses(&program, AWK_CLAUSE_END, &edge_record, &state) != 0) {
-        return 1;
-    }
-
-    if (awk_flush_output(&state) != 0) {
-        return 1;
-    }
-
+    free_state(&state);
     return exit_code;
 }

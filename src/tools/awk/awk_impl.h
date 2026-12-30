@@ -11,12 +11,11 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define AWK_LINE_CAPACITY 65536
+#define AWK_PROGRAM_CAPACITY (32U * 1024U)
 #define AWK_MAX_CLAUSES 16
 #define AWK_MAX_STATEMENTS 16
 #define AWK_MAX_EXPRESSIONS 16
 #define AWK_MAX_TEXT 1024
-#define AWK_MAX_FIELDS 256
 #define AWK_MAX_VARIABLES 64
 
 typedef enum {
@@ -57,7 +56,8 @@ typedef enum {
     AWK_EXPR_RS = 10,
     AWK_EXPR_ORS = 11,
     AWK_EXPR_VARIABLE = 12,
-    AWK_EXPR_ARGC = 13
+    AWK_EXPR_ARGC = 13,
+    AWK_EXPR_LAST_FIELD
 } AwkExprType;
 
 typedef enum {
@@ -66,27 +66,19 @@ typedef enum {
     AWK_STATEMENT_ASSIGN = 2
 } AwkStatementKind;
 
-typedef enum {
-    AWK_VARIABLE_NONE = 0,
-    AWK_VARIABLE_FS = 1,
-    AWK_VARIABLE_OFS = 2,
-    AWK_VARIABLE_RS = 3,
-    AWK_VARIABLE_ORS = 4,
-    AWK_VARIABLE_USER = 5
-} AwkVariableName;
-
 typedef struct {
     AwkExprType type;
-    unsigned long long number;
-    char text[AWK_MAX_TEXT];
+    union {
+        unsigned long long number;
+        const char *text;
+    };
 } AwkExpression;
 
 typedef struct {
     size_t expression_count;
     AwkExpression expressions[AWK_MAX_EXPRESSIONS];
     AwkStatementKind kind;
-    AwkVariableName variable;
-    char variable_name[AWK_MAX_TEXT];
+    const char *variable_name;
 } AwkStatement;
 
 typedef struct {
@@ -95,9 +87,7 @@ typedef struct {
     AwkCompareOp compare_op;
     unsigned long long compare_value;
     int match_negated;
-    int pattern_is_literal;
-    size_t pattern_length;
-    char pattern_text[AWK_MAX_TEXT];
+    ToolRegexPattern pattern;
     AwkExpression match_expression;
     size_t statement_count;
     AwkStatement statements[AWK_MAX_STATEMENTS];
@@ -106,32 +96,37 @@ typedef struct {
 typedef struct {
     size_t clause_count;
     AwkClause clauses[AWK_MAX_CLAUSES];
+    size_t strings_used;
+    char strings[AWK_PROGRAM_CAPACITY];
+    unsigned long long max_field;
+    int needs_nf;
+    int reads_input;
 } AwkProgram;
 
 typedef struct {
-    const char *line;
-    unsigned long long nr;
-    unsigned long long fnr;
-    unsigned long long nf;
-    const char *field_starts[AWK_MAX_FIELDS];
-    size_t field_lengths[AWK_MAX_FIELDS];
-} AwkRecord;
+    const char *data;
+    size_t length;
+} AwkText;
 
 typedef struct {
-    int in_use;
-    char name[AWK_MAX_TEXT];
-    char value[AWK_MAX_TEXT];
+    char *name;
+    ToolByteBuffer value;
+    int numeric;
 } AwkVariable;
 
 typedef struct {
-    char fs[AWK_MAX_TEXT];
-    char ofs[AWK_MAX_TEXT];
-    char rs[AWK_MAX_TEXT];
-    char ors[AWK_MAX_TEXT];
-    char filename[AWK_MAX_TEXT];
+    ToolByteBuffer fs, ofs, rs, ors;
+    ToolRegexPattern field_pattern;
+    const char *filename;
     unsigned long long argc;
-    unsigned long long fnr;
+    unsigned long long nr, fnr;
+    ToolByteBuffer line;
+    ToolArray fields;
+    AwkText last_field;
+    size_t nf;
+    ToolByteBuffer scratch;
     AwkVariable variables[AWK_MAX_VARIABLES];
+    size_t variable_count;
     ToolOutputBuffer output;
 } AwkState;
 
@@ -139,12 +134,10 @@ typedef struct {
 int parse_program(const char *program_text, AwkProgram *program);
 
 /* ── awk_exec.c ── */
-void init_state(AwkState *state);
-void init_record(AwkRecord *record, const char *line, unsigned long long nr, const AwkState *state);
-int execute_clauses(const AwkProgram *program, AwkClauseKind kind, const AwkRecord *record, AwkState *state);
-int awk_stream(int fd, const AwkProgram *program, AwkState *state, unsigned long long *line_number, unsigned long long *last_nf);
-int awk_assign_variable(AwkState *state, const char *name, const char *value);
-void awk_set_filename(AwkState *state, const char *filename);
-int awk_flush_output(AwkState *state);
+int init_state(AwkState *state);
+void free_state(AwkState *state);
+int execute_clauses(const AwkProgram *program, AwkClauseKind kind, AwkState *state);
+int awk_stream(int fd, const AwkProgram *program, AwkState *state);
+int awk_assign_variable(AwkState *state, const char *name, AwkText value, int numeric);
 
 #endif /* AWK_IMPL_H */

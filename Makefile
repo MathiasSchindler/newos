@@ -566,6 +566,8 @@ $(MACOS_BUILD_DIR)/taskclaimtest: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/sr
 
 $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_BUILD_DIR)/.obj/src/shared/tool_json_parser.lto.o: src/shared/tool_json_parser.h
 
+$(call macos_objects,$(MACOS_FREESTANDING_AWK_SOURCES)): src/tools/awk/awk_impl.h
+
 $(MACOS_BUILD_DIR)/toolsharedtest: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS)
 

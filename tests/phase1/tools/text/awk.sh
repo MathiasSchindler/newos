@@ -47,3 +47,75 @@ printf 'alpha--beta--gamma' > "$WORK_DIR/records.txt"
 "${TEST_BIN_DIR}/awk" -v RS='--' -v ORS='|' '{ print $0 }' "$WORK_DIR/records.txt" > "$WORK_DIR/records.out"
 records_out=$(cat "$WORK_DIR/records.out")
 assert_text_equals "$records_out" 'alpha|beta|gamma|' "awk RS/ORS handling failed"
+
+awk_bin="$TEST_BIN_DIR/awk"
+"$awk_bin" 'BEGIN {print "ready"}' "$WORK_DIR/does-not-exist" > "$WORK_DIR/begin.out"
+assert_file_contains "$WORK_DIR/begin.out" '^ready$' "BEGIN alone should not open input files"
+"$awk_bin" 'BEGIN {} /alpha/ {} END {}' "$WORK_DIR/input.txt" > "$WORK_DIR/empty.out"
+[ ! -s "$WORK_DIR/empty.out" ] || fail "empty actions should not imply print"
+"$awk_bin" '/beta/' "$WORK_DIR/input.txt" > "$WORK_DIR/default.out"
+assert_file_contains "$WORK_DIR/default.out" '^beta two three$' "missing action did not imply print"
+
+printf 'a b\nc:d:e' > "$WORK_DIR/change.txt"
+"$awk_bin" '{
+    print $1
+    FS = ":"
+    print $NF
+} END { print NR, FNR, NF, $1, $NF, $0 }' "$WORK_DIR/change.txt" > "$WORK_DIR/change.out"
+printf 'a\nb\nc\ne\n2 2 3 c e c:d:e\n' > "$WORK_DIR/change.expected"
+assert_files_equal "$WORK_DIR/change.expected" "$WORK_DIR/change.out" "record fields or END state were lost"
+printf 'end:last\n' | "$awk_bin" -F: '{ FS="," } END { print NF, $1, $NF }' > "$WORK_DIR/end.out"
+assert_file_contains "$WORK_DIR/end.out" '^2 end last$' "END must use the separator in effect when the record was read"
+
+for sep in '.' '|'; do
+    printf 'a%sb%s\n' "$sep" "$sep" | "$awk_bin" -F "$sep" '{print NF,$1,$2,$NF}' > "$WORK_DIR/literal.out"
+    assert_file_contains "$WORK_DIR/literal.out" '^3 a b $' "single-character FS must be literal"
+done
+printf 'abc\nabxxcd\n' | "$awk_bin" -F 'x*' '{print NF,$1,$2}' > "$WORK_DIR/regex.out"
+printf '1 abc \n2 ab cd\n' > "$WORK_DIR/regex.expected"
+assert_files_equal "$WORK_DIR/regex.expected" "$WORK_DIR/regex.out" "empty separator matches discarded record bytes"
+printf 'first\nx::y\nx||z\n' | "$awk_bin" 'NR == 1 { FS=":+" }
+    NR == 2 { print $2; FS="[|]+" }
+    NR == 3 { print $2 }' > "$WORK_DIR/change_regex.out"
+printf 'y\nz\n' > "$WORK_DIR/change_regex.expected"
+assert_files_equal "$WORK_DIR/change_regex.expected" "$WORK_DIR/change_regex.out" "FS retained a stale regex"
+
+printf 'one\ntwo\n' | "$awk_bin" 'NR == 1 {NR=20; FNR=10} END {print NR,FNR}' > "$WORK_DIR/counters.out"
+assert_file_contains "$WORK_DIR/counters.out" '^21 11$' "counter assignments did not update subsequent records"
+
+printf '%0256d' 0 | tr 0 , > "$WORK_DIR/fields.txt"
+printf 'last\n' >> "$WORK_DIR/fields.txt"
+"$awk_bin" -F, '{print NF,$257,$NF}' "$WORK_DIR/fields.txt" > "$WORK_DIR/fields.out"
+assert_file_contains "$WORK_DIR/fields.out" '^257 last last$' "fields after 256 were inaccessible"
+
+printf '%065535d\n%0131073d' 0 0 > "$WORK_DIR/long.txt"
+"$awk_bin" '{print}' "$WORK_DIR/long.txt" > "$WORK_DIR/long.out"
+cat "$WORK_DIR/long.txt" > "$WORK_DIR/long.expected"
+printf '\n' >> "$WORK_DIR/long.expected"
+assert_files_equal "$WORK_DIR/long.expected" "$WORK_DIR/long.out" "terminated or final records were truncated"
+printf '%065535d--next--' 0 > "$WORK_DIR/boundary.txt"
+"$awk_bin" -v RS=-- '{print $0}' "$WORK_DIR/boundary.txt" > "$WORK_DIR/boundary.out"
+printf '%065535d\nnext\n' 0 > "$WORK_DIR/boundary.expected"
+assert_files_equal "$WORK_DIR/boundary.expected" "$WORK_DIR/boundary.out" "record separator spanning reads was lost"
+
+printf '%04096dtail rest\nnext row\n' 0 > "$WORK_DIR/assign.txt"
+"$awk_bin" '$1 ~ /tail$/ { x=$1 } END { printf "%s\n",x }' "$WORK_DIR/assign.txt" > "$WORK_DIR/assign.out"
+printf '%04096dtail\n' 0 > "$WORK_DIR/assign.expected"
+assert_files_equal "$WORK_DIR/assign.expected" "$WORK_DIR/assign.out" "long field regex, assignment or printf truncated text"
+
+printf '%s\n' '-9223372036854775808' '42.5' | "$awk_bin" 'BEGIN { printf "%c %c %05d\n",65,"65",-42.5 }
+    { printf "%d\n",$1 }' > "$WORK_DIR/numbers.out"
+printf 'A 6 -0042\n-9223372036854775808\n42\n' > "$WORK_DIR/numbers.expected"
+assert_files_equal "$WORK_DIR/numbers.expected" "$WORK_DIR/numbers.out" "awk printf conversions were incorrect"
+
+for invalid in '{print $1,}' 'BEGIN {printf "%d"}' 'BEGIN {printf "%q",1}' 'BEGIN {printf "%2147483648s","x"}' \
+    'BEGIN {printf "%.2147483648d",1}' 'BEGIN {printf "%d","9223372036854775808"}'; do
+    if "$awk_bin" "$invalid" < /dev/null > /dev/null 2> "$WORK_DIR/error"; then
+        fail "awk accepted invalid statement: $invalid"
+    fi
+    assert_file_contains "$WORK_DIR/error" '^awk:' "awk failed without a diagnostic"
+done
+if "$awk_bin" '{print}' < "$WORK_DIR/long.txt" 1<&0 2> "$WORK_DIR/error"; then
+    fail "awk did not signal an output failure"
+fi
+assert_file_contains "$WORK_DIR/error" 'write error' "awk misreported an output error"

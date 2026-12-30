@@ -321,6 +321,17 @@ int tool_path_base_is_dot_or_dotdot(const char *path);
 int tool_build_sibling_program_path(const char *argv0, const char *program_name, char *buffer, size_t buffer_size);
 void tool_resolve_host_program_path(char **argv_exec, char *buffer, size_t buffer_size);
 int tool_wildcard_match(const char *pattern, const char *text);
+typedef struct {
+    const char *pattern;
+    size_t length;
+    int literal;
+    int simple_dot;
+} ToolRegexPattern;
+
+/* The pattern bytes must remain unchanged for the lifetime of the prepared search. */
+int tool_regex_prepare(ToolRegexPattern *prepared, const char *pattern);
+/* Returns 1 for a match, 0 for no match, or -1 on error or work limit exhaustion. */
+int tool_regex_search_prepared(const ToolRegexPattern *prepared, const char *text, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_search(const char *pattern, const char *text, int ignore_case, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_replace(const char *pattern, const char *replacement, const char *input, int ignore_case, int global, char *output, size_t output_size, int *changed_out);
 int tool_regex_search_ex(const char *pattern, const char *text, int ignore_case, int extended, size_t search_start, size_t *start_out, size_t *end_out);

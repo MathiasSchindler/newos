@@ -1243,7 +1243,17 @@ static int tool_regex_match_expression(const char *pattern,
     return 0;
 }
 
-static int tool_regex_search_internal(const char *pattern,
+int tool_regex_prepare(ToolRegexPattern *prepared, const char *pattern) {
+    if (prepared == 0 || pattern == 0) return -1;
+    prepared->length = rt_strlen(pattern);
+    if (prepared->length > TOOL_REGEX_MAX_PATTERN_BYTES || !tool_regex_nesting_within_limit(pattern)) return -1;
+    prepared->pattern = pattern;
+    prepared->literal = tool_regex_is_plain_literal(pattern);
+    prepared->simple_dot = !prepared->literal && tool_regex_is_simple_dot_pattern(pattern);
+    return 0;
+}
+
+static int tool_regex_match_prepared(const ToolRegexPattern *prepared,
                                       const char *text,
                                       int ignore_case,
                                       size_t search_start,
@@ -1251,19 +1261,15 @@ static int tool_regex_search_internal(const char *pattern,
                                       size_t *end_out,
                                       ToolRegexCaptures *captures_out) {
     size_t pos = search_start;
-    size_t pattern_end;
+    const char *pattern = prepared->pattern;
+    size_t pattern_end = prepared->length;
     unsigned long long work_remaining = TOOL_REGEX_MAX_WORK;
 
-    if (pattern == 0 || text == 0 || start_out == 0 || end_out == 0) {
-        return 0;
-    }
-    pattern_end = rt_strlen(pattern);
-    if (pattern_end > TOOL_REGEX_MAX_PATTERN_BYTES) return 0;
-    if (!tool_regex_nesting_within_limit(pattern)) return 0;
-    if (tool_regex_is_plain_literal(pattern)) {
+    if (text == 0 || start_out == 0 || end_out == 0) return -1;
+    if (prepared->literal) {
         return tool_regex_search_literal(pattern, pattern_end, text, search_start, ignore_case, start_out, end_out, captures_out);
     }
-    if (tool_regex_is_simple_dot_pattern(pattern)) {
+    if (prepared->simple_dot) {
         return tool_regex_search_simple_dot(pattern, text, search_start, ignore_case, start_out, end_out, captures_out);
     }
 
@@ -1284,6 +1290,7 @@ static int tool_regex_search_internal(const char *pattern,
             return 1;
         }
 
+        if (work_remaining == 0ULL) return -1;
         if (text[pos] == '\0') {
             break;
         }
@@ -1296,6 +1303,20 @@ static int tool_regex_search_internal(const char *pattern,
     }
 
     return 0;
+}
+
+int tool_regex_search_prepared(const ToolRegexPattern *prepared, const char *text, size_t search_start,
+                               size_t *start_out, size_t *end_out) {
+    if (prepared == 0 || prepared->pattern == 0) return -1;
+    return tool_regex_match_prepared(prepared, text, 0, search_start, start_out, end_out, 0);
+}
+
+static int tool_regex_search_internal(const char *pattern, const char *text, int ignore_case,
+                                      size_t search_start, size_t *start_out, size_t *end_out,
+                                      ToolRegexCaptures *captures_out) {
+    ToolRegexPattern prepared;
+    if (tool_regex_prepare(&prepared, pattern) != 0) return 0;
+    return tool_regex_match_prepared(&prepared, text, ignore_case, search_start, start_out, end_out, captures_out) > 0;
 }
 
 static int tool_regex_normalize_bre(const char *pattern, ToolByteBuffer *normalized) {
