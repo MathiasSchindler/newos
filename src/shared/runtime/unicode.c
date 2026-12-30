@@ -424,6 +424,17 @@ static int rt_text_ansi_escape_end(const char *text, size_t text_length, size_t 
     return 1;
 }
 
+int rt_text_next_cluster(const char *text, size_t length, size_t start, unsigned int ambiguous_width, RtGraphemeCluster *cluster) {
+    int incomplete;
+    if (!text || !cluster || start >= length) return -1;
+    if (text[start] != '\033') return rt_grapheme_next_width(text, length, start, ambiguous_width, cluster);
+    cluster->start = start;
+    cluster->first_codepoint = '\033';
+    cluster->display_width = 0;
+    rt_text_ansi_escape_end(text, length, start, &cluster->end, &incomplete);
+    return 0;
+}
+
 int rt_text_next_segment_width(const char *text, size_t text_length, size_t start, unsigned int ambiguous_width, RtTextSegment *segment_out) {
     size_t end = start;
     int incomplete = 0;

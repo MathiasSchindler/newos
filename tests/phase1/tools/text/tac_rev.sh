@@ -53,6 +53,22 @@ awk 'BEGIN { for (i = 0; i < 5000; ++i) printf "a"; printf "Z\n"; }' > "$WORK_DI
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/long_rev.txt" > "$WORK_DIR/long_rev.out"
 assert_file_contains "$WORK_DIR/long_rev.out" '^Zaaaaaaaaaa' "rev did not handle records longer than the old 4096-byte buffer"
 
+rev="$TEST_BIN_DIR/rev"
+printf 'A\033]0;title\033\\B\nC\033]8;;url\007D\n\nlast' | "$rev" > "$WORK_DIR/control.out"
+printf 'B\033]0;title\033\\A\nD\033]8;;url\007C\n\ntsal' > "$WORK_DIR/control.expected"
+assert_files_equal "$WORK_DIR/control.expected" "$WORK_DIR/control.out" "rev split an OSC sequence or added a final newline"
+printf 'a\000b\nc\377d\n' | "$rev" > "$WORK_DIR/bytes.out"
+printf 'b\000a\nd\377c\n' > "$WORK_DIR/bytes.expected"
+assert_files_equal "$WORK_DIR/bytes.expected" "$WORK_DIR/bytes.out" "rev dropped embedded NUL or invalid UTF-8"
+printf '%016383dAe\314\201%070000dZ' 0 0 | "$rev" > "$WORK_DIR/big.out"
+printf 'Z%070000de\314\201A%016383d' 0 0 > "$WORK_DIR/big.expected"
+assert_files_equal "$WORK_DIR/big.expected" "$WORK_DIR/big.out" "rev lost a long unterminated record or combining mark"
+printf 'A\r\nB\000\000C' | "$rev" -0 > "$WORK_DIR/crlf.out"
+printf 'B\r\nA\000\000C' > "$WORK_DIR/crlf.expected"
+assert_files_equal "$WORK_DIR/crlf.expected" "$WORK_DIR/crlf.out" "rev -0 split CRLF or lost an empty record"
+if "$rev" < "$WORK_DIR/long_rev.txt" 1<&0 2> "$WORK_DIR/write.err"; then fail "rev ignored write failure"; fi
+assert_file_contains "$WORK_DIR/write.err" 'write error' "rev misreported write failure"
+
 printf 'red::green::blue' | "${TEST_BIN_DIR}/tac" -s '::' > "$WORK_DIR/tac_sep.out"
 tac_sep_out=$(tr -d '\r\n' < "$WORK_DIR/tac_sep.out")
 assert_text_equals "$tac_sep_out" 'blue::green::red' "tac -s did not reverse custom-delimited records"

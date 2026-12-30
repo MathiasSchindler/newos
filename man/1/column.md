@@ -12,7 +12,11 @@ column [-t] [-x] [-s SEP] [-o OUTSEP] [-c WIDTH] [file ...]
 
 ## DESCRIPTION
 
-column reads lines from files or standard input and arranges them into a table. In the default mode it packs items into columns to fit the terminal width. In table mode (`-t`) each input field is aligned into its own column.
+`column` reads files or standard input. Without `-t`, it packs tokens
+across rows to fit the available width, using the widest token as the cell
+width. With `-t`, each input line remains a separate table row and each
+column is sized independently. Scripts that relied on the former implicit
+table layout should use `-t`.
 
 ## CURRENT CAPABILITIES
 
@@ -26,15 +30,27 @@ column reads lines from files or standard input and arranges them into a table. 
 ## OPTIONS
 
 - `-t` — table mode: parse each line as delimited fields and align them into columns
-- `-x` — fill columns before filling rows (column-major order)
-- `-s SEP` — use the characters in SEP as input field separators (default: whitespace)
+- `-x` — fill down columns before moving right. With `-t`, transpose
+  the input table, retaining gaps for missing cells.
+- `-s SEP` — use the UTF-8 characters in SEP as input field separators,
+  retaining empty fields. The default splits on runs of whitespace.
 - `-o OUTSEP` — use OUTSEP as the output separator between columns (default: two spaces)
-- `-c WIDTH` — use WIDTH as the target output width (default: terminal width or 80)
+- `-c WIDTH` — limit output to WIDTH display columns. Packed output defaults
+  to the terminal width or 80. Tables have no width limit unless `-c` is
+  given. Clipping respects grapheme boundaries and output separator width.
+
+`-s`, `-o` and `-c` accept attached or separate arguments. Separators
+accept common escapes such as `\t`. `--` ends option processing.
+
+## EXIT STATUS
+
+Zero on success, one on invalid options, NUL input, allocation or I/O errors.
 
 ## LIMITATIONS
 
 - no support for right-alignment or per-column width overrides
 - no `-J` (JSON output) or `-R` (right-align) flags found in util-linux column
+- input is retained in memory to calculate the layout
 - display width uses compact Unicode tables, not locale data; East Asian Ambiguous characters default to width 1 and use width 2 when `NEWOS_AMBIGUOUS_WIDTH=2`
 
 ## EXAMPLES

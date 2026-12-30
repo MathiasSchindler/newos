@@ -134,15 +134,15 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
             }
         }
 
-        while (reader->chunk_pos < reader->chunk_len) {
-            char ch = reader->chunk[reader->chunk_pos++];
-
-            if (ch == reader->delimiter) {
-                if (tool_byte_buffer_terminate(record) != 0) return -1;
-                *has_record_out = 1;
-                return 0;
-            }
-            if (tool_byte_buffer_append_char(record, ch) != 0) return -1;
+        long start = reader->chunk_pos;
+        while (reader->chunk_pos < reader->chunk_len && reader->chunk[reader->chunk_pos] != reader->delimiter)
+            ++reader->chunk_pos;
+        if (tool_byte_buffer_append(record, reader->chunk + start, (size_t)(reader->chunk_pos - start))) return -1;
+        if (reader->chunk_pos < reader->chunk_len) {
+            ++reader->chunk_pos;
+            if (tool_byte_buffer_terminate(record) != 0) return -1;
+            *has_record_out = 1;
+            return 0;
         }
     }
 

@@ -71,15 +71,48 @@ tail
 EOF
 assert_files_equal "$WORK_DIR/advanced.expected" "$WORK_DIR/advanced.txt" "ed advanced editing commands did not write expected content"
 
-i=0
-: > "$WORK_DIR/large.txt"
-while [ "$i" -lt 4200 ]; do
-	printf 'line-%s\n' "$i" >> "$WORK_DIR/large.txt"
-	i=$((i + 1))
-done
+awk 'BEGIN { for (i=0; i<4200; ++i) printf "line-%d\n", i }' > "$WORK_DIR/large.txt"
 printf '$p\nq\n' | "${TEST_BIN_DIR}/ed" "$WORK_DIR/large.txt" > "$WORK_DIR/large.out"
 assert_file_contains "$WORK_DIR/large.out" '^line-4199$' "ed retained the old fixed document line limit"
 
 awk 'BEGIN { for (i = 0; i < 800; ++i) printf "x"; printf "\n"; }' > "$WORK_DIR/long.txt"
 printf '$p\nq\n' | "${TEST_BIN_DIR}/ed" "$WORK_DIR/long.txt" > "$WORK_DIR/long.out"
 [ "$(wc -c < "$WORK_DIR/long.out")" -eq 801 ] || fail "ed truncated a long document line"
+
+ed="$TEST_BIN_DIR/ed"
+cd "$WORK_DIR"
+printf '0a\nzero\n.\n1p\n+2p\n.-1p\n2,3w part\nu\n%%p\nq\n' | "$ed" -s input.txt > range.out
+printf 'one\nTWO\n' > part.expected
+assert_files_equal part.expected part "ed ignored the write range"
+printf 'zero\nTWO\none\none\nTWO\nthree\nfour\n' > range.expected
+assert_files_equal range.expected range.out "ed relative addresses, zero append, undo or % range"
+
+printf 'one\ntwo\nthree\nfour\n' > source
+printf 'g/^t/d\ng/^o/p\nu\n%%p\nu\n%%p\nQ\n' | "$ed" source > global.out
+printf 'one\none\ntwo\nthree\nfour\none\nfour\n' > global.expected
+assert_files_equal global.expected global.out "global printing clobbered undo or global delete skipped a line"
+printf '1,$s/$/!/g\n1s/^/start-/g\n1p\nQ\n' | "$ed" source > anchor.out
+assert_file_contains anchor.out '^start-one!$' "zero-width replacement duplicated input"
+printf '1s/one/first\\nlast/\n.p\nQ\n' | "$ed" source > multi.out
+assert_text_equals "$(cat multi.out)" last "current address after multiline substitution"
+printf 'a\n%070000d\n.\ns/0/ab/g\nw expanded\nq\n' 0 | "$ed" -s
+assert_text_equals "$(wc -c < expanded | tr -d ' ')" 140001 "ed long insert or growing substitution"
+printf '1d\nq\nw saved\nq\n' | "$ed" -s source > quit.out 2> quit.err
+assert_file_contains quit.err '^?$' "ed did not warn about unsaved edits"
+printf 'two\nthree\nfour\n' > saved.expected
+assert_files_equal saved.expected saved "first q discarded unsaved edits"
+printf '1d\nq\nq\n' | "$ed" source > quit.out 2> quit.err
+assert_text_equals "$(cat quit.err)" '?' "a second q should confirm discard"
+printf '1d\nQ\n' | "$ed" source > quit.out 2> quit.err
+[ ! -s quit.err ] || fail "Q should discard without warning"
+if printf '1d\ns/[/x/\nu\n%%p\nq\n' | "$ed" source > bad.out 2> bad.err; then
+    fail "ed ignored a malformed regex"
+fi
+assert_files_equal source bad.out "failed substitution destroyed previous undo"
+if printf '18446744073709551617d\n%%p\nQ\n' | "$ed" source > bad.out 2> bad.err; then
+    fail "ed wrapped an oversized address"
+fi
+assert_files_equal source bad.out "invalid address changed the document"
+if printf '1c\nunfinished\n' | "$ed" source > bad.out 2> bad.err; then fail "ed accepted incomplete change"; fi
+printf 'a\000b\n' > binary
+if "$ed" binary </dev/null > bad.out 2> bad.err; then fail "ed silently truncated binary input"; fi

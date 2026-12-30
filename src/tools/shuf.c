@@ -1,408 +1,285 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include <limits.h>
 
-static unsigned long long shuf_rng_state = 1ULL;
-static int shuf_random_source_fd = -1;
-static ToolArray shuf_items;
+typedef unsigned long long Count;
+typedef struct { const char *data; size_t size; } Item;
+typedef struct {
+    int fd, cycle;
+    size_t pos, length;
+    unsigned char data[4096];
+} Random;
 
-static void print_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE] [file]");
-    tool_write_usage(program_name, "-e [-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE] arg ...");
-    tool_write_usage(program_name, "-i LO-HI [-n COUNT] [-r] [-o FILE] [--random-source=FILE]");
-}
+typedef struct { Count key, value; } Swap;
+typedef struct {
+    Count *dense;
+    Swap *sparse;
+    size_t mask;
+} Range;
 
-static void seed_rng(void) {
-    if (shuf_random_source_fd >= 0) {
-        shuf_rng_state = 1ULL;
-        return;
-    }
-
-    unsigned long long seed = (unsigned long long)platform_get_epoch_time();
-    unsigned long long addr = (unsigned long long)(size_t)&seed;
-
-    shuf_rng_state = seed ^ (addr << 1U) ^ 0x9e3779b97f4a7c15ULL;
-    if (shuf_rng_state == 0ULL) {
-        shuf_rng_state = 1ULL;
-    }
-}
-
-static unsigned long long next_random(void) {
-    if (shuf_random_source_fd >= 0) {
-        unsigned char bytes[8];
-        size_t used = 0U;
-        unsigned long long value = 0ULL;
-
-        while (used < sizeof(bytes)) {
-            long bytes_read = platform_read(shuf_random_source_fd, bytes + used, sizeof(bytes) - used);
-            if (bytes_read < 0) {
-                break;
-            }
-            if (bytes_read == 0) {
-                if (platform_seek(shuf_random_source_fd, 0, PLATFORM_SEEK_SET) < 0) {
-                    break;
-                }
-                continue;
-            }
-            used += (size_t)bytes_read;
-        }
-
-        if (used == sizeof(bytes)) {
-            size_t i;
-            for (i = 0U; i < sizeof(bytes); ++i) {
-                value = (value << 8U) | (unsigned long long)bytes[i];
-            }
-            if (value != 0ULL) {
-                return value;
-            }
-        }
-    }
-
-    shuf_rng_state = shuf_rng_state * 6364136223846793005ULL + 1ULL;
-    return shuf_rng_state;
-}
-
-
-static int parse_signed_value(const char *text, long long *value_out) {
-    long long sign = 1;
-    unsigned long long value = 0ULL;
-    int saw_digit = 0;
-
-    if (text == 0 || text[0] == '\0') {
-        return -1;
-    }
-
-    if (*text == '-') {
-        sign = -1;
-        text += 1;
-    } else if (*text == '+') {
-        text += 1;
-    }
-
-    while (*text >= '0' && *text <= '9') {
-        saw_digit = 1;
-        value = value * 10ULL + (unsigned long long)(*text - '0');
-        text += 1;
-    }
-
-    if (!saw_digit || *text != '\0') {
-        return -1;
-    }
-
-    *value_out = (long long)value * sign;
+static int endpoint(const char **p, long long *result) {
+    int negative = **p == '-';
+    if (negative || **p == '+') ++*p;
+    if (!tool_ascii_is_digit(**p)) return -1;
+    Count n = 0, max = (Count)LLONG_MAX + negative;
+    do {
+        unsigned int digit = (unsigned int)(*(*p)++ - '0');
+        if (n > (max - digit) / 10U) return -1;
+        n = n * 10U + digit;
+    } while (tool_ascii_is_digit(**p));
+    *result = negative ? (n == max ? LLONG_MIN : -(long long)n) : (long long)n;
     return 0;
 }
 
-static int parse_range_arg(const char *text, long long *low_out, long long *high_out) {
-    const char *dash = text + 1;
-    char left[32];
-    char right[32];
-    size_t left_len;
-    size_t right_len = 0;
-
-    while (*dash != '\0' && *dash != '-') {
-        dash += 1;
+static int refill(Random *r) {
+    r->pos = 0;
+    if (r->cycle) return 0;
+    if (r->fd < 0) {
+        r->length = sizeof(r->data);
+        return platform_random_bytes(r->data, r->length);
     }
-
-    if (*dash != '-') {
-        return -1;
+    long bytes = platform_read(r->fd, r->data, sizeof(r->data));
+    if (bytes == 0 && r->length) {
+        /* Preserve the project's repeating-file convention, but never spin
+           on an empty file or silently switch to a different source. */
+        long long offset = platform_seek(r->fd, 0, PLATFORM_SEEK_CUR);
+        if (offset < 0 || platform_seek(r->fd, 0, PLATFORM_SEEK_SET) < 0) return -1;
+        if ((Count)offset == r->length) {
+            r->cycle = 1;
+            return 0;
+        }
+        bytes = platform_read(r->fd, r->data, sizeof(r->data));
     }
-
-    left_len = (size_t)(dash - text);
-    if (left_len == 0U || left_len + 1U > sizeof(left)) {
-        return -1;
-    }
-    memcpy(left, text, left_len);
-    left[left_len] = '\0';
-
-    dash += 1;
-    while (dash[right_len] != '\0' && right_len + 1U < sizeof(right)) {
-        right[right_len] = dash[right_len];
-        right_len += 1U;
-    }
-    right[right_len] = '\0';
-
-    if (parse_signed_value(left, low_out) != 0 || parse_signed_value(right, high_out) != 0 || *low_out > *high_out) {
-        return -1;
-    }
-
+    if (bytes <= 0) return -1;
+    r->length = (size_t)bytes;
     return 0;
 }
 
-static int shuf_add_item(size_t *count, const char *text) {
-    size_t len = rt_strlen(text);
-    char **slot = (char **)tool_array_append(&shuf_items);
-
-    if (slot == 0) return -1;
-    *slot = (char *)rt_malloc(len + 1U);
-    if (*slot == 0) {
-        shuf_items.count -= 1U;
-        return -1;
+static int choose(Random *r, Count bound, Count *index) {
+    if (bound == 1) { *index = 0; return 0; }
+    /* Discard the short final bucket. A zero bound denotes all 2^64 values. */
+    Count ceiling = bound ? ULLONG_MAX - ((0ULL - bound) % bound) : ULLONG_MAX;
+    for (unsigned int attempt = 0; attempt < 128U; ++attempt) {
+        Count v = 0;
+        for (unsigned int i = 0; i < 8U; ++i) {
+            if (r->pos == r->length && refill(r)) return -1;
+            v = (v << 8) | r->data[r->pos++];
+        }
+        if (v <= ceiling) {
+            *index = bound ? v % bound : v;
+            return 0;
+        }
     }
-    memcpy(*slot, text, len + 1U);
-    *count += 1U;
+    return -1;
+}
+
+static int init_range(Range *range, Count size, Count draws) {
+    if (draws <= 1U) return 0;
+    if (size && draws >= size / 8U) {
+        if (size > (size_t)-1 / sizeof(Count)) return -1;
+        range->dense = rt_malloc_array((size_t)size, sizeof(Count));
+        if (!range->dense) return -1;
+        for (Count i = 0; i < size; ++i) range->dense[i] = i;
+    } else {
+        size_t capacity = 8;
+        while (capacity / 2U < draws) {
+            if (capacity > (size_t)-1 / 2U) return -1;
+            capacity *= 2U;
+        }
+        range->sparse = rt_malloc_array(capacity, sizeof(Swap));
+        if (!range->sparse) return -1;
+        rt_memset(range->sparse, 0, capacity * sizeof(Swap));
+        range->mask = capacity - 1U;
+    }
     return 0;
 }
 
-static int collect_items_from_fd(int fd,
-                                 size_t *count_out,
-                                 char delimiter) {
-    ToolRecordReader reader;
-    ToolByteBuffer record;
-    int result = 0;
+static Swap *slot(Range *range, Count key) {
+    size_t pos = (size_t)(key ^ (key >> 32)) & range->mask;
+    while (range->sparse[pos].key && range->sparse[pos].key != key)
+        pos = (pos + 1U) & range->mask;
+    return &range->sparse[pos];
+}
 
-    *count_out = 0U;
-    tool_record_reader_init(&reader, fd, delimiter);
-    tool_byte_buffer_init(&record);
-
-    for (;;) {
-        int has_record = 0;
-        if (tool_record_reader_next_buffer(&reader, &record, &has_record) != 0) {
-            result = -1;
-            break;
-        }
-        if (!has_record) break;
-        if (shuf_add_item(count_out, (const char *)record.data) != 0) {
-            result = -1;
-            break;
-        }
+/* Partial Fisher-Yates over a virtual range. Only store displaced values
+   when sampling a small fraction of the range. */
+static Count take_range(Range *range, Count index, Count last) {
+    if (range->dense) {
+        Count value = range->dense[index];
+        range->dense[index] = range->dense[last];
+        return value;
     }
-    tool_byte_buffer_free(&record);
-    return result;
-}
-
-static void swap_items(size_t a, size_t b) {
-    char **left;
-    char **right;
-    char *tmp;
-
-    if (a == b) return;
-    left = (char **)tool_array_get(&shuf_items, a);
-    right = (char **)tool_array_get(&shuf_items, b);
-    tmp = *left;
-    *left = *right;
-    *right = tmp;
-}
-
-static const char *shuf_item(size_t index) {
-    const char *const *slot = (const char *const *)tool_array_get_const(&shuf_items, index);
-    return slot != 0 ? *slot : 0;
-}
-
-static int write_item(int fd, const char *text, char delimiter) {
-    size_t len = rt_strlen(text);
-
-    if (len > 0U && rt_write_all(fd, text, len) != 0) {
-        return -1;
+    if (!range->sparse || index == ULLONG_MAX) return index;
+    Swap *entry = slot(range, index + 1U);
+    Count value = entry->key ? entry->value : index;
+    if (index != last) {
+        Swap *tail = last == ULLONG_MAX ? 0 : slot(range, last + 1U);
+        Count displaced = tail && tail->key ? tail->value : last;
+        entry->key = index + 1U;
+        entry->value = displaced;
     }
-    return rt_write_char(fd, delimiter);
+    return value;
+}
+
+static int collect(ToolArray *items, const char *data, size_t length, char delimiter) {
+    size_t start = 0;
+    while (start < length) {
+        size_t end = start;
+        while (end < length && data[end] != delimiter) ++end;
+        Item *item = tool_array_append(items);
+        if (!item) return -1;
+        *item = (Item){data + start, end - start};
+        start = end + 1U;
+    }
+    return 0;
+}
+
+static int same_file(const char *a, const char *b) {
+    PlatformDirEntry left, right;
+    if (!rt_strcmp(a, b)) return 1;
+    return !platform_get_path_info_follow(a, &left) && !platform_get_path_info_follow(b, &right) &&
+           left.inode && left.device == right.device && left.inode == right.inode;
 }
 
 int main(int argc, char **argv) {
-    size_t item_count = 0U;
-    unsigned long long limit = 0ULL;
-    int have_limit = 0;
-    int repeat = 0;
-    int mode = 0;
-    int argi = 1;
-    int zero_terminated = 0;
-    const char *output_path = 0;
-    const char *random_source_path = 0;
-    int output_fd = 1;
+    enum { FILE_INPUT, ARGUMENTS, INTEGERS } mode = FILE_INPUT;
+    int i = 1, repeat = 0, limited = 0, result = 1, output_fd = 1;
+    char delimiter = '\n';
+    const char *output_path = 0, *source = 0;
+    long long low = 0, high = 0;
+    Count limit = 0, count = 0;
+    Range range = {0};
+    Random random = {0};
+    random.fd = -1;
+    ToolArray items;
+    unsigned char *input = 0;
+    tool_array_init(&items, sizeof(Item));
 
-    tool_array_init(&shuf_items, sizeof(char *));
-
-    while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
-        if (rt_strcmp(argv[argi], "-n") == 0) {
-            if (argi + 1 >= argc || tool_parse_uint_arg(argv[argi + 1], &limit, "shuf", "count") != 0) {
-                return 1;
-            }
-            have_limit = 1;
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "-r") == 0) {
-            repeat = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-z") == 0 || rt_strcmp(argv[argi], "--zero-terminated") == 0) {
-            zero_terminated = 1;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-o") == 0 || rt_strcmp(argv[argi], "--output") == 0) {
-            if (argi + 1 >= argc) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            output_path = argv[argi + 1];
-            argi += 2;
-        } else if (tool_starts_with(argv[argi], "--output=")) {
-            output_path = argv[argi] + 9;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "--random-source") == 0) {
-            if (argi + 1 >= argc) {
-                print_usage(argv[0]);
-                return 1;
-            }
-            random_source_path = argv[argi + 1];
-            argi += 2;
-        } else if (tool_starts_with(argv[argi], "--random-source=")) {
-            random_source_path = argv[argi] + 16;
-            argi += 1;
-        } else if (rt_strcmp(argv[argi], "-e") == 0) {
-            mode = 1;
-            argi += 1;
-            break;
-        } else if (rt_strcmp(argv[argi], "-i") == 0) {
-            long long low;
-            long long high;
-            long long value;
-
-            if (argi + 1 >= argc || parse_range_arg(argv[argi + 1], &low, &high) != 0) {
-                print_usage(argv[0]);
-                return 1;
-            }
-
-            mode = 2;
-            for (value = low; value <= high; ++value) {
-                char text[32];
-
-                if (value < 0) {
-                    text[0] = '-';
-                    rt_unsigned_to_string((unsigned long long)(-value), text + 1, sizeof(text) - 1U);
-                } else {
-                    rt_unsigned_to_string((unsigned long long)value, text, sizeof(text));
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        const char *arg = argv[i++];
+        if (!rt_strcmp(arg, "--")) break;
+        if (!rt_strcmp(arg, "--help")) { result = 0; goto usage; }
+        if (!rt_strcmp(arg, "-e") || !rt_strcmp(arg, "--echo")) {
+            if (mode != FILE_INPUT) goto usage;
+            mode = ARGUMENTS;
+        } else if (!rt_strcmp(arg, "-r") || !rt_strcmp(arg, "--repeat")) repeat = 1;
+        else if (!rt_strcmp(arg, "-z") || !rt_strcmp(arg, "--zero-terminated")) delimiter = 0;
+        else {
+            const char *value;
+            char flag = arg[1];
+            if (flag == '-') {
+                if (!rt_strcmp(arg, "--random-source") || tool_starts_with(arg, "--random-source=")) flag = 'R';
+                else if (!rt_strcmp(arg, "--output") || tool_starts_with(arg, "--output=")) flag = 'o';
+                else if (!rt_strcmp(arg, "--input-range") || tool_starts_with(arg, "--input-range=")) flag = 'i';
+                else if (!rt_strcmp(arg, "--head-count") || tool_starts_with(arg, "--head-count=")) flag = 'n';
+                else goto usage;
+                while (*arg && *arg != '=') ++arg;
+                value = *arg ? arg + 1 : i < argc ? argv[i++] : 0;
+            } else {
+                if (!tool_contains_char("noi", flag)) {
+                    if (mode == ARGUMENTS) { --i; break; }
+                    goto usage;
                 }
-
-                if (shuf_add_item(&item_count, text) != 0) {
-                    tool_write_error("shuf", "too many items", 0);
-                    return 1;
-                }
+                value = arg[2] ? arg + 2 : i < argc ? argv[i++] : 0;
             }
-
-            argi += 2;
-        } else if (rt_strcmp(argv[argi], "--") == 0) {
-            argi += 1;
-            break;
-        } else {
-            print_usage(argv[0]);
-            return 1;
+            if (!value || !*value) goto usage;
+            if (flag == 'n') {
+                if (rt_parse_uint(value, &limit)) goto usage;
+                limited = 1;
+            } else if (flag == 'o') output_path = value;
+            else if (flag == 'R') source = value;
+            else if (flag == 'i') {
+                if (mode != FILE_INPUT || endpoint(&value, &low) || *value++ != '-' ||
+                    endpoint(&value, &high) || *value || high < low) goto usage;
+                mode = INTEGERS;
+            } else goto usage;
         }
     }
-
-    if (mode == 1) {
-        while (argi < argc) {
-            if (shuf_add_item(&item_count, argv[argi]) != 0) {
-                tool_write_error("shuf", "too many items", 0);
-                return 1;
-            }
-            argi += 1;
+    if (mode == INTEGERS) {
+        if (i != argc) goto usage;
+        count = (Count)high - (Count)low + 1U;
+        if (!count && !limited) {
+            tool_write_error("shuf", "full signed range requires -n", 0);
+            goto done;
         }
-    } else if (mode == 0) {
-        int fd;
-        int should_close = 0;
-        const char *input_path = (argi < argc) ? argv[argi] : 0;
-
-        if (argi + 1 < argc) {
-            print_usage(argv[0]);
-            return 1;
+    } else if (mode == ARGUMENTS) {
+        while (i < argc) {
+            Item *item = tool_array_append(&items);
+            if (!item) goto memory;
+            *item = (Item){argv[i], rt_strlen(argv[i])};
+            ++i;
         }
-
-        if (tool_open_input(input_path, &fd, &should_close) != 0) {
-            tool_write_error("shuf", "cannot open ", input_path != 0 ? input_path : "stdin");
-            return 1;
-        }
-
-        if (collect_items_from_fd(fd, &item_count, zero_terminated ? '\0' : '\n') != 0) {
-            tool_close_input(fd, should_close);
-            tool_write_error("shuf", "failed to read input", 0);
-            return 1;
-        }
-
-        tool_close_input(fd, should_close);
-    } else if (argi != argc) {
-        print_usage(argv[0]);
-        return 1;
-    }
-
-    if (item_count == 0U) {
-        return 0;
-    }
-
-    if (!have_limit) {
-        limit = (unsigned long long)item_count;
-    }
-
-    if (random_source_path != 0) {
-        shuf_random_source_fd = platform_open_read(random_source_path);
-        if (shuf_random_source_fd < 0) {
-            tool_write_error("shuf", "cannot open random source ", random_source_path);
-            return 1;
+        count = items.count;
+    } else {
+        if (argc - i > 1) goto usage;
+        if (!limited || limit) {
+            size_t size;
+            if (tool_read_all_input_report(i < argc ? argv[i] : "-", &input, &size, "shuf")) goto done;
+            if (collect(&items, (const char *)input, size, delimiter)) goto memory;
+            count = items.count;
         }
     }
-
-    if (output_path != 0) {
+    if (!limited || (!repeat && (count || mode != INTEGERS) && limit > count)) limit = count;
+    if (repeat && limit && mode != INTEGERS && !count) {
+        tool_write_error("shuf", "cannot repeat an empty input", 0);
+        goto done;
+    }
+    if (mode == INTEGERS && !repeat && init_range(&range, count, limit)) goto memory;
+    if (source) {
+        if (output_path && rt_strcmp(output_path, "-") && same_file(source, output_path)) {
+            tool_write_error("shuf", "output is the random source: ", source);
+            goto done;
+        }
+        random.fd = platform_open_read(source);
+        if (random.fd < 0) { tool_write_error("shuf", "cannot open random source ", source); goto done; }
+    }
+    if (limit && count != 1U && refill(&random)) goto random_error;
+    if (output_path && rt_strcmp(output_path, "-")) {
         output_fd = platform_open_write(output_path, 0644U);
-        if (output_fd < 0) {
-            if (shuf_random_source_fd >= 0) {
-                platform_close(shuf_random_source_fd);
+        if (output_fd < 0) { tool_write_error("shuf", "cannot create ", output_path); goto done; }
+    }
+    ToolOutputBuffer output;
+    tool_output_buffer_init(&output, output_fd);
+    for (Count n = 0; n < limit; ++n) {
+        Count index;
+        if (choose(&random, count, &index)) goto random_error;
+        if (mode == INTEGERS) {
+            Count offset = repeat ? index : take_range(&range, index, count - 1U);
+            Count value = (Count)low + offset;
+            if (value > LLONG_MAX) {
+                if (tool_output_buffer_write_char(&output, '-')) goto write_error;
+                value = 0ULL - value;
             }
-            tool_write_error("shuf", "cannot create ", output_path);
-            return 1;
+            if (tool_output_buffer_write_uint(&output, value)) goto write_error;
+        } else {
+            Item *list = (Item *)items.data;
+            if (tool_output_buffer_write(&output, list[index].data, list[index].size)) goto write_error;
+            if (!repeat) list[index] = list[count - 1U];
         }
+        if (tool_output_buffer_write_char(&output, delimiter)) goto write_error;
+        if (!repeat) --count;
     }
-
-    seed_rng();
-
-    if (repeat) {
-        unsigned long long i;
-        for (i = 0ULL; i < limit; ++i) {
-            size_t index = (size_t)(next_random() % (unsigned long long)item_count);
-            if (write_item(output_fd, shuf_item(index), zero_terminated ? '\0' : '\n') != 0) {
-                tool_write_error("shuf", "write error", 0);
-                if (output_fd != 1) {
-                    platform_close(output_fd);
-                }
-                if (shuf_random_source_fd >= 0) {
-                    platform_close(shuf_random_source_fd);
-                }
-                return 1;
-            }
-        }
-        if (output_fd != 1) {
-            platform_close(output_fd);
-        }
-        if (shuf_random_source_fd >= 0) {
-            platform_close(shuf_random_source_fd);
-        }
-        return 0;
-    }
-
-    {
-        size_t i;
-        size_t output_count = (limit > (unsigned long long)item_count) ? item_count : (size_t)limit;
-
-        for (i = item_count; i > 1U; --i) {
-            size_t j = (size_t)(next_random() % (unsigned long long)i);
-            swap_items(i - 1U, j);
-        }
-
-        for (i = 0U; i < output_count; ++i) {
-            if (write_item(output_fd, shuf_item(i), zero_terminated ? '\0' : '\n') != 0) {
-                tool_write_error("shuf", "write error", 0);
-                if (output_fd != 1) {
-                    platform_close(output_fd);
-                }
-                if (shuf_random_source_fd >= 0) {
-                    platform_close(shuf_random_source_fd);
-                }
-                return 1;
-            }
-        }
-    }
-
-    if (output_fd != 1) {
-        platform_close(output_fd);
-    }
-    if (shuf_random_source_fd >= 0) {
-        platform_close(shuf_random_source_fd);
-    }
-
-    return 0;
+    if (tool_output_buffer_flush(&output)) goto write_error;
+    result = 0;
+    goto done;
+usage:
+    tool_write_usage("shuf", "[-r] [-z] [-n COUNT] [-o FILE] [--random-source=FILE] [FILE | -e ARG ... | -i LO-HI]");
+    goto done;
+memory:
+    tool_write_error("shuf", "input or sample too large", 0);
+    goto done;
+random_error:
+    tool_write_error("shuf", "cannot draw from random source", 0);
+    goto done;
+write_error:
+    tool_write_error("shuf", "write error", 0);
+done:
+    if (random.fd > 2) platform_close(random.fd);
+    if (output_fd > 1 && platform_close(output_fd)) { tool_write_error("shuf", "close error", 0); result = 1; }
+    rt_free(input);
+    rt_free(range.dense);
+    rt_free(range.sparse);
+    tool_array_free(&items);
+    return result;
 }

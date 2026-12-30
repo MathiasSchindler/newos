@@ -40,15 +40,34 @@ EOF
 "${TEST_BIN_DIR}/column" -t -s ':' -o ' | ' "$WORK_DIR/table.txt" > "$WORK_DIR/table.out"
 assert_file_contains "$WORK_DIR/table.out" '^name \| role \| team$' "column did not honor the requested separators"
 
-i=0
-: > "$WORK_DIR/large.txt"
-while [ "$i" -lt 600 ]; do
-	printf 'row-%s value-%s\n' "$i" "$i" >> "$WORK_DIR/large.txt"
-	i=$((i + 1))
-done
+awk 'BEGIN { for (i=0; i<600; ++i) printf "row-%d value-%d\n", i, i }' > "$WORK_DIR/large.txt"
 "${TEST_BIN_DIR}/column" -t "$WORK_DIR/large.txt" > "$WORK_DIR/large.out"
 [ "$(wc -l < "$WORK_DIR/large.out")" -eq 600 ] || fail "column retained the old fixed row limit"
 
 awk 'BEGIN { for (i = 0; i < 40; ++i) printf "%sfield%d", i ? ":" : "", i; printf "\n"; }' > "$WORK_DIR/wide.txt"
 "${TEST_BIN_DIR}/column" -t -s ':' "$WORK_DIR/wide.txt" > "$WORK_DIR/wide.out"
 assert_file_contains "$WORK_DIR/wide.out" 'field39' "column retained the old fixed field limit"
+
+column="$TEST_BIN_DIR/column"
+printf 'a b\nc d e\n' | "$column" -c 7 > "$WORK_DIR/packed"
+printf 'a  b  c\nd  e\n' > "$WORK_DIR/packed.expected"
+assert_files_equal "$WORK_DIR/packed.expected" "$WORK_DIR/packed" "default mode did not pack across input rows"
+printf 'a b\nc d e\n' | "$column" -xc7 > "$WORK_DIR/down"
+printf 'a  c  e\nb  d\n' > "$WORK_DIR/down.expected"
+assert_files_equal "$WORK_DIR/down.expected" "$WORK_DIR/down" "column -x should fill down"
+printf 'a b\nc\nd e\n' | "$column" -tx > "$WORK_DIR/transpose"
+printf 'a  c  d\nb     e\n' > "$WORK_DIR/transpose.expected"
+assert_files_equal "$WORK_DIR/transpose.expected" "$WORK_DIR/transpose" "column -tx lost a missing cell"
+printf 'a界界b界\n' | "$column" -t -s界 -o: > "$WORK_DIR/fields"
+assert_text_equals "$(cat "$WORK_DIR/fields")" 'a::b:' "UTF-8 input separator or empty fields"
+printf '::\n' | "$column" -s: -o'|' -c 18446744073709551615 > "$WORK_DIR/empty"
+assert_text_equals "$(cat "$WORK_DIR/empty")" '||' "overflow packing zero-width fields"
+printf 'a b\n' | "$column" -t -o界 -c4 > "$WORK_DIR/sep"
+assert_text_equals "$(cat "$WORK_DIR/sep")" 'a界b' "output separator counted bytes instead of columns"
+printf 'a b\n' | "$column" -t -c 3 > "$WORK_DIR/clip"
+printf 'a  \n' > "$WORK_DIR/clip.expected"
+assert_files_equal "$WORK_DIR/clip.expected" "$WORK_DIR/clip" "cell exceeded exhausted width"
+printf '👩‍💻ab\néxy\n' | "$column" -t -c 2 > "$WORK_DIR/graphemes"
+printf '👩‍💻\néx\n' > "$WORK_DIR/graphemes.expected"
+assert_files_equal "$WORK_DIR/graphemes.expected" "$WORK_DIR/graphemes" "column split a grapheme while clipping"
+if printf 'a\000b\n' | "$column" -t > /dev/null 2> "$WORK_DIR/error"; then fail "column accepted a hidden NUL"; fi

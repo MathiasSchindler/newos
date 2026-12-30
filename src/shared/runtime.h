@@ -111,6 +111,8 @@ typedef struct {
 
 int rt_grapheme_next(const char *text, size_t text_length, size_t start, RtGraphemeCluster *cluster_out);
 int rt_grapheme_next_width(const char *text, size_t text_length, size_t start, unsigned int ambiguous_width, RtGraphemeCluster *cluster_out);
+/* Like rt_grapheme_next_width, but treat ANSI control sequences as zero-width units. */
+int rt_text_next_cluster(const char *text, size_t length, size_t start, unsigned int ambiguous_width, RtGraphemeCluster *cluster);
 int rt_grapheme_previous(const char *text, size_t text_length, size_t end, RtGraphemeCluster *cluster_out);
 void rt_grapheme_state_reset(RtGraphemeState *state);
 int rt_grapheme_state_push(RtGraphemeState *state, unsigned int codepoint, unsigned int ambiguous_width, unsigned int *completed_width_out);

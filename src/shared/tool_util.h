@@ -354,6 +354,9 @@ int tool_regex_prepare_ex(ToolRegexPattern *prepared, const char *pattern, int i
 int tool_regex_search_prepared(const ToolRegexPattern *prepared, const char *text, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_search(const char *pattern, const char *text, int ignore_case, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_replace(const char *pattern, const char *replacement, const char *input, int ignore_case, int global, char *output, size_t output_size, int *changed_out);
+#define TOOL_REGEX_OUTPUT_FULL (-2)
+int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *replacement, const char *input,
+                                int global, char *output, size_t output_size, int *changed_out);
 int tool_regex_search_ex(const char *pattern, const char *text, int ignore_case, int extended, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_replace_ex(const char *pattern, const char *replacement, const char *input, int ignore_case, int extended, int global, char *output, size_t output_size, int *changed_out);
 int tool_resolve_destination(const char *source_path, const char *dest_path, char *buffer, size_t buffer_size);

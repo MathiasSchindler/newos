@@ -2,806 +2,452 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define ED_LINE_CAPACITY 512
-#define ED_INPUT_CAPACITY 1024
-#define ED_PATH_CAPACITY 512
-
 typedef struct {
-    char **lines;
-    size_t count;
-    size_t capacity;
-    size_t current;
-    char path[ED_PATH_CAPACITY];
-    int modified;
-} EditorBuffer;
-
-typedef struct {
-    EditorBuffer buffer;
+    ToolByteBuffer text;
+    size_t first, installed, current, version;
     int valid;
-} UndoState;
+} Undo;
 
 typedef struct {
-    char data[ED_INPUT_CAPACITY];
-    size_t start;
-    size_t end;
-    int eof;
-} InputReader;
+    ToolByteBuffer text;
+    ToolArray starts;
+    size_t current, version, saved, serial;
+    Undo undo;
+    char *path;
+    int silent;
+} Editor;
 
-static void ed_trim_newline(char *text) {
-    rt_trim_newline(text);
+typedef struct {
+    ToolRegexPattern pattern;
+    const char *replacement;
+    int global;
+} Substitution;
+
+/* Internal ranges are zero-based and half-open. Lines include their LF. */
+static size_t offset(const Editor *ed, size_t line) {
+    return line == ed->starts.count ? ed->text.size : ((size_t *)ed->starts.data)[line];
 }
 
-
-static int ed_read_line(InputReader *reader, char *line, size_t line_size) {
-    size_t used = 0;
-
-    if (line_size == 0) {
-        return -1;
-    }
-
-    for (;;) {
-        if (reader->start == reader->end) {
-            long bytes_read;
-
-            if (reader->eof) {
-                if (used == 0) {
-                    return 0;
-                }
-                line[used] = '\0';
-                return 1;
-            }
-
-            bytes_read = platform_read(0, reader->data, sizeof(reader->data));
-            if (bytes_read < 0) {
-                return -1;
-            }
-            if (bytes_read == 0) {
-                reader->eof = 1;
-                continue;
-            }
-
-            reader->start = 0;
-            reader->end = (size_t)bytes_read;
-        }
-
-        while (reader->start < reader->end) {
-            char ch = reader->data[reader->start++];
-
-            if (ch == '\n') {
-                line[used] = '\0';
-                return 1;
-            }
-
-            if (used + 1 >= line_size) {
-                return -1;
-            }
-
-            line[used++] = ch;
-        }
-    }
-}
-
-static void ed_buffer_clear(EditorBuffer *buffer) {
-    size_t i;
-    for (i = 0U; i < buffer->count; ++i) rt_free(buffer->lines[i]);
-    rt_free(buffer->lines);
-    buffer->lines = 0;
-    buffer->count = 0U;
-    buffer->capacity = 0U;
-}
-
-static int ed_reserve_lines(EditorBuffer *buffer, size_t needed) {
-    size_t capacity;
-    char **lines;
-
-    if (needed <= buffer->capacity) return 0;
-    capacity = buffer->capacity != 0U ? buffer->capacity : 16U;
-    while (capacity < needed) {
-        if (capacity > ((size_t)-1) / 2U) {
-            capacity = needed;
-            break;
-        }
-        capacity *= 2U;
-    }
-    lines = (char **)rt_realloc_array(buffer->lines, capacity, sizeof(buffer->lines[0]));
-    if (lines == 0) return -1;
-    buffer->lines = lines;
-    buffer->capacity = capacity;
+static int read_file(const char *path, ToolByteBuffer *text, size_t *bytes) {
+    if (tool_read_all_input(path, &text->data, &text->size)) return -1;
+    text->capacity = text->size;
+    *bytes = text->size;
+    for (size_t i = 0; i < text->size; ++i) if (!text->data[i]) return -1;
+    if (text->size && text->data[text->size - 1U] != '\n') return tool_byte_buffer_append_char(text, '\n');
     return 0;
 }
 
-static char *ed_copy_line(const char *text) {
-    size_t length = rt_strlen(text);
-    char *copy = (char *)rt_malloc(length + 1U);
-    if (copy != 0) memcpy(copy, text, length + 1U);
-    return copy;
+static size_t line_count(const ToolByteBuffer *text) {
+    size_t count = 0;
+    for (size_t i = 0; i < text->size; ++i) count += text->data[i] == '\n';
+    return count;
 }
 
-static int ed_insert_line(EditorBuffer *buffer, size_t index, const char *text) {
-    char *copy;
-
-    if (index > buffer->count || ed_reserve_lines(buffer, buffer->count + 1U) != 0) return -1;
-    copy = ed_copy_line(text);
-    if (copy == 0) return -1;
-    if (index < buffer->count) {
-        memmove(buffer->lines + index + 1U, buffer->lines + index, (buffer->count - index) * sizeof(buffer->lines[0]));
+static void index_lines(Editor *ed, size_t first, size_t start, size_t length) {
+    size_t *starts = (size_t *)ed->starts.data;
+    size_t pos = start;
+    for (size_t i = start; i < start + length; ++i) {
+        if (ed->text.data[i] != '\n') continue;
+        starts[first++] = pos;
+        pos = i + 1U;
     }
-    buffer->lines[index] = copy;
-    buffer->count += 1U;
+}
+
+/* Stage the displaced range and reserve all storage before changing the
+   document. Undo uses the same splice, so another u redoes the change. */
+static int splice(Editor *ed, size_t first, size_t end, const ToolByteBuffer *insert, int undoing) {
+    size_t start = offset(ed, first), stop = offset(ed, end), removed = stop - start;
+    size_t added = line_count(insert), tail = ed->starts.count - end;
+    if (insert->size > (size_t)-1 - (ed->text.size - removed) ||
+        added > (size_t)-1 - (first + tail)) return -1;
+    size_t size = ed->text.size - removed + insert->size;
+    size_t count = first + added + tail;
+    if (tool_byte_buffer_reserve(&ed->text, size) || tool_array_reserve(&ed->starts, count)) return -1;
+    Undo previous = {0};
+    if (removed && tool_byte_buffer_append(&previous.text, ed->text.data + start, removed)) return -1;
+    previous.first = first;
+    previous.installed = added;
+    previous.current = ed->current;
+    previous.version = ed->version;
+    previous.valid = 1;
+    if (tail) {
+        size_t *starts = (size_t *)ed->starts.data;
+        if (removed != insert->size)
+            memmove(ed->text.data + start + insert->size, ed->text.data + stop, ed->text.size - stop);
+        if (first + added != end)
+            memmove(starts + first + added, starts + end, tail * sizeof(*starts));
+        if (removed != insert->size)
+            for (size_t i = first + added; i < count; ++i) starts[i] = starts[i] - removed + insert->size;
+    }
+    if (insert->size) memcpy(ed->text.data + start, insert->data, insert->size);
+    index_lines(ed, first, start, insert->size);
+    ed->starts.count = count;
+    ed->text.size = size;
+    ed->current = undoing ? ed->undo.current : first + (added ? added : tail != 0);
+    ed->version = undoing ? ed->undo.version : ++ed->serial;
+    tool_byte_buffer_free(&ed->undo.text);
+    ed->undo = previous;
     return 0;
 }
 
-static int ed_append_line(EditorBuffer *buffer, const char *text) {
-    return ed_insert_line(buffer, buffer->count, text);
+static void spaces(char **p) {
+    while (**p == ' ' || **p == '\t') ++*p;
 }
 
-static int ed_copy_buffer(EditorBuffer *dst, const EditorBuffer *src) {
-    size_t i;
-
-    rt_memset(dst, 0, sizeof(*dst));
-    dst->current = src->current;
-    dst->modified = src->modified;
-    rt_copy_string(dst->path, sizeof(dst->path), src->path);
-    if (ed_reserve_lines(dst, src->count) != 0) return -1;
-    for (i = 0U; i < src->count; ++i) {
-        if (ed_append_line(dst, src->lines[i]) != 0) {
-            ed_buffer_clear(dst);
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int ed_save_undo(UndoState *undo, const EditorBuffer *buffer) {
-    if (undo->valid) ed_buffer_clear(&undo->buffer);
-    undo->valid = 0;
-    if (ed_copy_buffer(&undo->buffer, buffer) != 0) return -1;
-    undo->valid = 1;
-    return 0;
-}
-
-static int ed_restore_undo(UndoState *undo, EditorBuffer *buffer) {
-    EditorBuffer current;
-
-    if (!undo->valid) {
-        return -1;
-    }
-    current = *buffer;
-    *buffer = undo->buffer;
-    undo->buffer = current;
-    undo->valid = 1;
-    return 0;
-}
-
-static int ed_load_file(EditorBuffer *buffer, const char *path) {
-    int fd;
-    ToolRecordReader reader;
-    ToolByteBuffer line;
-    int result = 0;
-
-    ed_buffer_clear(buffer);
-    buffer->current = 0;
-    buffer->modified = 0;
-    rt_copy_string(buffer->path, sizeof(buffer->path), path);
-
-    fd = platform_open_read(path);
-    if (fd < 0) {
-        return -1;
-    }
-
-    tool_record_reader_init(&reader, fd, '\n');
-    tool_byte_buffer_init(&line);
-    for (;;) {
-        int has_line = 0;
-        if (tool_record_reader_next_buffer(&reader, &line, &has_line) != 0) {
-            result = -1;
-            break;
-        }
-        if (!has_line) break;
-        if (ed_append_line(buffer, (const char *)line.data) != 0) {
-            result = -1;
-            break;
-        }
-    }
-    tool_byte_buffer_free(&line);
-    platform_close(fd);
-    if (result != 0) return -1;
-    if (buffer->count > 0) {
-        buffer->current = buffer->count;
-    }
-    return 0;
-}
-
-static int ed_read_file_after(EditorBuffer *buffer, size_t index, const char *path, unsigned long long *bytes_read_out) {
-    int fd;
-    ToolRecordReader reader;
-    ToolByteBuffer line;
-    size_t insert_at = index;
-    unsigned long long total_bytes = 0ULL;
-    int result = 0;
-
-    fd = platform_open_read(path);
-    if (fd < 0) {
-        return -1;
-    }
-
-    tool_record_reader_init(&reader, fd, '\n');
-    tool_byte_buffer_init(&line);
-    for (;;) {
-        int has_line = 0;
-        if (tool_record_reader_next_buffer(&reader, &line, &has_line) != 0) {
-            result = -1;
-            break;
-        }
-        if (!has_line) break;
-        total_bytes += (unsigned long long)line.size + 1ULL;
-        if (ed_insert_line(buffer, insert_at, (const char *)line.data) != 0) {
-            result = -1;
-            break;
-        }
-        buffer->current = insert_at + 1U;
-        insert_at += 1U;
-    }
-
-    tool_byte_buffer_free(&line);
-    platform_close(fd);
-    if (result != 0) return -1;
-    if (bytes_read_out != 0) {
-        *bytes_read_out = total_bytes;
-    }
-    buffer->modified = 1;
-    return 0;
-}
-
-static int ed_write_file(const EditorBuffer *buffer, const char *path) {
-    int fd;
-    size_t i;
-    unsigned long long bytes_written = 0;
-
-    fd = platform_open_write(path, 0644U);
-    if (fd < 0) {
-        return -1;
-    }
-
-    for (i = 0; i < buffer->count; ++i) {
-        size_t len = rt_strlen(buffer->lines[i]);
-        if (rt_write_all(fd, buffer->lines[i], len) != 0 || rt_write_char(fd, '\n') != 0) {
-            platform_close(fd);
-            return -1;
-        }
-        bytes_written += (unsigned long long)len + 1ULL;
-    }
-
-    platform_close(fd);
-    rt_write_uint(1, bytes_written);
-    rt_write_char(1, '\n');
-    return 0;
-}
-
-static void ed_print_range(const EditorBuffer *buffer, size_t start, size_t end, int numbered) {
-    size_t i;
-
-    for (i = start; i <= end && i < buffer->count; ++i) {
-        if (numbered) {
-            rt_write_uint(1, (unsigned long long)(i + 1U));
-            rt_write_char(1, '\t');
-        }
-        rt_write_line(1, buffer->lines[i]);
-    }
-}
-
-static int ed_delete_range(EditorBuffer *buffer, size_t start, size_t end) {
-    size_t remove_count;
-
-    if (start > end || end >= buffer->count) {
-        return -1;
-    }
-
-    remove_count = end - start + 1U;
-    {
-        size_t i;
-        for (i = start; i <= end; ++i) rt_free(buffer->lines[i]);
-    }
-    if (end + 1U < buffer->count) {
-        memmove(buffer->lines + start, buffer->lines + end + 1U, (buffer->count - end - 1U) * sizeof(buffer->lines[0]));
-    }
-
-    buffer->count -= remove_count;
-    buffer->modified = 1;
-
-    if (buffer->count == 0) {
-        buffer->current = 0;
-    } else if (start >= buffer->count) {
-        buffer->current = buffer->count;
-    } else {
-        buffer->current = start + 1U;
-    }
-
-    return 0;
-}
-
-static int ed_insert_after(EditorBuffer *buffer, size_t index, InputReader *reader) {
-    char line[ED_LINE_CAPACITY];
-    size_t insert_at = index;
-
-    for (;;) {
-        int status = ed_read_line(reader, line, sizeof(line));
-
-        if (status <= 0) {
-            return status < 0 ? -1 : 0;
-        }
-
-        if (rt_strcmp(line, ".") == 0) {
-            break;
-        }
-
-        if (ed_insert_line(buffer, insert_at, line) != 0) return -1;
-        buffer->current = insert_at + 1U;
-        insert_at += 1U;
-        buffer->modified = 1;
-    }
-
-    return 0;
-}
-
-static int ed_replace_text(const char *line, const char *old_text, const char *new_text, int global, char *out, size_t out_size, int *changed_out) {
-    if (old_text[0] == '\0') {
-        return -1;
-    }
-    return tool_regex_replace(old_text, new_text, line, 0, global, out, out_size, changed_out);
-}
-
-static int ed_parse_single_address(const char *text, size_t *pos, const EditorBuffer *buffer, size_t *value_out, int *has_value_out) {
-    size_t value = 0;
-
-    *has_value_out = 0;
-
-    if (text[*pos] >= '1' && text[*pos] <= '9') {
-        while (text[*pos] >= '0' && text[*pos] <= '9') {
-            value = (value * 10U) + (size_t)(text[*pos] - '0');
-            *pos += 1U;
-        }
-        *value_out = value;
-        *has_value_out = 1;
-        return 0;
-    }
-
-    if (text[*pos] == '.') {
-        *value_out = buffer->current;
-        *has_value_out = 1;
-        *pos += 1U;
-        return 0;
-    }
-
-    if (text[*pos] == '$') {
-        *value_out = buffer->count;
-        *has_value_out = 1;
-        *pos += 1U;
-        return 0;
-    }
-
-    return 0;
-}
-
-static int ed_parse_step_address(const char *text, size_t *pos, const EditorBuffer *buffer, size_t start, size_t *value_out) {
-    unsigned long long step = 0ULL;
-
-    if (text[*pos] != '~') {
-        return 0;
-    }
-    *pos += 1U;
-    while (text[*pos] >= '0' && text[*pos] <= '9') {
-        step = step * 10ULL + (unsigned long long)(text[*pos] - '0');
-        *pos += 1U;
-    }
-    if (step == 0ULL) {
-        return -1;
-    }
-    *value_out = start;
-    while (*value_out < buffer->count && (*value_out % (size_t)step) != 0U) {
-        *value_out += 1U;
-    }
-    if (*value_out > buffer->count) {
-        *value_out = buffer->count;
-    }
+static int decimal(char **p, size_t *value) {
+    size_t n = 0;
+    if (!tool_ascii_is_digit(**p)) return 0;
+    do {
+        unsigned int digit = (unsigned int)(*(*p)++ - '0');
+        if (n > ((size_t)-1 - digit) / 10U) return -1;
+        n = n * 10U + digit;
+    } while (tool_ascii_is_digit(**p));
+    *value = n;
     return 1;
 }
 
-static int ed_parse_range(const char *text, const EditorBuffer *buffer, size_t *pos, size_t *start_out, size_t *end_out, int *has_range_out) {
-    size_t first = 0;
-    size_t second = 0;
-    int has_first = 0;
-    int has_second = 0;
-
-    *has_range_out = 0;
-
-    while (text[*pos] == ' ' || text[*pos] == '\t') {
-        *pos += 1U;
+static int address(char **p, const Editor *ed, size_t *value) {
+    spaces(p);
+    size_t n = ed->current;
+    if (**p == '.' || **p == '$') {
+        if (*(*p)++ == '$') n = ed->starts.count;
+    } else if (**p != '+' && **p != '-') {
+        int status = decimal(p, &n);
+        if (status <= 0) return status;
     }
+    while (**p == '+' || **p == '-') {
+        int minus = *(*p)++ == '-';
+        size_t step = 1;
+        if (decimal(p, &step) < 0 || step > (minus ? n : (size_t)-1 - n)) return -1;
+        n = minus ? n - step : n + step;
+    }
+    if (n > ed->starts.count) return -1;
+    *value = n;
+    return 1;
+}
 
-    if (text[*pos] == ',') {
-        has_first = 1;
-        first = 1;
+static int range(char **p, const Editor *ed, size_t *first, size_t *last) {
+    spaces(p);
+    if (**p == '%') {
+        ++*p;
+        *first = 1;
+        *last = ed->starts.count;
+        return 1;
+    }
+    int found = address(p, ed, first);
+    if (found < 0) return -1;
+    *last = *first;
+    spaces(p);
+    if (**p != ',') return found;
+    ++*p;
+    spaces(p);
+    if (!found) *first = 1;
+    if (**p == '~') {
+        size_t step;
+        ++*p;
+        if (decimal(p, &step) != 1 || !step || !*first || *first > ed->starts.count) return -1;
+        size_t delta = (step - *first % step) % step;
+        *last = delta > ed->starts.count - *first ? ed->starts.count : *first + delta;
     } else {
-        if (ed_parse_single_address(text, pos, buffer, &first, &has_first) != 0) {
-            return -1;
-        }
+        found = address(p, ed, last);
+        if (found < 0) return -1;
+        if (!found) *last = ed->starts.count;
     }
+    return !*first || *first > *last ? -1 : 1;
+}
 
-    if (text[*pos] == ',') {
-        *pos += 1U;
-        if (text[*pos] == '\0') {
-            return -1;
-        }
-        if (!has_first) {
-            first = 1;
-            has_first = 1;
-        }
-        if (text[*pos] == '~') {
-            int step_status = ed_parse_step_address(text, pos, buffer, first, &second);
-            if (step_status < 0) {
-                return -1;
-            }
-            has_second = step_status > 0;
-        } else if (ed_parse_single_address(text, pos, buffer, &second, &has_second) != 0) {
-            return -1;
-        }
-        if (!has_second) {
-            second = buffer->count;
-        }
-        *start_out = first;
-        *end_out = second;
-        *has_range_out = 1;
+static int print_line(ToolOutputBuffer *out, const Editor *ed, size_t i, char op) {
+    size_t start = offset(ed, i), n = offset(ed, i + 1U) - start;
+    const char *line = (const char *)ed->text.data + start;
+    if (op == 'n' && (tool_output_buffer_write_uint(out, i + 1U) || tool_output_buffer_write_char(out, '\t')))
+        return -1;
+    if (op == 'l') {
+        if (tool_write_visible(1, line, n - 1U) || rt_write_line(1, "$")) return -1;
         return 0;
     }
+    return tool_output_buffer_write(out, line, n);
+}
 
-    if (has_first) {
-        *start_out = first;
-        *end_out = first;
-        *has_range_out = 1;
+static int write_range(const Editor *ed, size_t first, size_t end, int fd) {
+    size_t start = offset(ed, first), n = offset(ed, end) - start;
+    return n ? rt_write_all(fd, ed->text.data + start, n) : 0;
+}
+
+static int print_range(Editor *ed, size_t first, size_t end, char op) {
+    if (op == 'p') {
+        if (write_range(ed, first, end, 1)) return -1;
+    } else {
+        ToolOutputBuffer out;
+        tool_output_buffer_init(&out, 1);
+        for (size_t i = first; i < end; ++i)
+            if (print_line(&out, ed, i, op)) return -1;
+        if (tool_output_buffer_flush(&out)) return -1;
     }
-
+    ed->current = end;
     return 0;
 }
 
-static int ed_parse_delimited(const char *text, size_t *pos, char delimiter, char *out, size_t out_size) {
-    size_t length = 0U;
+static char *delimited(char **p, char delimiter) {
+    char *start = *p, *dest = start;
+    while (**p && **p != delimiter) {
+        if (**p == '\\' && (*p)[1]) {
+            ++*p;
+            if (**p != delimiter) *dest++ = '\\';
+        }
+        *dest++ = *(*p)++;
+    }
+    if (!**p) return 0;
+    ++*p;
+    *dest = 0;
+    return start;
+}
 
-    while (text[*pos] != '\0' && text[*pos] != delimiter) {
-        if (text[*pos] == '\\' && text[*pos + 1U] != '\0') {
-            if (text[*pos + 1U] != delimiter) {
-                if (length + 1U >= out_size) {
-                    return -1;
-                }
-                out[length++] = text[*pos];
-            }
-            if (length + 1U >= out_size) {
-                return -1;
-            }
-            out[length++] = text[*pos + 1U];
-            *pos += 2U;
+static int substitution(char *expr, Substitution *sub) {
+    char delim = *expr++;
+    if (!delim) return -1;
+    char *pattern = delimited(&expr, delim);
+    if (!pattern || !*pattern || tool_regex_prepare_ex(&sub->pattern, pattern, 0, 1, 0)) return -1;
+    sub->replacement = delimited(&expr, delim);
+    if (!sub->replacement) return -1;
+    sub->global = *expr == 'g';
+    return expr[sub->global] ? -1 : 0;
+}
+
+static int replace(const Substitution *sub, const char *line, size_t length, ToolByteBuffer *scratch) {
+    int changed;
+    if (tool_byte_buffer_reserve(scratch, length + 1U)) return -1;
+    for (;;) {
+        int rc = tool_regex_replace_prepared(&sub->pattern, sub->replacement, line, sub->global,
+                                            (char *)scratch->data, scratch->capacity, &changed);
+        if (!rc) return changed;
+        if (rc != TOOL_REGEX_OUTPUT_FULL || scratch->capacity > (size_t)-1 / 2U ||
+            tool_byte_buffer_reserve(scratch, scratch->capacity * 2U)) return -1;
+    }
+}
+
+static int edit_range(Editor *ed, size_t first, size_t end, char *expr) {
+    ToolRegexPattern select;
+    Substitution sub;
+    int global = *expr == 'g';
+    if (global) {
+        char delimiter = *++expr;
+        if (!delimiter) return -1;
+        ++expr;
+        char *pattern = delimited(&expr, delimiter);
+        if (!pattern || !*pattern || tool_regex_prepare_ex(&select, pattern, 0, 1, 0)) return -1;
+        spaces(&expr);
+    }
+    char op = *expr ? *expr : 'p';
+    if (op == 's') {
+        if (substitution(expr + 1, &sub)) return -1;
+    } else if (!tool_contains_char("pnd", op) || (*expr && expr[1])) return -1;
+
+    ToolByteBuffer staged = {0}, scratch = {0};
+    ToolOutputBuffer out;
+    tool_output_buffer_init(&out, 1);
+    size_t current = ed->current, deleted = 0, copy_from = offset(ed, first);
+    int modified = 0, result = -1;
+    for (size_t i = first; i < end; ++i) {
+        size_t start = offset(ed, i), stop = offset(ed, i + 1U), a, b;
+        char *line = (char *)ed->text.data + start;
+        ed->text.data[stop - 1U] = 0;
+        int match = global ? tool_regex_search_prepared(&select, line, 0, &a, &b) : 1;
+        if (match > 0 && op == 's') match = replace(&sub, line, stop - start - 1U, &scratch);
+        ed->text.data[stop - 1U] = '\n';
+        if (match < 0) goto done;
+        if (!match) continue;
+        if (op == 'p' || op == 'n') {
+            if (print_line(&out, ed, i, op)) goto done;
+            current = i + 1U;
             continue;
         }
-        if (length + 1U >= out_size) {
-            return -1;
-        }
-        out[length++] = text[*pos];
-        *pos += 1U;
+        if (tool_byte_buffer_append(&staged, ed->text.data + copy_from, start - copy_from)) goto done;
+        if (op == 's') {
+            if (tool_byte_buffer_append_cstr(&staged, (char *)scratch.data) ||
+                tool_byte_buffer_append_char(&staged, '\n')) goto done;
+            current = i + 1U;
+        } else current = i + 1U - deleted++;
+        modified = 1;
+        copy_from = stop;
     }
-    if (text[*pos] != delimiter) {
-        return -1;
-    }
-    out[length] = '\0';
-    *pos += 1U;
-    return 0;
+    if (tool_output_buffer_flush(&out)) goto done;
+    if (modified) {
+        size_t original_count = ed->starts.count;
+        if (tool_byte_buffer_append(&staged, ed->text.data + copy_from, offset(ed, end) - copy_from) ||
+            splice(ed, first, end, &staged, 0)) goto done;
+        if (op == 's') current += ed->starts.count - original_count;
+    } else if (!global) goto done;
+    ed->current = current > ed->starts.count ? ed->starts.count : current;
+    result = 0;
+done:
+    tool_byte_buffer_free(&staged);
+    tool_byte_buffer_free(&scratch);
+    return result;
 }
 
-static int ed_apply_substitute(EditorBuffer *buffer, size_t start, size_t end, const char *expr) {
-    char delimiter;
-    char old_text[ED_LINE_CAPACITY];
-    char new_text[ED_LINE_CAPACITY];
-    size_t pos = 1;
-    int global = 0;
-    size_t i;
-
-    if (expr[0] != 's' || expr[1] == '\0') {
-        return -1;
+static int input_lines(ToolRecordReader *reader, ToolByteBuffer *text) {
+    ToolByteBuffer line = {0};
+    int result = -1;
+    for (;;) {
+        int more;
+        if (tool_record_reader_next_buffer(reader, &line, &more) || !more || rt_strlen((char *)line.data) != line.size)
+            break;
+        if (line.size == 1U && *line.data == '.') { result = 0; break; }
+        if (tool_byte_buffer_append(text, line.data, line.size) || tool_byte_buffer_append_char(text, '\n')) break;
     }
-
-    delimiter = expr[pos++];
-    if (ed_parse_delimited(expr, &pos, delimiter, old_text, sizeof(old_text)) != 0) {
-        return -1;
-    }
-    if (ed_parse_delimited(expr, &pos, delimiter, new_text, sizeof(new_text)) != 0) {
-        return -1;
-    }
-
-    if (expr[pos] == 'g') {
-        global = 1;
-        pos += 1U;
-    }
-
-    if (expr[pos] != '\0') {
-        return -1;
-    }
-
-    if (start == 0 || end == 0 || start > end || end > buffer->count) {
-        return -1;
-    }
-
-    for (i = start - 1U; i < end; ++i) {
-        int changed = 0;
-        size_t capacity = rt_strlen(buffer->lines[i]) + rt_strlen(new_text) + 64U;
-        char *replaced = 0;
-        int replace_result;
-
-        if (capacity < 128U) capacity = 128U;
-        for (;;) {
-            replaced = (char *)rt_realloc(replaced, capacity);
-            if (replaced == 0) return -1;
-            replace_result = ed_replace_text(buffer->lines[i], old_text, new_text, global, replaced, capacity, &changed);
-            if (replace_result == 0) break;
-            if (capacity > ((size_t)-1) / 2U) {
-                rt_free(replaced);
-                return -1;
-            }
-            capacity *= 2U;
-        }
-        if (changed) {
-            rt_free(buffer->lines[i]);
-            buffer->lines[i] = replaced;
-            buffer->current = i + 1U;
-            buffer->modified = 1;
-        } else {
-            rt_free(replaced);
-        }
-    }
-
-    return 0;
+    tool_byte_buffer_free(&line);
+    return result;
 }
 
-static int ed_apply_global(EditorBuffer *buffer, size_t start, size_t end, const char *expr) {
-    char delimiter;
-    char pattern[ED_LINE_CAPACITY];
-    size_t pos = 1U;
-    char command[ED_INPUT_CAPACITY];
-    size_t command_len = 0U;
-    size_t i;
+static int print_number(size_t value) {
+    return rt_write_uint(1, value) || rt_write_char(1, '\n') ? -1 : 0;
+}
 
-    if (expr[0] != 'g' || expr[1] == '\0') {
-        return -1;
+static int file_command(Editor *ed, size_t first, size_t end, char op, const char *path) {
+    if (!path || !*path) return -1;
+    size_t bytes = 0;
+    int full = !first && end == ed->starts.count;
+    char *new_path = 0;
+    if ((!ed->path || (op == 'w' && full)) && path != ed->path) {
+        size_t n = rt_strlen(path) + 1U;
+        new_path = rt_malloc(n);
+        if (!new_path) return -1;
+        memcpy(new_path, path, n);
     }
-    delimiter = expr[pos++];
-    if (ed_parse_delimited(expr, &pos, delimiter, pattern, sizeof(pattern)) != 0) {
-        return -1;
-    }
-    while (expr[pos] == ' ' || expr[pos] == '\t') {
-        pos += 1U;
-    }
-    if (expr[pos] == '\0') {
-        command[command_len++] = 'p';
+    int result = -1;
+    if (op == 'r') {
+        ToolByteBuffer text = {0};
+        result = read_file(path, &text, &bytes);
+        if (!result && text.size) result = splice(ed, end, end, &text, 0);
+        tool_byte_buffer_free(&text);
     } else {
-        while (expr[pos] != '\0' && command_len + 1U < sizeof(command)) {
-            command[command_len++] = expr[pos++];
+        int fd = platform_open_write(path, 0644U);
+        if (fd >= 0) {
+            bytes = offset(ed, end) - offset(ed, first);
+            result = write_range(ed, first, end, fd);
+            if (platform_close(fd)) result = -1;
+            if (!result && full) ed->saved = ed->version;
         }
     }
-    command[command_len] = '\0';
-
-    i = start;
-    while (i <= end && i <= buffer->count) {
-        size_t match_start = 0U;
-        size_t match_end = 0U;
-
-        if (tool_regex_search(pattern, buffer->lines[i - 1U], 0, 0U, &match_start, &match_end)) {
-            if (command[0] == 'p' && command[1] == '\0') {
-                ed_print_range(buffer, i - 1U, i - 1U, 0);
-                buffer->current = i;
-            } else if (command[0] == 'n' && command[1] == '\0') {
-                ed_print_range(buffer, i - 1U, i - 1U, 1);
-                buffer->current = i;
-            } else if (command[0] == 'd' && command[1] == '\0') {
-                if (ed_delete_range(buffer, i - 1U, i - 1U) != 0) {
-                    return -1;
-                }
-                if (end > 0U) {
-                    end -= 1U;
-                }
-                continue;
-            } else if (command[0] == 's') {
-                if (ed_apply_substitute(buffer, i, i, command) != 0) {
-                    return -1;
-                }
-            } else {
-                return -1;
-            }
-        }
-        i += 1U;
-    }
-    return 0;
+    if (result) { rt_free(new_path); return -1; }
+    if (new_path) { rt_free(ed->path); ed->path = new_path; }
+    return ed->silent ? 0 : print_number(bytes);
 }
 
-static void ed_print_error(void) {
-    rt_write_line(2, "?");
+enum { QUIT = 1, WARN = 2 };
+
+static int command(Editor *ed, ToolRecordReader *reader, char *p, int warned) {
+    size_t first = 0, last = 0, count = ed->starts.count;
+    int addressed = range(&p, ed, &first, &last);
+    if (addressed < 0) return -1;
+    spaces(&p);
+    char op = *p;
+    if (!op) {
+        if (!addressed) last = ed->current + 1U;
+        return !last || last > count ? -1 : print_range(ed, last - 1U, last, 'p');
+    }
+    if (op != 's' && op != 'g' && op != 'r' && op != 'w' && p[1]) return -1;
+    if (op == 'q' || op == 'Q') {
+        if (addressed) return -1;
+        return op == 'q' && !warned && ed->saved != ed->version ? WARN : QUIT;
+    }
+    if (op == 'u') {
+        if (addressed || !ed->undo.valid) return -1;
+        return splice(ed, ed->undo.first, ed->undo.first + ed->undo.installed, &ed->undo.text, 1);
+    }
+    if (op == '=') return print_number(addressed ? last : count);
+    if (op == 'H') return rt_write_line(1, "p n l a i c d s g r u w = q Q");
+    if (!addressed) {
+        if (op == 'g' || op == 'w' || op == 'r') { first = 1; last = count; }
+        else first = last = ed->current;
+    }
+    if (op == 'r' || op == 'w') {
+        if (p[1] && p[1] != ' ' && p[1] != '\t') return -1;
+        if (op == 'w' && addressed && (!first || first > last)) return -1;
+        ++p;
+        spaces(&p);
+        return file_command(ed, op == 'w' ? first - 1U : last, last, op, *p ? p : ed->path);
+    }
+    if (op == 'a' || op == 'i' || op == 'c') {
+        if ((op == 'c' && (!first || first > last)) || (op == 'i' && addressed && !first)) return -1;
+        size_t at = op == 'a' ? last : first ? first - 1U : 0;
+        ToolByteBuffer text = {0};
+        int result = input_lines(reader, &text);
+        if (!result && (text.size || op == 'c')) result = splice(ed, at, op == 'c' ? last : at, &text, 0);
+        tool_byte_buffer_free(&text);
+        return result;
+    }
+    if (!first || first > last || last > count) return -1;
+    if (op == 'p' || op == 'n' || op == 'l') return print_range(ed, first - 1U, last, op);
+    if (op == 'd') {
+        ToolByteBuffer empty = {0};
+        return splice(ed, first - 1U, last, &empty, 0);
+    }
+    if (op == 's' || op == 'g') return edit_range(ed, first - 1U, last, p);
+    return -1;
 }
 
 int main(int argc, char **argv) {
-    EditorBuffer buffer;
-    UndoState undo;
-    InputReader reader;
-    char command[ED_LINE_CAPACITY];
-
-    rt_memset(&buffer, 0, sizeof(buffer));
-    rt_memset(&undo, 0, sizeof(undo));
-    rt_memset(&reader, 0, sizeof(reader));
-
-    if (argc > 2) {
-        tool_write_usage(tool_base_name(argv[0]), "[file]");
-        return 1;
+    Editor ed = {0};
+    ToolRecordReader reader;
+    ToolByteBuffer line = {0};
+    int arg = 1, status = 0, warned = 0;
+    if (arg < argc && !rt_strcmp(argv[arg], "-s")) { ed.silent = 1; ++arg; }
+    if (arg < argc && !rt_strcmp(argv[arg], "--")) ++arg;
+    else if (arg < argc && argv[arg][0] == '-') {
+        tool_write_usage("ed", "[-s] [FILE]");
+        return rt_strcmp(argv[arg], "--help") != 0;
     }
-
-    if (argc == 2) {
-        if (ed_load_file(&buffer, argv[1]) != 0) {
-            tool_write_error("ed", "cannot open ", argv[1]);
-            return 1;
+    if (argc - arg > 1) { tool_write_usage("ed", "[-s] [FILE]"); return 1; }
+    tool_array_init(&ed.starts, sizeof(size_t));
+    if (arg < argc) {
+        size_t n = rt_strlen(argv[arg]) + 1U, bytes;
+        ed.path = rt_malloc(n);
+        if (!ed.path || read_file(argv[arg], &ed.text, &bytes)) {
+            tool_write_error("ed", "cannot load ", argv[arg]);
+            status = 1;
+            goto done;
         }
+        size_t count = line_count(&ed.text);
+        if (tool_array_reserve(&ed.starts, count)) {
+            tool_write_error("ed", "cannot index ", argv[arg]);
+            status = 1;
+            goto done;
+        }
+        memcpy(ed.path, argv[arg], n);
+        ed.current = ed.starts.count = count;
+        index_lines(&ed, 0, 0, ed.text.size);
     }
-
-    while (ed_read_line(&reader, command, sizeof(command)) > 0) {
-        size_t pos = 0;
-        size_t start = 0;
-        size_t end = 0;
-        int has_range = 0;
-        char op;
-
-        ed_trim_newline(command);
-
-        if (ed_parse_range(command, &buffer, &pos, &start, &end, &has_range) != 0) {
-            ed_print_error();
-            continue;
+    tool_record_reader_init(&reader, 0, '\n');
+    for (;;) {
+        int more;
+        if (tool_record_reader_next_buffer(&reader, &line, &more) ||
+            (more && rt_strlen((char *)line.data) != line.size)) {
+            tool_write_error("ed", "invalid command input or read error", 0);
+            status = 1;
+            break;
         }
-
-        while (command[pos] == ' ' || command[pos] == '\t') {
-            pos += 1U;
+        if (!more) {
+            if (ed.version != ed.saved) {
+                if (!warned) rt_write_line(2, "?");
+                status = 1;
+            }
+            break;
         }
-
-        op = command[pos];
-        if (op == '\0') {
-            if (!has_range || end == 0 || end > buffer.count) {
-                ed_print_error();
-                continue;
-            }
-            buffer.current = end;
-            rt_write_line(1, buffer.lines[end - 1U]);
-            continue;
-        }
-
-        if ((op == 'p' || op == 'n' || op == 'd' || op == 'c' || op == 's' || op == 'g') && !has_range) {
-            if (buffer.current == 0 || buffer.current > buffer.count) {
-                if (op == 'g') {
-                    if (buffer.count == 0U) {
-                        ed_print_error();
-                        continue;
-                    }
-                    start = 1U;
-                    end = buffer.count;
-                    has_range = buffer.count > 0U;
-                } else {
-                    ed_print_error();
-                    continue;
-                }
-            } else if (op == 'g') {
-                start = 1U;
-                end = buffer.count;
-                has_range = buffer.count > 0U;
-            } else {
-                start = buffer.current;
-                end = buffer.current;
-                has_range = 1;
-            }
-        }
-
-        if (has_range && (start == 0 || end == 0 || start > end || end > buffer.count)) {
-            ed_print_error();
-            continue;
-        }
-
-        if (op == 'p') {
-            ed_print_range(&buffer, start - 1U, end - 1U, 0);
-            buffer.current = end;
-        } else if (op == 'n') {
-            ed_print_range(&buffer, start - 1U, end - 1U, 1);
-            buffer.current = end;
-        } else if (op == 'd') {
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_delete_range(&buffer, start - 1U, end - 1U) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'a') {
-            size_t insert_after = has_range ? end : buffer.current;
-            if (insert_after > buffer.count) {
-                ed_print_error();
-                continue;
-            }
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_insert_after(&buffer, insert_after, &reader) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'i') {
-            size_t insert_before = has_range ? start - 1U : (buffer.current == 0 ? 0 : buffer.current - 1U);
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_insert_after(&buffer, insert_before, &reader) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'c') {
-            size_t insert_at = start - 1U;
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_delete_range(&buffer, start - 1U, end - 1U) != 0 || ed_insert_after(&buffer, insert_at, &reader) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'r') {
-            const char *path = buffer.path;
-            unsigned long long bytes_read = 0ULL;
-            size_t insert_after = has_range ? end : buffer.current;
-
-            while (command[pos] != '\0' && command[pos] != ' ' && command[pos] != '\t') {
-                pos += 1U;
-            }
-            while (command[pos] == ' ' || command[pos] == '\t') {
-                pos += 1U;
-            }
-            if (command[pos] != '\0') {
-                path = command + pos;
-            }
-            if (insert_after > buffer.count || path[0] == '\0') {
-                ed_print_error();
-                continue;
-            }
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_read_file_after(&buffer, insert_after, path, &bytes_read) != 0) {
-                ed_print_error();
-            } else {
-                rt_write_uint(1, bytes_read);
-                rt_write_char(1, '\n');
-            }
-        } else if (op == 'w') {
-            const char *path = buffer.path;
-            while (command[pos] != '\0' && command[pos] != ' ' && command[pos] != '\t') {
-                pos += 1U;
-            }
-            while (command[pos] == ' ' || command[pos] == '\t') {
-                pos += 1U;
-            }
-            if (command[pos] != '\0') {
-                path = command + pos;
-                rt_copy_string(buffer.path, sizeof(buffer.path), path);
-            }
-            if (path[0] == '\0' || ed_write_file(&buffer, path) != 0) {
-                ed_print_error();
-            } else {
-                buffer.modified = 0;
-            }
-        } else if (op == 'q' || op == 'Q') {
-            return 0;
-        } else if (op == 's') {
-            (void)ed_save_undo(&undo, &buffer);
-            if (ed_apply_substitute(&buffer, start, end, command + pos) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'g') {
-            ed_save_undo(&undo, &buffer);
-            if (ed_apply_global(&buffer, start, end, command + pos) != 0) {
-                ed_print_error();
-            }
-        } else if (op == 'u') {
-            if (ed_restore_undo(&undo, &buffer) != 0) {
-                ed_print_error();
-            }
-        } else if (tool_starts_with(command + pos, "H")) {
-            rt_write_line(1, "p n a i c d s g r u w q");
-        } else {
-            ed_print_error();
+        rt_trim_newline((char *)line.data);
+        int result = command(&ed, &reader, (char *)line.data, warned);
+        if (result == QUIT) break;
+        warned = result == WARN;
+        if (result) {
+            rt_write_line(2, "?");
+            if (!warned) status = 1;
         }
     }
-
-    return 0;
+done:
+    tool_byte_buffer_free(&line);
+    tool_byte_buffer_free(&ed.text);
+    tool_byte_buffer_free(&ed.undo.text);
+    tool_array_free(&ed.starts);
+    rt_free(ed.path);
+    return status;
 }

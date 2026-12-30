@@ -479,7 +479,13 @@ foreach ($tool in $selectedTools) {
     $linkFlags = $windowsLdFlags
 
     switch ($kind) {
-        "generic" { $sources += $runtimeSources }
+        "generic" {
+            $sources += $runtimeSources
+            if ($tool -eq "shuf") {
+                $sources += $windowsRandomSource
+                $linkFlags = $windowsTlsLdFlags
+            }
+        }
         "tls" { $sources += $runtimeSources + $tlsSources + $cryptoSources + @($windowsTlsSources); $linkFlags = $windowsTlsLdFlags }
         "image" { $sources += $imageSources + $runtimeSources }
         "pgp" { $sources += $pgpSources + $runtimeSources; $linkFlags = $windowsTlsLdFlags }

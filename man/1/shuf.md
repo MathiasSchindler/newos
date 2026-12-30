@@ -8,8 +8,8 @@ shuf - shuffle lines or generate random permutations
 
 ```
 shuf [-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE] [file]
-shuf -e [-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE] arg ...
-shuf -i LO-HI [-n COUNT] [-r] [-o FILE] [--random-source=FILE]
+shuf -e [-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE] [--] arg ...
+shuf -i LO-HI [-n COUNT] [-r] [-z] [-o FILE] [--random-source=FILE]
 ```
 
 ## DESCRIPTION
@@ -25,17 +25,34 @@ shuf randomly permutes its input lines and writes the result to standard output.
 - sampling with replacement (`-r`)
 - NUL-delimited output (`-z`)
 - writing output to a file (`-o`)
-- seeding from an external random source (`--random-source`)
+- drawing from an external random source (`--random-source`)
 
 ## OPTIONS
 
-- `-n COUNT` — output at most COUNT lines
-- `-r` — allow repetition (sample with replacement)
-- `-z` / `--zero-terminated` — use NUL as the line terminator
-- `-o FILE` / `--output FILE` — write output to FILE instead of standard output
+- `-n COUNT`, `--head-count=COUNT` — output at most COUNT records without
+  replacement. With `-r`, request exactly COUNT draws.
+- `-r`, `--repeat` — sample with replacement. Without `-n` this is finite:
+  one draw per input item, not an endless stream.
+- `-z` / `--zero-terminated` — use NUL instead of newline for both input
+  and output. In newline mode, embedded NUL bytes are preserved.
+- `-o FILE` / `--output FILE` — write to FILE after collecting input.
+  The input and output may be the same file. Empty output truncates FILE.
 - `--random-source=FILE` — read random bytes from FILE instead of the default source
-- `-e` — treat remaining arguments as input lines
-- `-i LO-HI` — generate integers between LO and HI inclusive (no file argument)
+- `-e`, `--echo` — treat operands as input records. Use `--` before
+  operands that look like options.
+- `-i LO-HI`, `--input-range=LO-HI` — signed 64-bit inclusive endpoints,
+  e.g. `-i -5--1`. Small samples use storage proportional to the requested
+  count, not the range. The entire signed 64-bit domain requires `-n`.
+
+## RANDOM SOURCES
+
+The default uses buffered platform random bytes. Bounded draws reject the
+incomplete final bucket instead of reducing every value modulo the bound.
+For repeatable results, supply the same byte stream and options. A short
+seekable source cycles at EOF. An empty or exhausted non-seekable source
+fails when bytes are needed. Repeatedly rejected draws also fail rather
+than hanging or silently switching sources. The output order for a given
+source can differ from older newos versions.
 
 ## LIMITATIONS
 
@@ -44,6 +61,11 @@ shuf randomly permutes its input lines and writes the result to standard output.
 - randomness comes from the project's available platform source and is not
   intended for cryptographic selection
 - no weighted sampling or stable seeding compatibility with GNU coreutils is implemented
+
+## EXIT STATUS
+
+Zero on success, one on invalid options, unavailable randomness, allocation
+or I/O errors, or a request for positive repeat draws from an empty input.
 
 ## EXAMPLES
 

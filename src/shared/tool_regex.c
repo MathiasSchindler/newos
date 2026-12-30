@@ -1162,7 +1162,7 @@ int tool_regex_search_ex(const char *pattern,
 }
 
 static int tool_regex_append_text(char *buffer, size_t buffer_size, size_t *used, const char *text, size_t length) {
-    if (*used + length + 1U > buffer_size) {
+    if (*used >= buffer_size || length >= buffer_size - *used) {
         return -1;
     }
     if (length > 0U) {
@@ -1267,17 +1267,12 @@ static int tool_regex_append_replacement(char *buffer,
     return 0;
 }
 
-int tool_regex_replace(const char *pattern,
-                       const char *replacement,
-                       const char *input,
-                       int ignore_case,
-                       int global,
-                       char *output,
-                       size_t output_size,
-                       int *changed_out) {
+int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *replacement, const char *input,
+                                int global, char *output, size_t output_size, int *changed_out) {
     size_t in_pos = 0U;
     size_t out_pos = 0U;
     int changed = 0;
+    int after_nonempty = 0;
 
     if (pattern == 0 || replacement == 0 || input == 0 || output == 0 || output_size == 0U) {
         return -1;
@@ -1287,12 +1282,13 @@ int tool_regex_replace(const char *pattern,
         *changed_out = 0;
     }
 
-    if (pattern[0] == '\0') {
+    if (pattern->length == 0U) {
         output[0] = '\0';
-        return tool_regex_append_text(output, output_size, &out_pos, input, rt_strlen(input));
+        return tool_regex_append_text(output, output_size, &out_pos, input, rt_strlen(input)) ? TOOL_REGEX_OUTPUT_FULL : 0;
     }
-    if (!ignore_case && tool_regex_classify(pattern) == REGEX_LITERAL && tool_regex_is_plain_replacement(replacement)) {
-        return tool_regex_replace_literal(pattern, rt_strlen(pattern), replacement, rt_strlen(replacement), input, global, output, output_size, changed_out);
+    if (!pattern->ignore_case && pattern->literal && tool_regex_is_plain_replacement(replacement)) {
+        return tool_regex_replace_literal(pattern->pattern, pattern->length, replacement, rt_strlen(replacement),
+                                          input, global, output, output_size, changed_out) ? TOOL_REGEX_OUTPUT_FULL : 0;
     }
 
     output[0] = '\0';
@@ -1301,42 +1297,45 @@ int tool_regex_replace(const char *pattern,
         size_t match_end = 0U;
         ToolRegexCaptures captures;
 
-        if (!tool_regex_search_internal(pattern, input, ignore_case, in_pos, &match_start, &match_end, &captures)) {
-            break;
-        }
+        int found = tool_regex_match_prepared(pattern, input, pattern->ignore_case, in_pos,
+                                              &match_start, &match_end, &captures);
+        if (found < 0) return -1;
+        if (!found) break;
 
-        if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, match_start - in_pos) != 0 ||
-            tool_regex_append_replacement(output, output_size, &out_pos, replacement, &captures) != 0) {
-            return -1;
+        if (!(after_nonempty && match_start == in_pos && match_end == match_start)) {
+            if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, match_start - in_pos) ||
+                tool_regex_append_replacement(output, output_size, &out_pos, replacement, &captures))
+                return TOOL_REGEX_OUTPUT_FULL;
+            changed = 1;
         }
-
-        changed = 1;
-        if (!global) {
-            in_pos = match_end;
-            break;
-        }
-
-        if (match_end > match_start) {
-            in_pos = match_end;
-        } else {
-            if (input[in_pos] == '\0') {
-                break;
-            }
-            if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, 1U) != 0) {
-                return -1;
-            }
-            in_pos += 1U;
+        after_nonempty = match_end != match_start;
+        in_pos = match_end;
+        if (!global || !input[in_pos]) break;
+        if (match_end == match_start) {
+            size_t advance = tool_regex_decode_codepoint(input + in_pos, 0);
+            if (!advance) advance = 1U;
+            if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, advance))
+                return TOOL_REGEX_OUTPUT_FULL;
+            in_pos += advance;
         }
     }
 
     if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, rt_strlen(input + in_pos)) != 0) {
-        return -1;
+        return TOOL_REGEX_OUTPUT_FULL;
     }
 
     if (changed_out != 0) {
         *changed_out = changed;
     }
     return 0;
+}
+
+int tool_regex_replace(const char *pattern, const char *replacement, const char *input, int ignore_case,
+                       int global, char *output, size_t output_size, int *changed_out) {
+    ToolRegexPattern prepared;
+    if (tool_regex_prepare(&prepared, pattern)) return -1;
+    prepared.ignore_case = ignore_case;
+    return tool_regex_replace_prepared(&prepared, replacement, input, global, output, output_size, changed_out) ? -1 : 0;
 }
 
 int tool_regex_replace_ex(const char *pattern,

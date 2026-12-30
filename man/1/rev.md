@@ -12,19 +12,28 @@ rev [-0] [file ...]
 
 ## DESCRIPTION
 
-rev reads lines from files or standard input and writes each line with its grapheme clusters reversed.
+`rev` reads files or standard input and reverses the grapheme clusters within
+each record. A missing final terminator stays missing. Records can span
+reads and are limited by available memory, not by a fixed line length.
 
 ## CURRENT CAPABILITIES
 
 - reversing characters in each line of a file or standard input
 - shared grapheme-aware reversal covering combining marks, variation selectors,
   emoji modifiers, regional-indicator flags, Hangul, and zero-width-joiner sequences
-- ANSI escape/control sequences are preserved as atomic spans
+- ANSI CSI and OSC sequences are preserved as atomic spans, including OSC
+  strings terminated by BEL or ESC followed by a backslash
 - NUL-delimited record mode
 
 ## OPTIONS
 
-- `-0` — use NUL as the record terminator instead of newline
+- `-0`, `--zero-terminated` — use NUL as the record terminator instead of newline
+- `--` — end options. `-` reads standard input.
+
+## EXIT STATUS
+
+Zero on success, one on invalid usage or an input, allocation or output
+error. An output failure stops processing.
 
 ## LIMITATIONS
 
