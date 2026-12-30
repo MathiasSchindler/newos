@@ -29,6 +29,24 @@ const char *tool_macho_arm64_relocation_name(unsigned int type) {
     return "UNKNOWN";
 }
 
+const char *tool_elf_x86_64_relocation_name(unsigned int type) {
+    switch (type) {
+        case 0: return "R_X86_64_NONE";
+        case 1: return "R_X86_64_64";
+        case 2: return "R_X86_64_PC32";
+        case 4: return "R_X86_64_PLT32";
+        case 6: return "R_X86_64_GLOB_DAT";
+        case 7: return "R_X86_64_JUMP_SLOT";
+        case 8: return "R_X86_64_RELATIVE";
+        case 9: return "R_X86_64_GOTPCREL";
+        case 10: return "R_X86_64_32";
+        case 11: return "R_X86_64_32S";
+        case 41: return "R_X86_64_GOTPCRELX";
+        case 42: return "R_X86_64_REX_GOTPCRELX";
+        default: return "R_X86_64_OTHER";
+    }
+}
+
 int tool_symbol_type_is_function(const char *type) {
     return rt_strcmp(type, "T") == 0 || rt_strcmp(type, "t") == 0 ||
            rt_strcmp(type, "W") == 0 || rt_strcmp(type, "w") == 0;

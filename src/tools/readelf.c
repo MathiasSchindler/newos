@@ -504,19 +504,6 @@ static const char *elf_dynamic_tag_name(long long tag) {
     return "OTHER";
 }
 
-static const char *elf_x86_64_relocation_name(unsigned int type) {
-    if (type == 0U) return "R_X86_64_NONE";
-    if (type == 1U) return "R_X86_64_64";
-    if (type == 2U) return "R_X86_64_PC32";
-    if (type == 6U) return "R_X86_64_GLOB_DAT";
-    if (type == 7U) return "R_X86_64_JUMP_SLOT";
-    if (type == 8U) return "R_X86_64_RELATIVE";
-    if (type == 10U) return "R_X86_64_32";
-    if (type == 11U) return "R_X86_64_32S";
-    if (type == 42U) return "R_X86_64_REX_GOTPCRELX";
-    return "R_X86_64_OTHER";
-}
-
 static const char *elf_symbol_bind_name(unsigned int bind) {
     if (bind == 0U) return "LOCAL";
     if (bind == 1U) return "GLOBAL";
@@ -2853,7 +2840,7 @@ static void print_relocations(int fd, const ElfHeaderInfo *header, const ElfSect
                 tool_write_hex_value(1, offset);
                 rt_write_cstr(1, " type=");
                 if (header->machine == 62U) {
-                    rt_write_cstr(1, elf_x86_64_relocation_name(type));
+                    rt_write_cstr(1, tool_elf_x86_64_relocation_name(type));
                 } else {
                     rt_write_uint(1, type);
                 }

@@ -209,7 +209,7 @@ static int nm_macho_file(int fd) {
     size_t read_size;
 
     if (object_macho_parse_header(fd, nm_object_base, 0ULL, &header) != 0 ||
-        object_macho_load_layout(fd, nm_object_base, 0ULL, &header, sections, MACHO_MAX_SECTIONS, MACHO_MAX_COMMANDS, &section_count, &symtab) != 0) {
+        object_macho_load_layout(fd, nm_object_base, 0ULL, &header, sections, MACHO_MAX_SECTIONS, MACHO_MAX_COMMANDS, &section_count, &symtab, 0) != 0) {
         return -1;
     }
     if (symtab.strsize == 0U || symtab.stroff == 0U) {

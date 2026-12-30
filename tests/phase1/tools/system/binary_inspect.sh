@@ -265,6 +265,18 @@ assert_file_contains "$WORK_DIR/objdump_pe_contents.out" '^Contents of section \
 assert_file_contains "$WORK_DIR/objdump_pe_contents.out" '90 90 c3 00' "objdump -s did not include PE section bytes"
 assert_command_succeeds "${TEST_BIN_DIR}/objdump" -t "$WORK_DIR/pe64.exe" > "$WORK_DIR/objdump_pe_symbols.out"
 assert_file_contains "$WORK_DIR/objdump_pe_symbols.out" 'Symbol dumping for PE/COFF inputs is not implemented yet\.' "objdump -t did not report the PE symbol limitation"
+assert_command_succeeds "$TEST_BIN_DIR/objdump" --json -d -j.text --start-address=0x140001002 \
+    --stop-address=0x140001003 "$WORK_DIR/pe64.exe" > "$WORK_DIR/pe_instruction"
+assert_file_contains "$WORK_DIR/pe_instruction" '"bytes":"c3".*"mnemonic":"ret"' "PE address filter missed ret"
+assert_text_equals "$(grep -c '"event":"instruction"' "$WORK_DIR/pe_instruction")" 1 "PE range was not half-open"
+assert_command_succeeds "$TEST_BIN_DIR/objdump" -D -j .rdata "$WORK_DIR/pe64.exe" > "$WORK_DIR/pe_data"
+assert_file_contains "$WORK_DIR/pe_data" '^Disassembly of section \.rdata:' "objdump -D skipped PE data"
+cp "$WORK_DIR/pe64.exe" "$WORK_DIR/arm64.exe"
+printf '\144\252' | dd of="$WORK_DIR/arm64.exe" bs=1 seek=132 conv=notrunc 2>/dev/null
+printf '\300\003\137\326' | dd of="$WORK_DIR/arm64.exe" bs=1 seek=512 conv=notrunc 2>/dev/null
+assert_command_succeeds "$TEST_BIN_DIR/objdump" -fd "$WORK_DIR/arm64.exe" > "$WORK_DIR/arm64_pe"
+assert_file_contains "$WORK_DIR/arm64_pe" 'file format pei-aarch64' "objdump misidentified PE ARM64"
+assert_file_contains "$WORK_DIR/arm64_pe" '^0x140001000:.*ret$' "PE ARM64 instruction missing"
 
 assert_command_succeeds "${TEST_BIN_DIR}/strip" -v -o "$WORK_DIR/pe64.stripped.exe" "$WORK_DIR/pe64.exe" > "$WORK_DIR/strip_pe_verbose.out"
 assert_file_contains "$WORK_DIR/strip_pe_verbose.out" 'PE/COFF' "strip -v did not report PE/COFF handling"

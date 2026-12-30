@@ -54,7 +54,7 @@ int object_macho_select_fat_slice(int fd, unsigned int preferred_cputype, unsign
 int object_macho_parse_header(int fd, unsigned long long base, unsigned long long object_size, ObjectMachHeaderInfo *info);
 int object_macho_load_sections(int fd, unsigned long long base, unsigned long long object_size, const ObjectMachHeaderInfo *header, ObjectMachSectionInfo *sections, unsigned int max_sections, unsigned int max_commands, unsigned int *section_count_out);
 int object_macho_load_symtab(int fd, unsigned long long base, unsigned long long object_size, const ObjectMachHeaderInfo *header, ObjectMachSymtabInfo *symtab, unsigned int max_commands);
-int object_macho_load_layout(int fd, unsigned long long base, unsigned long long object_size, const ObjectMachHeaderInfo *header, ObjectMachSectionInfo *sections, unsigned int max_sections, unsigned int max_commands, unsigned int *section_count_out, ObjectMachSymtabInfo *symtab);
+int object_macho_load_layout(int fd, unsigned long long base, unsigned long long object_size, const ObjectMachHeaderInfo *header, ObjectMachSectionInfo *sections, unsigned int max_sections, unsigned int max_commands, unsigned int *section_count_out, ObjectMachSymtabInfo *symtab, unsigned long long *entry_out);
 int object_elf_load_sections(int fd, unsigned long long base, unsigned long long object_size, unsigned long long section_header_offset, unsigned int section_count, unsigned int section_entry_size, ObjectElfSectionInfo *sections, unsigned int max_sections);
 int object_elf_load_name_table(int fd, unsigned long long base, unsigned long long object_size, unsigned int shstrndx, unsigned int shnum, unsigned long long section_offset, unsigned long long section_size, char *buffer, size_t buffer_capacity, size_t *size_out);
 

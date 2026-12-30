@@ -2,12 +2,14 @@
 #include "archive_util.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include <limits.h>
 
 #define OBJECT_MACHO_MAGIC_64 0xfeedfacfU
 #define OBJECT_MACHO_LC_SEGMENT_64 0x19U
 #define OBJECT_MACHO_LC_SYMTAB 0x2U
 
 int object_read_region(int fd, unsigned long long base, unsigned long long object_size, unsigned long long offset, unsigned char *buffer, size_t count) {
+    if (base > LLONG_MAX || offset > LLONG_MAX - base || count > LLONG_MAX - base - offset) return -1;
     if (object_size != 0ULL && ((unsigned long long)count > object_size || offset > object_size - (unsigned long long)count)) {
         return -1;
     }
@@ -28,7 +30,7 @@ int object_macho_select_fat_slice(int fd, unsigned int preferred_cputype, unsign
     magic = tool_read_u32_le(header + 0);
     if (magic != OBJECT_MACHO_FAT_MAGIC_LE && magic != OBJECT_MACHO_FAT_MAGIC_64_LE) return -1;
     arch_count = tool_read_u32_be(header + 4);
-    if (arch_count > max_arches) return -1;
+    if (!arch_count || arch_count > max_arches) return -1;
     for (index = 0U; index < arch_count; ++index) {
         unsigned char raw[32];
         unsigned int entry_size = magic == OBJECT_MACHO_FAT_MAGIC_64_LE ? 32U : 20U;
@@ -42,6 +44,8 @@ int object_macho_select_fat_slice(int fd, unsigned int preferred_cputype, unsign
         slice_offset = magic == OBJECT_MACHO_FAT_MAGIC_64_LE ? tool_read_u64_be(raw + 8) : (unsigned long long)tool_read_u32_be(raw + 8);
         slice_size = magic == OBJECT_MACHO_FAT_MAGIC_64_LE ? tool_read_u64_be(raw + 16) : (unsigned long long)tool_read_u32_be(raw + 12);
         if (cputype == preferred_cputype || index == 0U) {
+            if (slice_offset < 8ULL + (unsigned long long)arch_count * entry_size || !slice_size ||
+                slice_offset > LLONG_MAX || slice_size > LLONG_MAX - slice_offset) return -1;
             *offset_out = slice_offset;
             if (size_out != 0) {
                 *size_out = slice_size;
@@ -82,11 +86,16 @@ int object_macho_load_layout(int fd,
                              unsigned int max_sections,
                              unsigned int max_commands,
                              unsigned int *section_count_out,
-                             ObjectMachSymtabInfo *symtab) {
+                             ObjectMachSymtabInfo *symtab,
+                             unsigned long long *entry_out) {
     unsigned int command_index;
     unsigned long long command_offset = 32ULL;
     unsigned int section_count = 0U;
+    unsigned long long commands_end = command_offset + header->sizeofcmds;
+    unsigned long long entry_offset = 0ULL, text_addr = 0ULL, text_file = 0ULL, text_size = 0ULL;
+    int have_main = 0;
 
+    if (entry_out) *entry_out = 0ULL;
     if (section_count_out != 0) {
         *section_count_out = 0U;
     }
@@ -96,7 +105,7 @@ int object_macho_load_layout(int fd,
         symtab->stroff = 0U;
         symtab->strsize = 0U;
     }
-    if (header->ncmds > max_commands) {
+    if (header->ncmds > max_commands || (object_size && commands_end > object_size)) {
         return -1;
     }
 
@@ -105,16 +114,19 @@ int object_macho_load_layout(int fd,
         unsigned int command;
         unsigned int command_size;
 
-        if (object_read_region(fd, base, object_size, command_offset, command_header, 8U) != 0) {
+        if (commands_end - command_offset < 8U ||
+            object_read_region(fd, base, object_size, command_offset, command_header, 8U) != 0) {
             return -1;
         }
         command = tool_read_u32_le(command_header + 0);
         command_size = tool_read_u32_le(command_header + 4);
-        if (command_size < 8U) {
+        if (command_size < 8U || (command_size & 7U) || command_size > commands_end - command_offset ||
+            (command == OBJECT_MACHO_LC_SEGMENT_64 && command_size < 72U) ||
+            (command == OBJECT_MACHO_LC_SYMTAB && command_size < 24U)) {
             return -1;
         }
 
-        if (command == OBJECT_MACHO_LC_SEGMENT_64 && command_size >= 72U && sections != 0) {
+        if (command == OBJECT_MACHO_LC_SEGMENT_64 && (sections || entry_out)) {
             unsigned char segment[72];
             unsigned int nsects;
             unsigned int section_index;
@@ -124,11 +136,17 @@ int object_macho_load_layout(int fd,
                 return -1;
             }
             tool_copy_printable_bytes(segment_name, sizeof(segment_name), segment + 8, 16U);
+            if (entry_out && rt_strcmp(segment_name, "__TEXT") == 0) {
+                text_addr = tool_read_u64_le(segment + 24);
+                text_file = tool_read_u64_le(segment + 40);
+                text_size = tool_read_u64_le(segment + 48);
+                if (object_size && (text_file > object_size || text_size > object_size - text_file)) return -1;
+            }
             nsects = tool_read_u32_le(segment + 64);
             if (nsects > (command_size - 72U) / 80U) {
                 return -1;
             }
-            for (section_index = 0U; section_index < nsects; ++section_index) {
+            for (section_index = 0U; sections && section_index < nsects; ++section_index) {
                 unsigned char raw[80];
                 unsigned long long section_offset = command_offset + 72ULL + ((unsigned long long)section_index * 80ULL);
 
@@ -154,7 +172,12 @@ int object_macho_load_layout(int fd,
                 sections[section_count].reserved2 = tool_read_u32_le(raw + 72);
                 section_count += 1U;
             }
-        } else if (command == OBJECT_MACHO_LC_SYMTAB && command_size >= 24U && symtab != 0) {
+        } else if (entry_out && command == 0x80000028U) { /* LC_MAIN */
+            if (have_main || command_size < 24U ||
+                object_read_region(fd, base, object_size, command_offset, command_header, 24U) != 0) return -1;
+            entry_offset = tool_read_u64_le(command_header + 8);
+            have_main = 1;
+        } else if (command == OBJECT_MACHO_LC_SYMTAB && symtab != 0) {
             if (object_read_region(fd, base, object_size, command_offset, command_header, sizeof(command_header)) != 0) {
                 return -1;
             }
@@ -166,6 +189,12 @@ int object_macho_load_layout(int fd,
         command_offset += (unsigned long long)command_size;
     }
 
+    if (command_offset != commands_end) return -1;
+    if (have_main) {
+        if (entry_offset < text_file || entry_offset - text_file >= text_size ||
+            entry_offset - text_file > ULLONG_MAX - text_addr) return -1;
+        *entry_out = text_addr + (entry_offset - text_file);
+    }
     if (section_count_out != 0) {
         *section_count_out = section_count;
     }
@@ -180,7 +209,7 @@ int object_macho_load_sections(int fd,
                                unsigned int max_sections,
                                unsigned int max_commands,
                                unsigned int *section_count_out) {
-    return object_macho_load_layout(fd, base, object_size, header, sections, max_sections, max_commands, section_count_out, 0);
+    return object_macho_load_layout(fd, base, object_size, header, sections, max_sections, max_commands, section_count_out, 0, 0);
 }
 
 int object_macho_load_symtab(int fd,
@@ -189,7 +218,7 @@ int object_macho_load_symtab(int fd,
                              const ObjectMachHeaderInfo *header,
                              ObjectMachSymtabInfo *symtab,
                              unsigned int max_commands) {
-    return object_macho_load_layout(fd, base, object_size, header, 0, 0U, max_commands, 0, symtab);
+    return object_macho_load_layout(fd, base, object_size, header, 0, 0U, max_commands, 0, symtab, 0);
 }
 
 int object_elf_load_sections(int fd,
@@ -204,6 +233,7 @@ int object_elf_load_sections(int fd,
 
     if (section_count == 0U) return 0;
     if (sections == 0 || section_count > max_sections || section_entry_size < 64U) return -1;
+    if (section_header_offset > ULLONG_MAX - (unsigned long long)section_count * section_entry_size) return -1;
 
     for (index = 0U; index < section_count; ++index) {
         unsigned char raw[64];
