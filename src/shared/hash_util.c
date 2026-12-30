@@ -35,18 +35,26 @@ void hash_to_hex(const unsigned char *digest, size_t digest_size, char *hex_out)
     hex_out[digest_size * 2U] = '\0';
 }
 
-int hash_print_digest_line(const unsigned char *digest, size_t digest_size, const char *label, int binary_mode, int zero_terminated) {
+static int hash_print_digest_line(const unsigned char *digest, size_t digest_size, const char *label,
+                                  const HashSumFormat *format) {
     char hex[HASH_SHA512_SIZE * 2 + 1];
-
+    int escape = format->escape_names && !format->zero_terminated &&
+                 (tool_contains_char(label, '\\') || tool_contains_char(label, '\n'));
     hash_to_hex(digest, digest_size, hex);
-    if (rt_write_cstr(1, hex) != 0 ||
-        rt_write_char(1, ' ') != 0 ||
-        rt_write_char(1, binary_mode ? '*' : ' ') != 0 ||
-        rt_write_cstr(1, label) != 0 ||
-        rt_write_char(1, zero_terminated ? '\0' : '\n') != 0) {
-        return -1;
+    if (escape && rt_write_char(1, '\\')) return -1;
+    if (format->tag) {
+        if (rt_write_cstr(1, format->tag) || rt_write_cstr(1, " (")) return -1;
+    } else if (rt_write_cstr(1, hex) || rt_write_cstr(1, format->binary_mode ? " *" : "  ")) return -1;
+    if (escape) {
+        for (const char *p = label; *p; ++p) {
+            if (*p != '\\' && *p != '\n') continue;
+            if (rt_write_all(1, label, (size_t)(p - label)) || rt_write_cstr(1, *p == '\\' ? "\\\\" : "\\n")) return -1;
+            label = p + 1;
+        }
     }
-    return 0;
+    if (rt_write_cstr(1, label)) return -1;
+    if (format->tag && (rt_write_cstr(1, ") = ") || rt_write_cstr(1, hex))) return -1;
+    return rt_write_char(1, format->zero_terminated ? '\0' : '\n');
 }
 
 static int hash_path_is_stdin(const char *path) {
@@ -108,15 +116,9 @@ int hash_read_record(int fd, int zero_terminated, char *buffer, size_t buffer_si
     return 1;
 }
 
-int hash_parse_check_record(const char *record, size_t digest_size, unsigned char *expected_digest, const char **path_out) {
+int hash_parse_hex_digest(const char *record, size_t digest_size, unsigned char *expected_digest) {
     size_t index = 0;
-    size_t i;
-
-    if (record[0] == '\0') {
-        return 1;
-    }
-
-    for (i = 0; i < digest_size; ++i) {
+    for (size_t i = 0; i < digest_size; ++i) {
         int high;
         int low;
 
@@ -130,7 +132,13 @@ int hash_parse_check_record(const char *record, size_t digest_size, unsigned cha
         }
         expected_digest[i] = (unsigned char)((high << 4) | low);
     }
+    return 0;
+}
 
+int hash_parse_check_record(const char *record, size_t digest_size, unsigned char *expected_digest, const char **path_out) {
+    size_t index = digest_size * 2U;
+    if (record[0] == '\0') return 1;
+    if (hash_parse_hex_digest(record, digest_size, expected_digest)) return -1;
     if (record[index] != ' ' && record[index] != '*') {
         return -1;
     }
@@ -241,7 +249,7 @@ static int hash_sum_file_range(size_t begin, size_t end, unsigned int worker_ind
     return 0;
 }
 
-static int hash_sum_print_results(const char *tool_name, size_t digest_size, char **paths, HashSumResult *results, size_t count, int binary_mode, int zero_terminated) {
+static int hash_sum_print_results(const char *tool_name, size_t digest_size, char **paths, HashSumResult *results, size_t count, const HashSumFormat *format) {
     int exit_code = 0;
     size_t index;
 
@@ -254,7 +262,7 @@ static int hash_sum_print_results(const char *tool_name, size_t digest_size, cha
             continue;
         }
         if (results[index].status != HASH_SUM_STATUS_OK ||
-            hash_print_digest_line(results[index].digest, digest_size, paths[index], binary_mode, zero_terminated) != 0) {
+            hash_print_digest_line(results[index].digest, digest_size, paths[index], format) != 0) {
             rt_write_cstr(2, tool_name);
             rt_write_cstr(2, ": failed on ");
             rt_write_line(2, paths[index]);
@@ -264,7 +272,7 @@ static int hash_sum_print_results(const char *tool_name, size_t digest_size, cha
     return exit_code;
 }
 
-static int hash_sum_files_parallel(const char *tool_name, size_t digest_size, HashStreamFunction hash_stream, int binary_mode, int zero_terminated, int file_count, char **paths) {
+static int hash_sum_files_parallel(const char *tool_name, size_t digest_size, HashStreamFunction hash_stream, const HashSumFormat *format, int file_count, char **paths) {
     RtTaskPool pool;
     HashSumBatch batch;
     HashSumResult *results;
@@ -287,12 +295,40 @@ static int hash_sum_files_parallel(const char *tool_name, size_t digest_size, Ha
         rt_task_pool_destroy(&pool);
     }
     if (result == 0) {
-        result = hash_sum_print_results(tool_name, digest_size, paths, results, (size_t)file_count, binary_mode, zero_terminated);
+        result = hash_sum_print_results(tool_name, digest_size, paths, results, (size_t)file_count, format);
     } else {
         result = 1;
     }
     rt_free(results);
     return result;
+}
+
+int hash_sum_files(const char *tool_name, size_t digest_size, HashStreamFunction hash_stream,
+                   const HashSumFormat *format, int count, char **paths) {
+    char *stdin_path = "-";
+    int status = 0;
+    if (!digest_size || digest_size > HASH_SHA512_SIZE) {
+        tool_write_error(tool_name, "invalid digest size", 0);
+        return 1;
+    }
+    if (!count) {
+        paths = &stdin_path;
+        count = 1;
+    }
+    if (count > 1) {
+        int i = 0;
+        while (i < count && !hash_path_is_stdin(paths[i])) ++i;
+        if (i == count) {
+            int parallel = hash_sum_files_parallel(tool_name, digest_size, hash_stream, format, count, paths);
+            if (parallel >= 0) return parallel;
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        HashSumResult result;
+        result.status = hash_sum_file(paths[i], hash_stream, result.digest);
+        if (hash_sum_print_results(tool_name, digest_size, paths + i, &result, 1U, format)) status = 1;
+    }
+    return status;
 }
 
 int hash_sum_main(int argc, char **argv, const char *tool_name, size_t digest_size, HashStreamFunction hash_stream, int allow_binary_mode) {
@@ -398,50 +434,8 @@ int hash_sum_main(int argc, char **argv, const char *tool_name, size_t digest_si
         return exit_code;
     }
 
-    if (argi >= argc) {
-        unsigned char digest[HASH_SHA512_SIZE];
-        if (hash_stream(0, digest) != 0 || hash_print_digest_line(digest, digest_size, "-", binary_mode, zero_terminated) != 0) {
-            return 1;
-        }
-        return 0;
-    }
-
-    for (i = argi; i < argc; ++i) {
-        if (hash_path_is_stdin(argv[i])) {
-            break;
-        }
-    }
-    if (i >= argc && argc - argi > 1) {
-        int parallel_result = hash_sum_files_parallel(tool_name, digest_size, hash_stream, binary_mode, zero_terminated, argc - argi, argv + argi);
-        if (parallel_result >= 0) {
-            return parallel_result;
-        }
-    }
-
-    for (i = argi; i < argc; ++i) {
-        int fd;
-        int should_close;
-        unsigned char digest[HASH_SHA512_SIZE];
-
-        if (tool_open_input(argv[i], &fd, &should_close) != 0) {
-            rt_write_cstr(2, tool_name);
-            rt_write_cstr(2, ": cannot open ");
-            rt_write_line(2, argv[i]);
-            exit_code = 1;
-            continue;
-        }
-
-        if (hash_stream(fd, digest) != 0 || hash_print_digest_line(digest, digest_size, argv[i], binary_mode, zero_terminated) != 0) {
-            rt_write_cstr(2, tool_name);
-            rt_write_cstr(2, ": failed on ");
-            rt_write_line(2, argv[i]);
-            exit_code = 1;
-        }
-
-        tool_close_input(fd, should_close);
-    }
-
-    return exit_code;
+    HashSumFormat format = {binary_mode, zero_terminated, 0, 0};
+    return hash_sum_files(tool_name, digest_size, hash_stream, &format, argc - argi, argv + argi);
 }
 
 int hash_md5_stream(int fd, unsigned char out[HASH_MD5_SIZE]) {

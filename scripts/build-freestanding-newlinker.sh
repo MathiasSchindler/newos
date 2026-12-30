@@ -627,7 +627,7 @@ for tool in $TOOLS; do
         append_unique_source tool_sources "$src"
       done
       ;;
-    md5sum|sha1sum|sha256sum|sha512sum)
+    md5sum|sha1sum|sha256sum|sha512sum|shasum)
       for src in "${HASH_SOURCES[@]}"; do append_unique_source tool_sources "$src"; done
       ;;
     imginfo|imgcheck|imgmeta|c2pa)

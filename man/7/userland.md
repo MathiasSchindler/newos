@@ -26,7 +26,8 @@ The project already has working coverage across several major tool families:
 - text and streams: `cat`, `grep`, `sed`, `awk`, `sort`, `cut`, `tr`, `wc`,
   `head`, `tail`, `join`, `comm`, `paste`, `split`, `csplit`, `xargs`, `tee`,
   `fmt`, `fold`, `column`, `nl`, `tac`, `rev`, `uniq`, `seq`, `shuf`, `expand`,
-  `unexpand`, `ed`, `bc`, `ripgrep`, and `rg`
+  `unexpand`, `ed`, `bc`, `stats`, `ripgrep`, and `rg`
+- checksums: `md5sum`, `sha1sum`, `sha256sum`, `sha512sum`, and `shasum`
 - system and reporting: `init`, `getty`, `login`, `dmesg`, `logger`, `stty`,
   `ps`, `pstree`, `top`, `free`, `uptime`, `who`, `users`, `groups`, `id`,
   `whoami`, `hostname`, `uname`, `date`, `sleep`, `watch`, `time`, `kill`,

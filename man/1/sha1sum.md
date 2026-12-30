@@ -55,4 +55,4 @@ JSON mode limitation: full structured output for this tool is not implemented ye
 
 ## SEE ALSO
 
-md5sum, sha256sum, sha512sum
+md5sum, sha256sum, sha512sum, shasum

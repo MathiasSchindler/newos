@@ -34,7 +34,7 @@ mkdir -p "$WORK_DIR/multi"
 printf 'multi-alpha\n' > "$WORK_DIR/multi/a.txt"
 printf 'multi-beta\n' > "$WORK_DIR/multi/b.txt"
 printf 'multi-gamma\n' > "$WORK_DIR/multi/c.txt"
-for tool in md5sum sha1sum sha256sum sha512sum; do
+for tool in md5sum sha1sum sha256sum sha512sum shasum; do
     assert_command_succeeds env NEWOS_HASH_WORKERS=1 "${TEST_BIN_DIR}/$tool" "$WORK_DIR/multi/a.txt" "$WORK_DIR/multi/b.txt" "$WORK_DIR/multi/c.txt" > "$WORK_DIR/$tool.multi.serial.out"
     assert_command_succeeds env NEWOS_HASH_WORKERS=4 "${TEST_BIN_DIR}/$tool" "$WORK_DIR/multi/a.txt" "$WORK_DIR/multi/b.txt" "$WORK_DIR/multi/c.txt" > "$WORK_DIR/$tool.multi.parallel.out"
     assert_files_equal "$WORK_DIR/$tool.multi.serial.out" "$WORK_DIR/$tool.multi.parallel.out" "$tool multi-worker output differed from width 1"
@@ -45,3 +45,44 @@ if "${TEST_BIN_DIR}/md5sum" -c "$WORK_DIR/invalid_manifest.txt" > "$WORK_DIR/inv
     fail "md5sum accepted a malformed checksum list"
 fi
 assert_file_contains "$WORK_DIR/invalid_check.err" 'invalid checksum line' "md5sum did not reject the malformed checksum list cleanly"
+
+shasum="$TEST_BIN_DIR/shasum"
+assert_text_equals "$(printf abc | "$shasum")" 'a9993e364706816aba3e25717850c26c9cd0d89d  -' "default SHA-1"
+assert_text_equals "$(printf abc | "$shasum" -a256 -b)" \
+    'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *-' "binary SHA-256"
+"$shasum" --algorithm=512 "$WORK_DIR/sample.txt" > "$WORK_DIR/shasum.out"
+assert_files_equal "$WORK_DIR/shasum.out" "$WORK_DIR/sha512.out" "SHA-512 compatibility"
+"$shasum" -a 256 --tag "$WORK_DIR/sample.txt" > "$WORK_DIR/tag"
+assert_file_contains "$WORK_DIR/tag" '^SHA256 (.*sample.txt) = [0-9a-f]\{64\}$' "SHA-256 tag"
+cat "$WORK_DIR/sha1_binary.out" "$WORK_DIR/tag" "$WORK_DIR/sha512.out" > "$WORK_DIR/mixed"
+"$shasum" -c < "$WORK_DIR/mixed" > "$WORK_DIR/checked"
+assert_text_equals "$(grep -c ': OK$' "$WORK_DIR/checked")" 3 "mixed checksums on stdin"
+"$shasum" --quiet --check "$WORK_DIR/mixed" > "$WORK_DIR/checked"
+[ ! -s "$WORK_DIR/checked" ] || fail "quiet verification produced output"
+cat "$WORK_DIR/invalid_manifest.txt" "$WORK_DIR/mixed" > "$WORK_DIR/partial"
+"$shasum" -cw "$WORK_DIR/partial" > "$WORK_DIR/checked" 2> "$WORK_DIR/warnings"
+assert_file_contains "$WORK_DIR/warnings" 'invalid checksum line' "missing warning"
+if "$shasum" -cs --strict "$WORK_DIR/partial"; then fail "accepted a malformed line with --strict"; fi
+if "$shasum" -c </dev/null 2>/dev/null; then fail "accepted an empty manifest"; fi
+if "$shasum" -a 42 </dev/null 2>/dev/null; then fail "accepted unsupported SHA variant"; fi
+printf 'changed\n' > "$WORK_DIR/sample.txt"
+if "$shasum" -cs "$WORK_DIR/mixed" > "$WORK_DIR/checked"; then fail "accepted a mismatched checksum"; fi
+[ ! -s "$WORK_DIR/checked" ] || fail "status mode printed mismatches"
+cd "$WORK_DIR"
+printf xyz > ' leading space'
+"$shasum" -a 512 ' leading space' > special
+"$shasum" -cs special
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        path='back\slash
+newline'
+        printf xyz > "$path"
+        printf xyz > '*star'
+        "$shasum" "$path" '*star' > escaped
+        assert_file_contains escaped '^\\[0-9a-f].*back\\\\slash\\nnewline$' "filename escaping"
+        "$shasum" -cs escaped
+        "$shasum" -z "$path" > zero
+        "$shasum" -czs zero
+        ;;
+esac
