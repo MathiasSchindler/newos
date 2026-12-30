@@ -4,52 +4,6 @@
 
 #define STATS_USAGE "[-s|--sample] [-p P[,P...]] [--json] [FILE ...]"
 
-static int parse_number(const char *text, double *out) {
-    int negative = *text == '-', decimal = 0, digits = 0, places = 0;
-    unsigned long long mantissa = 0;
-    if (negative || *text == '+') ++text;
-    while (*text) {
-        if (*text == '.' && !decimal) {
-            decimal = 1;
-        } else if (tool_ascii_is_digit(*text)) {
-            digits = 1;
-            if (mantissa < 100000000000000000ULL) {
-                mantissa = mantissa * 10U + (unsigned int)(*text - '0');
-            } else {
-                ++places;
-            }
-            places -= decimal;
-        } else break;
-        ++text;
-    }
-    if (!digits) return -1;
-    if (*text == 'e' || *text == 'E') {
-        ++text;
-        int minus = *text == '-', exponent = 0;
-        if (minus || *text == '+') ++text;
-        if (!tool_ascii_is_digit(*text)) return -1;
-        while (tool_ascii_is_digit(*text)) {
-            if (exponent < 10000) exponent = exponent * 10 + (*text - '0');
-            ++text;
-        }
-        places += minus ? -exponent : exponent;
-    }
-    if (*text) return -1;
-    double value = (double)mantissa;
-    if (mantissa && places) {
-        if (places > 308 || places < -342) return -1;
-        /* Keep each decimal factor exactly representable, even when the
-           final result is subnormal or close to the upper range limit. */
-        while (places > 22) { value *= 1e16; places -= 16; }
-        while (places < -22) { value /= 1e16; places += 16; }
-        if (places < 0) value /= math_pow_int(10.0, -places);
-        else value *= math_pow_int(10.0, places);
-        if (!math_is_finite(value) || !value) return -1;
-    }
-    *out = negative ? -value : value;
-    return 0;
-}
-
 static int read_numbers(ToolArray *values, int fd, const char *path) {
     char buffer[16384], token[1025];
     size_t used = 0;
@@ -71,7 +25,8 @@ static int read_numbers(ToolArray *values, int fd, const char *path) {
             } else if (used) {
                 token[used] = '\0';
                 double value;
-                if (parse_number(token, &value)) {
+                size_t parsed;
+                if (tool_decimal_value(token, used, &value, &parsed) || parsed != used) {
                     tool_write_error("stats", "invalid or out-of-range number in ", path);
                     return -1;
                 }

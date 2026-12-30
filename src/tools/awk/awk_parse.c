@@ -1,543 +1,377 @@
-/*
- * awk_parse.c - awk program parser.
- *
- * Covers: tokenisation helpers (skip_spaces, parse_uint_token,
- * parse_string_literal, parse_regex_literal, parse_compare_operator),
- * expression and statement parsers, and the top-level parse_program entry.
- */
-
 #include "awk_impl.h"
 
+typedef struct {
+    const char *p, *end;
+    AwkProgram *program;
+    AwkState *state;
+    unsigned int depth, loops;
+    AwkClauseKind clause;
+} Parser;
 
-
-static int starts_with_keyword(const char *text, size_t index, const char *keyword) {
-    size_t i = 0;
-
-    while (keyword[i] != '\0') {
-        if (text[index + i] != keyword[i]) {
-            return 0;
-        }
-        i += 1;
-    }
-
-    return !tool_ascii_is_identifier_char(text[index + i]);
+static void *allocate(Parser *s, size_t size) {
+    void *item = rt_arena_alloc(&s->state->program, size);
+    if (item) rt_memset(item, 0, size);
+    return item;
 }
 
-static void skip_spaces(const char *text, size_t *index) {
-    while (text[*index] != '\n' && rt_is_space(text[*index])) {
-        *index += 1;
-    }
-}
-
-static void skip_separators(const char *text, size_t *index) {
-    while (text[*index] == ';' || rt_is_space(text[*index])) ++*index;
-}
-
-static const char *save_text(AwkProgram *program, const char *text, size_t length) {
-    char *dest = program->strings + program->strings_used;
-    if (length >= sizeof(program->strings) - program->strings_used) return 0;
-    memcpy(dest, text, length);
-    dest[length] = '\0';
-    program->strings_used += length + 1U;
-    return dest;
-}
-
-static int parse_uint_token(const char *text, size_t *index, unsigned long long *value_out) {
-    char digits[32];
-    size_t length = 0;
-
-    while (text[*index] >= '0' && text[*index] <= '9' && length + 1 < sizeof(digits)) {
-        digits[length++] = text[*index];
-        *index += 1;
-    }
-    digits[length] = '\0';
-
-    if (length == 0) {
-        return -1;
-    }
-
-    return rt_parse_uint(digits, value_out);
-}
-
-static int parse_identifier(const char *text, size_t *index, char *buffer, size_t buffer_size) {
-    size_t out = 0;
-
-    if (!tool_ascii_is_identifier_start(text[*index]) || buffer == 0 || buffer_size == 0) {
-        return -1;
-    }
-
-    while (tool_ascii_is_identifier_char(text[*index])) {
-        if (out + 1 >= buffer_size) {
-            return -1;
-        }
-        buffer[out++] = text[*index];
-        *index += 1;
-    }
-
-    buffer[out] = '\0';
-    return 0;
-}
-
-static int looks_like_assignment_statement(const char *text, size_t index) {
-    char identifier[AWK_MAX_TEXT];
-    size_t probe = index;
-
-    if (parse_identifier(text, &probe, identifier, sizeof(identifier)) != 0) {
-        return 0;
-    }
-
-    skip_spaces(text, &probe);
-    return text[probe] == '=' && text[probe + 1] != '=';
-}
-
-static int parse_string_literal(const char *text, size_t *index, char *buffer, size_t buffer_size) {
-    size_t out = 0;
-
-    if (text[*index] != '"' || buffer_size == 0) {
-        return -1;
-    }
-
-    *index += 1;
-    while (text[*index] != '\0' && text[*index] != '"') {
-        char ch = text[*index];
-
-        if (ch == '\\' && text[*index + 1] != '\0') {
-            *index += 1;
-            ch = text[*index];
-            if (ch == 'n') {
-                ch = '\n';
-            } else if (ch == 't') {
-                ch = '\t';
-            }
-        }
-
-        if (out + 1 >= buffer_size) {
-            return -1;
-        }
-
-        buffer[out++] = ch;
-        *index += 1;
-    }
-
-    if (text[*index] != '"') {
-        return -1;
-    }
-
-    buffer[out] = '\0';
-    *index += 1;
-    return 0;
-}
-
-static int parse_regex_literal(const char *text, size_t *index, char *buffer, size_t buffer_size) {
-    size_t out = 0;
-
-    if (buffer_size == 0 || text[*index] != '/') {
-        return -1;
-    }
-
-    *index += 1;
-    while (text[*index] != '\0') {
-        if (text[*index] == '/') {
-            break;
-        }
-
-        if (text[*index] == '\\' && text[*index + 1] != '\0') {
-            if (out + 2 >= buffer_size) {
-                return -1;
-            }
-            buffer[out++] = text[*index];
-            *index += 1;
-        }
-
-        if (out + 1 >= buffer_size) {
-            return -1;
-        }
-        buffer[out++] = text[*index];
-        *index += 1;
-    }
-
-    if (text[*index] != '/') {
-        return -1;
-    }
-
-    buffer[out] = '\0';
-    *index += 1;
-    return 0;
-}
-
-static int parse_regex(const char *text, size_t *index, AwkClause *clause, AwkProgram *program) {
-    char *pattern = program->strings + program->strings_used;
-    if (parse_regex_literal(text, index, pattern, sizeof(program->strings) - program->strings_used) != 0 ||
-        tool_regex_prepare(&clause->pattern, pattern) != 0) return -1;
-    program->strings_used += clause->pattern.length + 1U;
-    return 0;
-}
-
-static int parse_compare_operator(const char *text, size_t *index, AwkCompareOp *op_out) {
-    if (text[*index] == '=' && text[*index + 1] == '=') {
-        *op_out = AWK_COMPARE_EQ;
-        *index += 2;
-        return 0;
-    }
-    if (text[*index] == '!' && text[*index + 1] == '=') {
-        *op_out = AWK_COMPARE_NE;
-        *index += 2;
-        return 0;
-    }
-    if (text[*index] == '<' && text[*index + 1] == '=') {
-        *op_out = AWK_COMPARE_LE;
-        *index += 2;
-        return 0;
-    }
-    if (text[*index] == '>' && text[*index + 1] == '=') {
-        *op_out = AWK_COMPARE_GE;
-        *index += 2;
-        return 0;
-    }
-    if (text[*index] == '<') {
-        *op_out = AWK_COMPARE_LT;
-        *index += 1;
-        return 0;
-    }
-    if (text[*index] == '>') {
-        *op_out = AWK_COMPARE_GT;
-        *index += 1;
-        return 0;
-    }
-
-    return -1;
-}
-
-static int parse_expression(const char *text, size_t *index, AwkExpression *expression, AwkProgram *program);
-
-static int parse_pattern(const char *text, size_t *index, AwkClause *clause, AwkProgram *program) {
-    if (text[*index] == '/') {
-        clause->pattern_type = AWK_PATTERN_REGEX;
-        return parse_regex(text, index, clause, program);
-    }
-
-    {
-        size_t saved = *index;
-        AwkExpression expression;
-
-        if (parse_expression(text, index, &expression, program) != 0) {
-            *index = saved;
-            return -1;
-        }
-
-        skip_spaces(text, index);
-        if (text[*index] == '~' || (text[*index] == '!' && text[*index + 1] == '~')) {
-            clause->pattern_type = AWK_PATTERN_EXPR_REGEX;
-            clause->match_expression = expression;
-            clause->match_negated = (text[*index] == '!');
-            *index += (clause->match_negated ? 2U : 1U);
-            skip_spaces(text, index);
-            return parse_regex(text, index, clause, program);
-        }
-
-        if (expression.type == AWK_EXPR_NR || expression.type == AWK_EXPR_NF || expression.type == AWK_EXPR_FNR) {
-            clause->pattern_type = (expression.type == AWK_EXPR_NR)
-                                     ? AWK_PATTERN_NR
-                                     : ((expression.type == AWK_EXPR_NF) ? AWK_PATTERN_NF : AWK_PATTERN_FNR);
-
-            if (parse_compare_operator(text, index, &clause->compare_op) != 0) {
-                clause->compare_op = AWK_COMPARE_NE;
-                clause->compare_value = 0;
-                return 0;
-            }
-
-            skip_spaces(text, index);
-            if (parse_uint_token(text, index, &clause->compare_value) != 0) {
-                return -1;
-            }
-            return 0;
-        }
-
-        *index = saved;
-    }
-
-    return -1;
-}
-
-static int parse_expression(const char *text, size_t *index, AwkExpression *expression, AwkProgram *program) {
-    rt_memset(expression, 0, sizeof(*expression));
-    skip_spaces(text, index);
-
-    if (text[*index] == '$') {
-        *index += 1;
-        if (starts_with_keyword(text, *index, "NF")) {
-            *index += 2;
-            expression->type = AWK_EXPR_LAST_FIELD;
-            program->needs_nf = 1;
-            return 0;
-        }
-        if (parse_uint_token(text, index, &expression->number) != 0) {
-            return -1;
-        }
-        expression->type = (expression->number == 0) ? AWK_EXPR_WHOLE_LINE : AWK_EXPR_FIELD;
-        if (expression->number > program->max_field) program->max_field = expression->number;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "NR")) {
-        expression->type = AWK_EXPR_NR;
-        *index += 2;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "NF")) {
-        expression->type = AWK_EXPR_NF;
-        program->needs_nf = 1;
-        *index += 2;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "FNR")) {
-        expression->type = AWK_EXPR_FNR;
-        *index += 3;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "FILENAME")) {
-        expression->type = AWK_EXPR_FILENAME;
-        *index += 8;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "ARGC")) {
-        expression->type = AWK_EXPR_ARGC;
-        *index += 4;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "FS")) {
-        expression->type = AWK_EXPR_FS;
-        *index += 2;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "OFS")) {
-        expression->type = AWK_EXPR_OFS;
-        *index += 3;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "RS")) {
-        expression->type = AWK_EXPR_RS;
-        *index += 2;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "ORS")) {
-        expression->type = AWK_EXPR_ORS;
-        *index += 3;
-        return 0;
-    }
-
-    if (text[*index] == '"') {
-        char *literal = program->strings + program->strings_used;
-        if (parse_string_literal(text, index, literal, sizeof(program->strings) - program->strings_used) != 0) return -1;
-        program->strings_used += rt_strlen(literal) + 1U;
-        expression->type = AWK_EXPR_STRING;
-        expression->text = literal;
-        return 0;
-    }
-
-    if (text[*index] == '-' || text[*index] == '+' || (text[*index] >= '0' && text[*index] <= '9')) {
-        unsigned long long magnitude;
-        size_t start = *index;
-        if (text[*index] == '-' || text[*index] == '+') ++*index;
-        if (text[start] == '+') ++start;
-        if (parse_uint_token(text, index, &magnitude) != 0) return -1;
-        while (start + 1U < *index && text[start] == '0') ++start;
-        if (text[*index] == '.') {
-            ++*index;
-            while (text[*index] >= '0' && text[*index] <= '9') ++*index;
-        }
-        expression->type = AWK_EXPR_NUMBER;
-        expression->text = save_text(program, text + start, *index - start);
-        return expression->text ? 0 : -1;
-    }
-
-    if (tool_ascii_is_identifier_start(text[*index])) {
-        char name[AWK_MAX_TEXT];
-        if (parse_identifier(text, index, name, sizeof(name)) != 0) return -1;
-        expression->type = AWK_EXPR_VARIABLE;
-        expression->text = save_text(program, name, rt_strlen(name));
-        return expression->text ? 0 : -1;
-    }
-
-    return -1;
-}
-
-static int parse_output_statement(const char *text, size_t *index, AwkStatement *statement, int is_printf,
-                                  AwkProgram *program) {
-    size_t keyword_length = is_printf ? 6U : 5U;
-
-    statement->expression_count = 0U;
-    statement->kind = is_printf ? AWK_STATEMENT_PRINTF : AWK_STATEMENT_PRINT;
-    *index += keyword_length;
-    skip_spaces(text, index);
-
-    if (text[*index] == '\0' || text[*index] == ';' || text[*index] == '}' || text[*index] == '\n') {
-        return is_printf ? -1 : 0;
-    }
+static void spaces(Parser *s) {
     for (;;) {
-        if (statement->expression_count >= AWK_MAX_EXPRESSIONS) {
-            return -1;
-        }
-
-        if (parse_expression(text, index, &statement->expressions[statement->expression_count], program) != 0) {
-            return -1;
-        }
-        statement->expression_count += 1;
-
-        skip_spaces(text, index);
-        if (text[*index] != ',') break;
-        *index += 1;
-        while (rt_is_space(text[*index])) ++*index;
+        if (*s->p == '#') while (*s->p && *s->p != '\n') ++s->p;
+        if (*s->p == '\\' && s->p[1] == '\n') s->p += 2;
+        else if (*s->p != '\n' && rt_is_space(*s->p)) ++s->p;
+        else break;
     }
+}
 
+static void lines(Parser *s) {
+    spaces(s);
+    while (*s->p == '\n') { ++s->p; spaces(s); }
+}
+
+static int take(Parser *s, char ch) {
+    spaces(s);
+    if (*s->p != ch) return 0;
+    ++s->p;
+    return 1;
+}
+
+static int keyword(Parser *s, const char *name) {
+    size_t n = rt_strlen(name);
+    return !rt_strncmp(s->p, name, n) && !tool_ascii_is_identifier_char(s->p[n]);
+}
+
+static int consume(Parser *s, const char *name) {
+    if (!keyword(s, name)) return 0;
+    s->p += rt_strlen(name);
+    return 1;
+}
+
+static AwkExpression *node(Parser *s, int op, AwkExpression *left, AwkExpression *right) {
+    unsigned int depth = left ? left->depth : 0;
+    if (right && right->depth > depth) depth = right->depth;
+    if (depth >= AWK_MAX_DEPTH) return 0;
+    AwkExpression *e = allocate(s, sizeof(*e));
+    if (e) { e->op = op; e->left = left; e->right = right; e->depth = depth + 1U; }
+    return e;
+}
+
+static AwkExpression *literal(Parser *s, int op, AwkExpression *left) {
+    char quote = *s->p++;
+    const char *start = s->p;
+    while (*s->p && *s->p != quote) {
+        if (*s->p == '\\' && s->p[1]) ++s->p;
+        ++s->p;
+    }
+    if (!*s->p) return 0;
+    size_t n = (size_t)(s->p++ - start);
+    char *text = allocate(s, n + 1U);
+    AwkExpression *e = node(s, op, left, 0);
+    if (!text || !e) return 0;
+    if (quote == '/') {
+        memcpy(text, start, n);
+        e->pattern = allocate(s, sizeof(*e->pattern));
+        if (!e->pattern || tool_regex_prepare(e->pattern, text)) return 0;
+    } else {
+        size_t used = 0;
+        while (start < s->p - 1) {
+            int ch = (unsigned char)*start++;
+            if (ch == '\\') ch = tool_format_escape(&start, 0);
+            if (ch <= 0) return 0;
+            text[used++] = (char)ch;
+        }
+        e->literal = (AwkText){text, used};
+    }
+    return e;
+}
+
+static AwkExpression *expression(Parser *s, int min);
+
+static AwkExpression *primary(Parser *s) {
+    static const char builtins[][9] = {"NR","FNR","NF","ARGC","FILENAME","FS","OFS","RS","ORS"};
+    spaces(s);
+    char c = *s->p;
+    if (c == '"') return literal(s, LITERAL, 0);
+    if (c == '/') return literal(s, MATCH, 0);
+    if (take(s, '(')) {
+        AwkExpression *e = expression(s, 2);
+        return take(s, ')') ? e : 0;
+    }
+    if (tool_ascii_is_digit(c) || c == '.' ||
+        ((c == '-' || c == '+') && (tool_ascii_is_digit(s->p[1]) || s->p[1] == '.'))) {
+        size_t used;
+        AwkExpression *e = node(s, CONSTANT, 0, 0);
+        if (!e || tool_decimal_value(s->p, (size_t)(s->end - s->p), &e->number, &used) || !used) return 0;
+        if (used >= 16U) {
+            size_t i = c == '-' || c == '+';
+            while (i < used && tool_ascii_is_digit(s->p[i])) ++i;
+            if (i == used && (e->number >= 0x1p53 || e->number <= -0x1p53)) {
+                e->op = EXACT_INTEGER;
+                e->literal = (AwkText){s->p, used};
+            }
+        }
+        s->p += used;
+        return e;
+    }
+    if (c == '-' || c == '+' || c == '!') {
+        ++s->p;
+        int update = c != '!' && *s->p == c;
+        s->p += update;
+        AwkExpression *arg = expression(s, 10);
+        if (!arg || (update && arg->op != VARIABLE)) return 0;
+        int op = update ? (c == '+' ? PRE_INC : PRE_DEC) : c == '-' ? NEGATE : c == '+' ? POSITIVE : '!';
+        return node(s, op, arg, 0);
+    }
+    if (take(s, '$')) {
+        spaces(s);
+        if (consume(s, "NF")) {
+            s->program->needs_nf = 1;
+            return node(s, LAST_FIELD, 0, 0);
+        }
+        if (!tool_ascii_is_digit(*s->p)) {
+            AwkExpression *arg = expression(s, 10);
+            s->program->max_field = ~0ULL;
+            s->program->needs_nf = 1;
+            return arg ? node(s, INDIRECT, arg, 0) : 0;
+        }
+        unsigned long long n = 0;
+        while (tool_ascii_is_digit(*s->p)) {
+            unsigned int digit = (unsigned int)(*s->p++ - '0');
+            if (n > (~0ULL - digit) / 10U) return 0;
+            n = n * 10U + digit;
+        }
+        if (n > s->program->max_field) s->program->max_field = n;
+        AwkExpression *e = node(s, n ? FIELD : RECORD, 0, 0);
+        if (e) e->field = n;
+        return e;
+    }
+    if (!tool_ascii_is_identifier_start(c)) return 0;
+    if (keyword(s, "length") || keyword(s, "int")) {
+        int op = consume(s, "length") ? LENGTH : INTEGER;
+        if (op == INTEGER) s->p += 3;
+        AwkExpression *arg;
+        if (take(s, '(')) {
+            if (op == LENGTH && take(s, ')')) arg = node(s, RECORD, 0, 0);
+            else {
+                arg = expression(s, 2);
+                if (!take(s, ')')) return 0;
+            }
+        } else arg = op == LENGTH ? node(s, RECORD, 0, 0) : 0;
+        return arg ? node(s, op, arg, 0) : 0;
+    }
+    for (size_t i = 0; i < sizeof(builtins) / sizeof(builtins[0]); ++i) {
+        if (consume(s, builtins[i])) {
+            int op = NR + (int)i;
+            if (op == NF) s->program->needs_nf = 1;
+            AwkExpression *e = node(s, op, 0, 0);
+            if (e) e->name = builtins[i];
+            return e;
+        }
+    }
+    const char *start = s->p;
+    while (tool_ascii_is_identifier_char(*s->p)) ++s->p;
+    size_t n = (size_t)(s->p - start);
+    if (n >= AWK_MAX_TEXT || *s->p == '(') return 0;
+    char *name = allocate(s, n + 1U);
+    AwkExpression *e = node(s, VARIABLE, 0, 0);
+    if (!name || !e) return 0;
+    memcpy(name, start, n);
+    e->variable = awk_variable(s->state, name);
+    if (!e->variable) return 0;
+    spaces(s);
+    if ((*s->p == '+' || *s->p == '-') && s->p[1] == *s->p) {
+        s->p += 2;
+        return node(s, s->p[-1] == '+' ? POST_INC : POST_DEC, e, 0);
+    }
+    return e;
+}
+
+static int binary(Parser *s, int *op, int *width) {
+    char c = *s->p;
+    if (!c) return 0;
+    char d = s->p[1];
+    *width = 2;
+    if (c == '|' && d == '|') { *op = OR; return 3; }
+    if (c == '&' && d == '&') { *op = AND; return 4; }
+    if (c == '!' && d == '~') { *op = NOT_MATCH; return 5; }
+    if (d == '=') {
+        if (c == '=' || c == '!' || c == '<' || c == '>') {
+            *op = c == '=' ? EQ : c == '!' ? NE : c == '<' ? LE : GE;
+            return 6;
+        }
+        if (tool_contains_char("+-*/%", c)) {
+            *op = c == '+' ? ADD_ASSIGN : c == '-' ? SUB_ASSIGN : c == '*' ? MUL_ASSIGN :
+                  c == '/' ? DIV_ASSIGN : MOD_ASSIGN;
+            return 1;
+        }
+    }
+    *width = 1;
+    *op = c;
+    if (c == '=') return 1;
+    if (c == '?') return 2;
+    if (c == '~') { *op = MATCH; return 5; }
+    if (c == '<' || c == '>') return 6;
+    if (c == '+' || c == '-') return 8;
+    if (c == '*' || c == '/' || c == '%') return 9;
+    if (c == '"' || c == '$' || c == '(' || tool_ascii_is_digit(c) ||
+        (tool_ascii_is_identifier_start(c) && !keyword(s, "else") && !keyword(s, "print") && !keyword(s, "printf"))) {
+        *op = CONCAT;
+        *width = 0;
+        return 7;
+    }
     return 0;
 }
 
-static int parse_assignment_statement(const char *text, size_t *index, AwkStatement *statement, AwkProgram *program) {
-    size_t saved = *index;
-    char identifier[AWK_MAX_TEXT];
-
-    if (parse_identifier(text, index, identifier, sizeof(identifier)) != 0) {
-        return -1;
+static AwkExpression *expression(Parser *s, int min) {
+    if (++s->depth > AWK_MAX_DEPTH) return 0;
+    AwkExpression *left = primary(s);
+    while (left) {
+        spaces(s);
+        int op, width;
+        int level = binary(s, &op, &width);
+        if (level < min) break;
+        if (level == 1 && left->op != VARIABLE && left->op != NR && left->op != FNR &&
+            (left->op < FS || left->op > ORS)) return 0;
+        s->p += width;
+        lines(s);
+        if (op == MATCH || op == NOT_MATCH) {
+            if (*s->p != '/') return 0;
+            left = literal(s, op, left);
+            continue;
+        }
+        AwkExpression *right = expression(s, op == '?' ? 2 : level + 1);
+        if (!right || !(left = node(s, op, left, right))) return 0;
+        if (op == '?') {
+            if (!take(s, ':') || !(left->other = expression(s, 2))) return 0;
+            if (left->other->depth >= AWK_MAX_DEPTH) return 0;
+            if (left->depth <= left->other->depth) left->depth = left->other->depth + 1U;
+        }
     }
+    --s->depth;
+    return left;
+}
 
-    statement->kind = AWK_STATEMENT_ASSIGN;
-    statement->variable_name = save_text(program, identifier, rt_strlen(identifier));
-    if (!statement->variable_name) return -1;
+static int boundary(Parser *s) {
+    spaces(s);
+    return !*s->p || *s->p == ';' || *s->p == '\n' || *s->p == '}';
+}
 
-    skip_spaces(text, index);
-    if (text[*index] != '=' || text[*index + 1] == '=') {
-        *index = saved;
-        return -1;
+static int block(Parser *s, AwkStatement **out);
+
+static int statement(Parser *s, AwkStatement *st) {
+    if (keyword(s, "for") || keyword(s, "while") || keyword(s, "if")) {
+        int loop = consume(s, "for");
+        st->kind = loop || consume(s, "while") ? LOOP : IF;
+        if (st->kind == IF) s->p += 2;
+        if (!take(s, '(')) return -1;
+        if (loop && !take(s, ';')) {
+            st->init = expression(s, 1);
+            if (!st->init || !take(s, ';')) return -1;
+        }
+        if (!loop || !take(s, ';')) {
+            st->expr = expression(s, 2);
+            if (!st->expr || (loop && !take(s, ';'))) return -1;
+        }
+        if (loop && !take(s, ')')) {
+            st->step = expression(s, 1);
+            if (!st->step || !take(s, ')')) return -1;
+        } else if (!loop && !take(s, ')')) return -1;
+        if (st->kind == LOOP) ++s->loops;
+        lines(s);
+        if (block(s, &st->body)) return -1;
+        if (st->kind == LOOP) --s->loops;
+        else {
+            const char *end = s->p;
+            take(s, ';');
+            lines(s);
+            if (consume(s, "else")) {
+                lines(s);
+                if (block(s, &st->otherwise)) return -1;
+            } else s->p = end;
+        }
+        return 0;
     }
-    *index += 1;
-    skip_spaces(text, index);
-
-    if (parse_expression(text, index, &statement->expressions[0], program) != 0) {
-        return -1;
+    if (consume(s, "break")) { st->kind = BREAK; return s->loops ? 0 : -1; }
+    if (consume(s, "continue")) { st->kind = CONTINUE; return s->loops ? 0 : -1; }
+    if (consume(s, "next")) { st->kind = NEXT; return s->clause == AWK_CLAUSE_MAIN ? 0 : -1; }
+    if (consume(s, "exit")) {
+        st->kind = EXIT;
+        if (!boundary(s) && !(st->expr = expression(s, 2))) return -1;
+        return 0;
     }
-    statement->expression_count = 1;
+    if (keyword(s, "printf") || keyword(s, "print")) {
+        st->kind = consume(s, "printf") ? PRINTF : PRINT;
+        if (st->kind == PRINT) s->p += 5;
+        if (boundary(s)) return st->kind == PRINT ? 0 : -1;
+        int wrapped = st->kind == PRINTF && take(s, '(');
+        AwkExpression **arg = &st->expr;
+        do {
+            lines(s);
+            if (!(*arg = expression(s, 2))) return -1;
+            arg = &(*arg)->next;
+        } while (take(s, ','));
+        return wrapped && !take(s, ')') ? -1 : 0;
+    }
+    st->kind = EXPR;
+    st->expr = expression(s, 1);
+    return st->expr ? 0 : -1;
+}
+
+static int block(Parser *s, AwkStatement **out) {
+    if (++s->depth > AWK_MAX_DEPTH) return -1;
+    int braces = take(s, '{');
+    for (;;) {
+        lines(s);
+        if (braces && take(s, '}')) break;
+        if (take(s, ';')) {
+            if (!braces) break;
+            continue;
+        }
+        AwkStatement *st = allocate(s, sizeof(*st));
+        if (!st || statement(s, st)) return -1;
+        *out = st;
+        out = &st->next;
+        if (!braces) break;
+        if (!boundary(s) && st->kind != LOOP && st->kind != IF) return -1;
+    }
+    --s->depth;
     return 0;
 }
 
-static int parse_statement(const char *text, size_t *index, AwkStatement *statement, AwkProgram *program) {
-    int is_printf = starts_with_keyword(text, *index, "printf");
-    if (is_printf || starts_with_keyword(text, *index, "print")) {
-        return parse_output_statement(text, index, statement, is_printf, program);
+int parse_program(const char *text, AwkProgram *program, AwkState *state) {
+    Parser parser = {text, text + rt_strlen(text), program, state, 0, 0, AWK_CLAUSE_MAIN};
+    Parser *s = &parser;
+    AwkClause **tails[3] = {&program->clauses[0], &program->clauses[1], &program->clauses[2]};
+    for (;;) {
+        lines(s);
+        if (!*s->p) break;
+        if (take(s, ';')) continue;
+        AwkClause *clause = allocate(s, sizeof(*clause));
+        if (!clause) return -1;
+        s->clause = consume(s, "BEGIN") ? AWK_CLAUSE_BEGIN :
+                    consume(s, "END") ? AWK_CLAUSE_END : AWK_CLAUSE_MAIN;
+        if (s->clause != AWK_CLAUSE_MAIN) lines(s);
+        else if (*s->p != '{' && !keyword(s, "print") && !keyword(s, "printf")) {
+            clause->condition = expression(s, 1);
+            if (!clause->condition) return -1;
+        }
+        if (*s->p == '{' || keyword(s, "print") || keyword(s, "printf") ||
+            (s->clause != AWK_CLAUSE_MAIN && *s->p)) {
+            if (block(s, &clause->body)) return -1;
+        } else if (clause->condition && boundary(s) && *s->p != '}') {
+            clause->body = allocate(s, sizeof(*clause->body));
+            if (!clause->body) return -1;
+            int op = clause->condition->op;
+            if (op == '=' || (op >= ADD_ASSIGN && op <= MOD_ASSIGN)) {
+                clause->body->kind = EXPR;
+                clause->body->expr = clause->condition;
+                clause->condition = 0;
+            } else clause->body->kind = PRINT;
+        } else return -1;
+        *tails[s->clause] = clause;
+        tails[s->clause] = &clause->next;
     }
-    return parse_assignment_statement(text, index, statement, program);
-}
-
-static void set_default_print(AwkClause *clause) {
-    clause->statements[0].expression_count = 0U;
-    clause->statements[0].kind = AWK_STATEMENT_PRINT;
-    clause->statement_count = 1;
-}
-
-static int parse_action(const char *text, size_t *index, AwkClause *clause, AwkProgram *program) {
-    skip_spaces(text, index);
-
-    if (text[*index] == '{') {
-        *index += 1;
-        skip_separators(text, index);
-
-        while (text[*index] != '\0' && text[*index] != '}') {
-            if (clause->statement_count >= AWK_MAX_STATEMENTS) {
-                return -1;
-            }
-
-            if (parse_statement(text, index, &clause->statements[clause->statement_count], program) != 0) {
-                return -1;
-            }
-            clause->statement_count += 1;
-
-            skip_spaces(text, index);
-            if (text[*index] != '}' && text[*index] != ';' && text[*index] != '\n') return -1;
-            skip_separators(text, index);
-        }
-
-        if (text[*index] != '}') {
-            return -1;
-        }
-
-        *index += 1;
-        return 0;
-    }
-
-    if (starts_with_keyword(text, *index, "print") ||
-        starts_with_keyword(text, *index, "printf") ||
-        looks_like_assignment_statement(text, *index)) {
-        if (parse_statement(text, index, &clause->statements[0], program) != 0) {
-            return -1;
-        }
-        clause->statement_count = 1;
-        return 0;
-    }
-
-    if (clause->kind == AWK_CLAUSE_MAIN) {
-        set_default_print(clause);
-        return 0;
-    }
-
-    return -1;
-}
-
-int parse_program(const char *program_text, AwkProgram *program) {
-    size_t index = 0;
-
-    program->clause_count = 0U;
-    program->strings_used = 0U;
-    program->max_field = 0ULL;
-    program->needs_nf = 0;
-    program->reads_input = 0;
-
-    while (1) {
-        AwkClause *clause;
-
-        skip_separators(program_text, &index);
-        if (program_text[index] == '\0') {
-            break;
-        }
-
-        if (program->clause_count >= AWK_MAX_CLAUSES) {
-            return -1;
-        }
-
-        clause = &program->clauses[program->clause_count];
-        clause->statement_count = 0U;
-        clause->kind = AWK_CLAUSE_MAIN;
-        clause->pattern_type = AWK_PATTERN_NONE;
-
-        if (starts_with_keyword(program_text, index, "BEGIN")) {
-            clause->kind = AWK_CLAUSE_BEGIN;
-            index += 5;
-        } else if (starts_with_keyword(program_text, index, "END")) {
-            clause->kind = AWK_CLAUSE_END;
-            index += 3;
-        } else if (program_text[index] != '{' &&
-                   !starts_with_keyword(program_text, index, "print") &&
-                   !starts_with_keyword(program_text, index, "printf") &&
-                   !looks_like_assignment_statement(program_text, index)) {
-            if (parse_pattern(program_text, &index, clause, program) != 0) {
-                return -1;
-            }
-        }
-
-        if (parse_action(program_text, &index, clause, program) != 0) {
-            return -1;
-        }
-
-        if (clause->kind != AWK_CLAUSE_BEGIN) program->reads_input = 1;
-        program->clause_count += 1;
-    }
-
-    return program->clause_count == 0 ? -1 : 0;
+    const AwkClause *main = program->clauses[AWK_CLAUSE_MAIN];
+    if (main && !main->condition && !main->next && main->body && !main->body->next &&
+        main->body->kind == PRINT) program->simple_print = main->body;
+    return main || program->clauses[AWK_CLAUSE_BEGIN] || program->clauses[AWK_CLAUSE_END] ? 0 : -1;
 }

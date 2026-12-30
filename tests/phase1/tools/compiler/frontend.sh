@@ -188,14 +188,14 @@ assert_file_contains "$WORK_DIR/include_chain_tokens.out" 'identifier include_ch
 assert_command_succeeds "${TEST_BIN_DIR}/ncc" --dump-ast "$ROOT_DIR/src/tools/printf.c" > "$WORK_DIR/repo_ast.out"
 repo_ast=$(tr -d '\r' < "$WORK_DIR/repo_ast.out")
 case "$repo_ast" in
-    *"function parse_signed_value"* ) ;;
+    *"function parse_integer_value"* ) ;;
     * ) fail "compiler parser did not accept repo source or missed function summary" ;;
 esac
 
 assert_command_succeeds "${TEST_BIN_DIR}/ncc" --dump-ast "$ROOT_DIR/src/tools/env.c" > "$WORK_DIR/repo_env_ast.out"
 assert_file_contains "$WORK_DIR/repo_env_ast.out" '^function main$' "compiler parser did not accept env.c cleanly"
 assert_command_succeeds "${TEST_BIN_DIR}/ncc" --dump-ast "$ROOT_DIR/src/tools/sh.c" > "$WORK_DIR/repo_sh_ast.out"
-assert_file_contains "$WORK_DIR/repo_sh_ast.out" '^function sh_execute_pipeline$' "compiler parser did not accept sh.c cleanly"
+assert_file_contains "$WORK_DIR/repo_sh_ast.out" '^function sh_run_list$' "compiler parser did not accept sh.c cleanly"
 
 cat > "$WORK_DIR/extern_redecl.c" <<'EOF'
 extern int shared_value;

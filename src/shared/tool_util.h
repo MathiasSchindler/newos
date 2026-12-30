@@ -279,6 +279,20 @@ int tool_write_hex_bytes(int fd, const unsigned char *bytes, size_t size);
 void tool_write_padding(int fd, size_t count);
 int tool_write_repeated_char(int fd, char ch, size_t count);
 void tool_format_unsigned_base(unsigned long long value, unsigned int base, int uppercase, char *buffer, size_t buffer_size);
+typedef struct {
+    int width, precision, left, zero, alternate;
+    char sign, spec;
+} ToolFormat;
+
+int tool_format_count(const char **p);
+int tool_format_spec(const char **p, ToolFormat *format);
+int tool_format_escape(const char **p, int argument);
+int tool_format_pad(ToolOutputBuffer *out, char ch, size_t count);
+int tool_format_string(ToolOutputBuffer *out, const ToolFormat *format, const char *text, size_t length);
+int tool_format_integer(ToolOutputBuffer *out, const ToolFormat *format, unsigned long long magnitude, int negative);
+int tool_format_float(ToolOutputBuffer *out, const ToolFormat *format, double value);
+size_t tool_format_general(double value, char text[32]);
+int tool_decimal_value(const char *text, size_t length, double *out, size_t *used);
 void tool_write_percent_2(int fd, unsigned long long value, unsigned long long total);
 void tool_write_labeled_text_line(int fd, const char *label, const char *value);
 void tool_write_labeled_uint_line(int fd, const char *label, unsigned long long value);

@@ -119,3 +119,40 @@ if "$awk_bin" '{print}' < "$WORK_DIR/long.txt" 1<&0 2> "$WORK_DIR/error"; then
     fail "awk did not signal an output failure"
 fi
 assert_file_contains "$WORK_DIR/error" 'write error' "awk misreported an output error"
+
+"$awk_bin" -v limit=5 'BEGIN {
+    for (i=1; i<=limit; ++i) {
+        if (i == 3) continue
+        printf "%s%03d", i == 1 ? "" : ":", (i * 11 + 1) % 7
+    }
+    print ""
+    while (--i > 0) { if (i == 2) break; print "value=" i }
+}' > "$WORK_DIR/loops"
+printf '005:002:003:000\nvalue=5\nvalue=4\nvalue=3\n' > "$WORK_DIR/loops.expected"
+assert_files_equal "$WORK_DIR/loops.expected" "$WORK_DIR/loops" "loop control, modulo, ternary or concatenation"
+
+printf 'ignore 99\nkeep 4 8\nkeep 3\nstop\nkeep 999\n' | "$awk_bin" '
+    $1 == "ignore" {next}
+    $1 == "stop" {exit}
+    $1 != "keep" || NF < 2 {next}
+    {for (i=2; i<=NF; i++) sum += $i; ++count}
+    END {printf "%d %.2f %d\n",sum,sum/count,NR}' > "$WORK_DIR/aggregate"
+assert_file_contains "$WORK_DIR/aggregate" '^15 7\.50 4$' "dynamic fields, arithmetic or next/exit"
+assert_text_equals "$("$awk_bin" 'BEGIN {print 1+2*3, (1+2)*3, int(-7/2), 0 && 1/0, 1?42:1/0}')" \
+    '7 9 -3 0 42' "awk precedence or short-circuit evaluation"
+assert_text_equals "$("$awk_bin" 'BEGIN {s="caf\303\251"; print s, length(s)}')" \
+    'café 4' "awk literal octal escapes or UTF-8 length"
+assert_text_equals "$(printf '9223372036854775807 -9223372036854775808\n' | "$awk_bin" '{printf "%d %d",$1,$2}')" \
+    '9223372036854775807 -9223372036854775808' "integer fields lost precision"
+assert_text_equals "$("$awk_bin" 'BEGIN {printf "%d","1234.00000000000e3"}')" 1234000 "decimal exponent lost"
+assert_text_equals "$(printf '%%d:%%s test\n' | "$awk_bin" '{printf $1, ($2 ~ /test/), $2}')" \
+    '1:test' "dynamic format overwritten by regex argument"
+rc=0
+"$awk_bin" 'BEGIN {exit 7} END {print "done"}' "$WORK_DIR/does-not-exist" > "$WORK_DIR/exit" || rc=$?
+assert_text_equals "$rc" 7 "awk explicit exit status"
+assert_file_contains "$WORK_DIR/exit" '^done$' "exit skipped END"
+for invalid in 'BEGIN {break}' 'BEGIN {continue}' 'END {next}' 'BEGIN {print 1/0}' \
+    'BEGIN {for(i=0;i<2;++i print i}' 'BEGIN {printf "%d", -9223372036854775809}'; do
+    if "$awk_bin" "$invalid" </dev/null >/dev/null 2> "$WORK_DIR/error"; then fail "awk accepted $invalid"; fi
+    assert_file_contains "$WORK_DIR/error" '^awk:' "awk missing control flow or numeric diagnostic"
+done

@@ -1,9 +1,3 @@
-/*
- * awk_impl.h - internal shared types and declarations for the awk tool.
- *
- * Included by awk.c, awk_parse.c, and awk_exec.c only.
- */
-
 #ifndef AWK_IMPL_H
 #define AWK_IMPL_H
 
@@ -12,132 +6,97 @@
 #include "tool_util.h"
 
 #define AWK_PROGRAM_CAPACITY (32U * 1024U)
-#define AWK_MAX_CLAUSES 16
-#define AWK_MAX_STATEMENTS 16
-#define AWK_MAX_EXPRESSIONS 16
 #define AWK_MAX_TEXT 1024
 #define AWK_MAX_VARIABLES 64
+#define AWK_MAX_DEPTH 64
 
-typedef enum {
-    AWK_CLAUSE_MAIN = 0,
-    AWK_CLAUSE_BEGIN = 1,
-    AWK_CLAUSE_END = 2
-} AwkClauseKind;
-
-typedef enum {
-    AWK_PATTERN_NONE = 0,
-    AWK_PATTERN_REGEX = 1,
-    AWK_PATTERN_NR = 2,
-    AWK_PATTERN_NF = 3,
-    AWK_PATTERN_EXPR_REGEX = 4,
-    AWK_PATTERN_FNR = 5
-} AwkPatternType;
-
-typedef enum {
-    AWK_COMPARE_EQ = 0,
-    AWK_COMPARE_NE = 1,
-    AWK_COMPARE_LT = 2,
-    AWK_COMPARE_LE = 3,
-    AWK_COMPARE_GT = 4,
-    AWK_COMPARE_GE = 5
-} AwkCompareOp;
-
-typedef enum {
-    AWK_EXPR_WHOLE_LINE = 0,
-    AWK_EXPR_FIELD = 1,
-    AWK_EXPR_NR = 2,
-    AWK_EXPR_NF = 3,
-    AWK_EXPR_FS = 4,
-    AWK_EXPR_OFS = 5,
-    AWK_EXPR_STRING = 6,
-    AWK_EXPR_NUMBER = 7,
-    AWK_EXPR_FNR = 8,
-    AWK_EXPR_FILENAME = 9,
-    AWK_EXPR_RS = 10,
-    AWK_EXPR_ORS = 11,
-    AWK_EXPR_VARIABLE = 12,
-    AWK_EXPR_ARGC = 13,
-    AWK_EXPR_LAST_FIELD
-} AwkExprType;
-
-typedef enum {
-    AWK_STATEMENT_PRINT = 0,
-    AWK_STATEMENT_PRINTF = 1,
-    AWK_STATEMENT_ASSIGN = 2
-} AwkStatementKind;
-
-typedef struct {
-    AwkExprType type;
-    union {
-        unsigned long long number;
-        const char *text;
-    };
-} AwkExpression;
-
-typedef struct {
-    size_t expression_count;
-    AwkExpression expressions[AWK_MAX_EXPRESSIONS];
-    AwkStatementKind kind;
-    const char *variable_name;
-} AwkStatement;
-
-typedef struct {
-    AwkClauseKind kind;
-    AwkPatternType pattern_type;
-    AwkCompareOp compare_op;
-    unsigned long long compare_value;
-    int match_negated;
-    ToolRegexPattern pattern;
-    AwkExpression match_expression;
-    size_t statement_count;
-    AwkStatement statements[AWK_MAX_STATEMENTS];
-} AwkClause;
-
-typedef struct {
-    size_t clause_count;
-    AwkClause clauses[AWK_MAX_CLAUSES];
-    size_t strings_used;
-    char strings[AWK_PROGRAM_CAPACITY];
-    unsigned long long max_field;
-    int needs_nf;
-    int reads_input;
-} AwkProgram;
-
+typedef enum { AWK_CLAUSE_MAIN, AWK_CLAUSE_BEGIN, AWK_CLAUSE_END } AwkClauseKind;
 typedef struct {
     const char *data;
     size_t length;
 } AwkText;
 
+enum { UNSET, STRING, INPUT, NUMBER };
 typedef struct {
-    char *name;
-    ToolByteBuffer value;
-    int numeric;
+    AwkText text;
+    double number;
+    int kind;
+} AwkValue;
+
+typedef struct {
+    const char *name;
+    ToolByteBuffer storage;
+    AwkValue value;
 } AwkVariable;
+
+/* Single-character operators use their ASCII codes. */
+enum {
+    LITERAL = 256, CONSTANT, EXACT_INTEGER, VARIABLE, RECORD, FIELD, LAST_FIELD, INDIRECT,
+    NR, FNR, NF, ARGC, FILENAME, FS, OFS, RS, ORS,
+    LENGTH, INTEGER, NEGATE, POSITIVE, PRE_INC, PRE_DEC, POST_INC, POST_DEC,
+    CONCAT, EQ, NE, LE, GE, AND, OR, MATCH, NOT_MATCH,
+    ADD_ASSIGN, SUB_ASSIGN, MUL_ASSIGN, DIV_ASSIGN, MOD_ASSIGN
+};
+typedef struct AwkExpression AwkExpression;
+struct AwkExpression {
+    int op;
+    unsigned int depth;
+    AwkExpression *next, *left, *right, *other;
+    union {
+        double number;
+        unsigned long long field;
+        AwkText literal;
+        AwkVariable *variable;
+        ToolRegexPattern *pattern;
+        const char *name;
+    };
+};
+
+enum { PRINT, PRINTF, EXPR, IF, LOOP, BREAK, CONTINUE, NEXT, EXIT };
+typedef struct AwkStatement AwkStatement;
+struct AwkStatement {
+    int kind;
+    AwkExpression *expr, *init, *step;
+    AwkStatement *body, *otherwise, *next;
+};
+typedef struct AwkClause AwkClause;
+struct AwkClause {
+    AwkExpression *condition;
+    AwkStatement *body;
+    AwkClause *next;
+};
+
+typedef struct {
+    AwkClause *clauses[3];
+    const AwkStatement *simple_print;
+    unsigned long long max_field;
+    int needs_nf;
+} AwkProgram;
 
 typedef struct {
     ToolByteBuffer fs, ofs, rs, ors;
     ToolRegexPattern field_pattern;
     const char *filename;
-    unsigned long long argc;
-    unsigned long long nr, fnr;
-    ToolByteBuffer line;
+    unsigned long long argc, nr, fnr;
+    ToolByteBuffer input, scratch;
+    AwkText record, last_field;
     ToolArray fields;
-    AwkText last_field;
     size_t nf;
-    ToolByteBuffer scratch;
+    const AwkProgram *pending_fields;
     AwkVariable variables[AWK_MAX_VARIABLES];
     size_t variable_count;
+    RtArena program, temporary;
+    int flow, exiting, status;
+    const char *error;
     ToolOutputBuffer output;
 } AwkState;
 
-/* ── awk_parse.c ── */
-int parse_program(const char *program_text, AwkProgram *program);
-
-/* ── awk_exec.c ── */
+int parse_program(const char *text, AwkProgram *program, AwkState *state);
 int init_state(AwkState *state);
 void free_state(AwkState *state);
 int execute_clauses(const AwkProgram *program, AwkClauseKind kind, AwkState *state);
 int awk_stream(int fd, const AwkProgram *program, AwkState *state);
-int awk_assign_variable(AwkState *state, const char *name, AwkText value, int numeric);
+AwkVariable *awk_variable(AwkState *state, const char *name);
+int awk_assign_variable(AwkState *state, const char *name, AwkText value);
 
-#endif /* AWK_IMPL_H */
+#endif

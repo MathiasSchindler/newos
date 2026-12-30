@@ -1,8 +1,59 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "math/math.h"
 
 #include <limits.h>
+
+/* Parse a decimal prefix without requiring a NUL after a field. */
+int tool_decimal_value(const char *text, size_t length, double *out, size_t *used) {
+    size_t i = 0;
+    int negative = length && text[0] == '-', decimal = 0, digits = 0;
+    long long places = 0;
+    unsigned long long mantissa = 0;
+    if (length && (negative || text[0] == '+')) ++i;
+    while (i < length) {
+        if (text[i] == '.' && !decimal) decimal = 1;
+        else if (tool_ascii_is_digit(text[i])) {
+            digits = 1;
+            if (mantissa < 100000000000000000ULL)
+                mantissa = mantissa * 10U + (unsigned int)(text[i] - '0');
+            else ++places;
+            places -= decimal;
+        } else break;
+        ++i;
+    }
+    *used = 0;
+    *out = 0;
+    if (!digits) return 0;
+    if (i < length && (text[i] == 'e' || text[i] == 'E')) {
+        size_t j = i + 1U;
+        int minus = j < length && text[j] == '-';
+        if (minus || (j < length && text[j] == '+')) ++j;
+        if (j < length && tool_ascii_is_digit(text[j])) {
+            long long exponent = 0;
+            while (j < length && tool_ascii_is_digit(text[j])) {
+                if (exponent < INT_MAX) exponent = exponent * 10 + (text[j] - '0');
+                ++j;
+            }
+            places += minus ? -exponent : exponent;
+            i = j;
+        }
+    }
+    double value = (double)mantissa;
+    if (mantissa && places) {
+        if (places > 308 || places < -342) return -1;
+        /* Keep decimal factors exactly representable at the range limits. */
+        while (places > 22) { value *= 1e16; places -= 16; }
+        while (places < -22) { value /= 1e16; places += 16; }
+        if (places < 0) value /= math_pow_int(10.0, -places);
+        else value *= math_pow_int(10.0, places);
+        if (!math_is_finite(value) || !value) return -1;
+    }
+    *out = negative ? -value : value;
+    *used = i;
+    return 0;
+}
 
 int tool_parse_escaped_string(const char *text, char *buffer, size_t buffer_size, size_t *length_out) {
     size_t in_index = 0;

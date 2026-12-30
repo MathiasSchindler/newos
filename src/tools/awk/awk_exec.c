@@ -1,92 +1,91 @@
-/* Record handling, expression evaluation, and statement execution. */
-
 #include "awk_impl.h"
-
+#include "math/math.h"
 #include <limits.h>
 
-static AwkText buffer_text(const ToolByteBuffer *buffer) {
-    AwkText value = {buffer->data ? (const char *)buffer->data : "", buffer->size};
-    return value;
+static int split_fields(AwkState *s);
+
+static AwkText buffer_text(const ToolByteBuffer *b) {
+    return (AwkText){b->data ? (const char *)b->data : "", b->size};
 }
 
-static AwkText string_text(const char *text) {
-    AwkText value = {text, rt_strlen(text)};
-    return value;
+static AwkText string_text(const char *s) {
+    return (AwkText){s, rt_strlen(s)};
 }
 
-static int store_text(ToolByteBuffer *buffer, AwkText value) {
-    if (value.data == (const char *)buffer->data) return 0;
-    buffer->size = 0U;
-    return tool_byte_buffer_append_text(buffer, value.data, value.length);
+static int store(ToolByteBuffer *buffer, AwkText text) {
+    if (text.data == (const char *)buffer->data) return 0;
+    buffer->size = 0;
+    return tool_byte_buffer_append_text(buffer, text.data, text.length);
 }
 
-static const char *terminated_text(AwkState *state, AwkText value) {
-    if (value.data[value.length] == '\0') return value.data;
-    if (store_text(&state->scratch, value) != 0) return 0;
-    return (const char *)state->scratch.data;
+static const char *terminated(AwkState *s, AwkText text) {
+    if (!text.data[text.length]) return text.data;
+    if (store(&s->scratch, text)) { s->error = "out of memory"; return ""; }
+    return (const char *)s->scratch.data;
 }
 
-static AwkVariable *find_variable(AwkState *state, const char *name) {
-    for (size_t i = 0; i < state->variable_count; ++i) {
-        if (rt_strcmp(state->variables[i].name, name) == 0) return &state->variables[i];
+AwkVariable *awk_variable(AwkState *s, const char *name) {
+    for (size_t i = 0; i < s->variable_count; ++i)
+        if (!rt_strcmp(s->variables[i].name, name)) return &s->variables[i];
+    if (s->variable_count == AWK_MAX_VARIABLES) return 0;
+    size_t size = rt_strlen(name) + 1U;
+    char *copy = rt_arena_alloc(&s->program, size);
+    if (!copy) return 0;
+    memcpy(copy, name, size);
+    AwkVariable *v = &s->variables[s->variable_count++];
+    v->name = copy;
+    return v;
+}
+
+static int assign(AwkVariable *v, AwkValue value) {
+    if (value.kind == INPUT || value.kind == STRING) {
+        if (store(&v->storage, value.text)) return -1;
+        value.text = buffer_text(&v->storage);
     }
+    v->value = value;
     return 0;
 }
 
-int awk_assign_variable(AwkState *state, const char *name, AwkText value, int numeric) {
-    AwkVariable *variable;
-    if (rt_strcmp(name, "FS") == 0) {
-        if (store_text(&state->fs, value) != 0) return -1;
-        if (value.length > 1U) return tool_regex_prepare(&state->field_pattern, (const char *)state->fs.data);
+int awk_assign_variable(AwkState *s, const char *name, AwkText value) {
+    if (!rt_strcmp(name, "FS")) {
+        if (s->pending_fields && split_fields(s)) return -1;
+        if (store(&s->fs, value)) return -1;
+        if (value.length > 1U) return tool_regex_prepare(&s->field_pattern, (const char *)s->fs.data);
         return 0;
     }
-    if (rt_strcmp(name, "OFS") == 0) return store_text(&state->ofs, value);
-    if (rt_strcmp(name, "RS") == 0) return store_text(&state->rs, value);
-    if (rt_strcmp(name, "ORS") == 0) return store_text(&state->ors, value);
-    if (rt_strcmp(name, "NR") == 0 || rt_strcmp(name, "FNR") == 0) {
-        const char *text = terminated_text(state, value);
-        return text ? rt_parse_uint(text, name[0] == 'N' ? &state->nr : &state->fnr) : -1;
-    }
-    if (rt_strcmp(name, "NF") == 0 || rt_strcmp(name, "ARGC") == 0 || rt_strcmp(name, "FILENAME") == 0) return -1;
-
-    variable = find_variable(state, name);
-    if (!variable) {
-        size_t size = rt_strlen(name) + 1U;
-        if (state->variable_count == AWK_MAX_VARIABLES) return -1;
-        variable = &state->variables[state->variable_count];
-        variable->name = rt_malloc(size);
-        if (!variable->name) return -1;
-        memcpy(variable->name, name, size);
-        ++state->variable_count;
-    }
-    variable->numeric = numeric;
-    return store_text(&variable->value, value);
+    if (!rt_strcmp(name, "OFS")) return store(&s->ofs, value);
+    if (!rt_strcmp(name, "RS")) return store(&s->rs, value);
+    if (!rt_strcmp(name, "ORS")) return store(&s->ors, value);
+    if (!rt_strcmp(name, "NR") || !rt_strcmp(name, "FNR"))
+        return rt_parse_uint(terminated(s, value), *name == 'N' ? &s->nr : &s->fnr);
+    if (!rt_strcmp(name, "NF") || !rt_strcmp(name, "FILENAME") || !rt_strcmp(name, "ARGC")) return -1;
+    AwkVariable *v = awk_variable(s, name);
+    return v ? assign(v, (AwkValue){value, 0, INPUT}) : -1;
 }
 
-int init_state(AwkState *state) {
-    rt_memset(state, 0, sizeof(*state));
-    state->filename = "";
-    tool_array_init(&state->fields, sizeof(AwkText));
-    tool_output_buffer_init(&state->output, 1);
-    if (store_text(&state->fs, string_text(" ")) != 0 ||
-        store_text(&state->ofs, string_text(" ")) != 0 ||
-        store_text(&state->rs, string_text("\n")) != 0 ||
-        store_text(&state->ors, string_text("\n")) != 0) return -1;
-    return 0;
+int init_state(AwkState *s) {
+    rt_memset(s, 0, sizeof(*s));
+    s->filename = "";
+    s->record.data = "";
+    rt_arena_init(&s->program, 8192);
+    rt_arena_init(&s->temporary, 4096);
+    tool_array_init(&s->fields, sizeof(AwkText));
+    tool_output_buffer_init(&s->output, 1);
+    return store(&s->fs, string_text(" ")) || store(&s->ofs, string_text(" ")) ||
+           store(&s->rs, string_text("\n")) || store(&s->ors, string_text("\n"));
 }
 
-void free_state(AwkState *state) {
-    for (size_t i = 0; i < state->variable_count; ++i) {
-        rt_free(state->variables[i].name);
-        tool_byte_buffer_free(&state->variables[i].value);
-    }
-    tool_byte_buffer_free(&state->fs);
-    tool_byte_buffer_free(&state->ofs);
-    tool_byte_buffer_free(&state->rs);
-    tool_byte_buffer_free(&state->ors);
-    tool_byte_buffer_free(&state->line);
-    tool_byte_buffer_free(&state->scratch);
-    tool_array_free(&state->fields);
+void free_state(AwkState *s) {
+    for (size_t i = 0; i < s->variable_count; ++i) tool_byte_buffer_free(&s->variables[i].storage);
+    rt_arena_destroy(&s->program);
+    rt_arena_destroy(&s->temporary);
+    tool_byte_buffer_free(&s->fs);
+    tool_byte_buffer_free(&s->ofs);
+    tool_byte_buffer_free(&s->rs);
+    tool_byte_buffer_free(&s->ors);
+    tool_byte_buffer_free(&s->input);
+    tool_byte_buffer_free(&s->scratch);
+    tool_array_free(&s->fields);
 }
 
 /* Empty matches advance the search, not the start of the next field. */
@@ -101,25 +100,24 @@ static int next_separator(const ToolRegexPattern *pattern, AwkText line, size_t 
     return 0;
 }
 
-static int split_fields(const AwkProgram *program, AwkState *state) {
-    AwkText line = buffer_text(&state->line);
-    AwkText fs = buffer_text(&state->fs);
-    int whitespace = !fs.length || (fs.length == 1U && fs.data[0] == ' ');
-    size_t pos = 0U;
-
-    state->nf = state->fields.count = 0U;
-    if (!line.length || (!program->needs_nf && !program->max_field)) return 0;
+static int split_fields(AwkState *s) {
+    const AwkProgram *program = s->pending_fields;
+    s->pending_fields = 0;
+    AwkText line = s->record, fs = buffer_text(&s->fs);
+    int whitespace = !fs.length || (fs.length == 1 && *fs.data == ' ');
+    size_t pos = 0;
+    s->nf = s->fields.count = 0;
+    if (!line.length) return 0;
     for (;;) {
         size_t start = pos, end;
         int more;
         if (whitespace) {
-            size_t advance = 1U;
+            size_t advance = 1;
             while (pos < line.length) {
                 unsigned char ch = (unsigned char)line.data[pos];
-                int space;
-                advance = 1U;
-                if (ch < 128U) space = ch == ' ' || (ch >= '\t' && ch <= '\r');
-                else space = tool_unicode_space_at(line.data, line.length, pos, &advance);
+                advance = 1;
+                int space = ch < 128U ? ch == ' ' || (ch >= '\t' && ch <= '\r') :
+                            tool_unicode_space_at(line.data, line.length, pos, &advance);
                 if (space) {
                     if (start != pos) break;
                     start += advance;
@@ -136,365 +134,476 @@ static int split_fields(const AwkProgram *program, AwkState *state) {
             more = pos < line.length;
             if (more) ++pos;
         } else {
-            more = next_separator(&state->field_pattern, line, start, &end, &pos);
-            if (more < 0) {
-                tool_write_error("awk", "field separator match limit exceeded", 0);
-                return -1;
-            }
+            more = next_separator(&s->field_pattern, line, start, &end, &pos);
+            if (more < 0) { s->error = "field separator match limit exceeded"; return -1; }
             if (!more) end = line.length;
         }
-
-        state->last_field.data = line.data + start;
-        state->last_field.length = end - start;
-        if (state->nf < program->max_field) {
-            if (state->nf == state->fields.capacity && tool_array_reserve(&state->fields, state->nf + 1U) != 0) {
-                tool_write_error("awk", "cannot allocate field index", 0);
+        s->last_field = (AwkText){line.data + start, end - start};
+        if (s->nf < program->max_field) {
+            if (s->nf == s->fields.capacity && tool_array_reserve(&s->fields, s->nf + 1U)) {
+                s->error = "cannot allocate field index";
                 return -1;
             }
-            ((AwkText *)state->fields.data)[state->fields.count++] = state->last_field;
+            ((AwkText *)s->fields.data)[s->fields.count++] = s->last_field;
         }
-        ++state->nf;
-        if (!more || (!program->needs_nf && state->nf >= program->max_field)) break;
+        ++s->nf;
+        if (!more || (!program->needs_nf && s->nf >= program->max_field)) break;
     }
     return 0;
 }
 
-static AwkText expression_text(const AwkExpression *expression, AwkState *state, char digits[32]) {
-    unsigned long long number;
-    switch (expression->type) {
-        case AWK_EXPR_WHOLE_LINE: return buffer_text(&state->line);
-        case AWK_EXPR_FIELD: {
-            if (expression->number > state->fields.count) return string_text("");
-            const AwkText *field = tool_array_get_const(&state->fields, (size_t)expression->number - 1U);
-            return *field;
+static AwkValue number(double n) { return (AwkValue){{0,0}, n, NUMBER}; }
+static AwkValue input(AwkText t) { return (AwkValue){t, 0, INPUT}; }
+
+static AwkText as_text(AwkValue v, char digits[32]) {
+    if (v.kind == UNSET) return (AwkText){"", 0};
+    if (v.kind != NUMBER) return v.text;
+    double n = v.number;
+    double magnitude = math_abs(n);
+    if (magnitude < 0x1p64 && (double)(unsigned long long)magnitude == magnitude) {
+        if (n < 0) digits[0] = '-';
+        rt_unsigned_to_string((unsigned long long)magnitude, digits + (n < 0), 31U);
+        return string_text(digits);
+    }
+    return (AwkText){digits, tool_format_general(n, digits)};
+}
+
+/* Arithmetic uses a numeric prefix. Comparisons and %c require the whole
+   input field to be numeric, and quoted strings retain their string type. */
+static int numeric(AwkState *s, AwkValue v, double *out) {
+    *out = v.number;
+    if (v.kind == NUMBER || v.kind == UNSET) return 1;
+    const char *p = v.text.data;
+    size_t n = v.text.length, used;
+    while (n && tool_ascii_is_space(*p)) { ++p; --n; }
+    if (tool_decimal_value(p, n, out, &used)) { s->error = "number out of range"; return 0; }
+    if (!used) return 0;
+    while (used < n && tool_ascii_is_space(p[used])) ++used;
+    return used == n && v.kind == INPUT;
+}
+
+static double as_number(AwkState *s, AwkValue v) {
+    if (v.kind == NUMBER) return v.number;
+    double n;
+    numeric(s, v, &n);
+    return n;
+}
+
+static int truth(AwkState *s, AwkValue v) {
+    if (v.kind == STRING) return v.text.length != 0;
+    if (v.kind == NUMBER) return v.number != 0;
+    double n;
+    return numeric(s, v, &n) ? n != 0 : v.text.length != 0;
+}
+
+static int compare(AwkState *s, AwkValue a, AwkValue b) {
+    double x, y;
+    if (a.kind != STRING && b.kind != STRING && numeric(s, a, &x) && numeric(s, b, &y))
+        return (x > y) - (x < y);
+    char d1[32], d2[32];
+    AwkText l = as_text(a, d1), r = as_text(b, d2);
+    int cmp = memcmp(l.data, r.data, l.length < r.length ? l.length : r.length);
+    return cmp ? cmp : (l.length > r.length) - (l.length < r.length);
+}
+
+static int relation(int op, int cmp) {
+    return op == EQ ? cmp == 0 : op == NE ? cmp != 0 : op == LE ? cmp <= 0 :
+           op == GE ? cmp >= 0 : op == '<' ? cmp < 0 : cmp > 0;
+}
+
+static AwkValue field(AwkState *s, unsigned long long n) {
+    if (!n) return input(s->record);
+    if (s->pending_fields && split_fields(s)) return (AwkValue){0};
+    if (n > s->fields.count) return (AwkValue){0};
+    return input(((AwkText *)s->fields.data)[n - 1U]);
+}
+
+static double calculate(AwkState *s, int op, double x, double y) {
+    double result;
+    if (op == '+') result = x + y;
+    else if (op == '-') result = x - y;
+    else if (op == '*') result = x * y;
+    else if (!y) { s->error = "division by zero"; return 0; }
+    else if (op == '/') result = x / y;
+    else if (math_abs(x) < 0x1p63 && math_abs(y) < 0x1p63 &&
+             (double)(long long)x == x && (double)(long long)y == y)
+        result = (double)((long long)x % (long long)y);
+    else result = math_fmod(x, y);
+    if (!math_is_finite(result)) s->error = "arithmetic overflow";
+    return result;
+}
+
+static AwkValue evaluate(AwkState *s, const AwkExpression *e);
+
+static AwkValue operand(AwkState *s, const AwkExpression *e) {
+    if (e->op == CONSTANT) return number(e->number);
+    if (e->op == VARIABLE) return e->variable->value;
+    if (e->op == NR) return number((double)s->nr);
+    if (e->op == FNR) return number((double)s->fnr);
+    return evaluate(s, e);
+}
+
+static AwkValue evaluate(AwkState *s, const AwkExpression *e) {
+    int op = e->op;
+    if (s->error) return number(0);
+    switch (op) {
+        case LITERAL: return (AwkValue){e->literal, 0, STRING};
+        case CONSTANT: return number(e->number);
+        case EXACT_INTEGER: return input(e->literal);
+        case VARIABLE: return e->variable->value;
+        case RECORD: return input(s->record);
+        case FIELD: return field(s, e->field);
+        case LAST_FIELD:
+            if (s->pending_fields && split_fields(s)) return number(0);
+            return input(s->nf ? s->last_field : s->record);
+        case NR: return number((double)s->nr);
+        case FNR: return number((double)s->fnr);
+        case NF:
+            if (s->pending_fields && split_fields(s)) return number(0);
+            return number((double)s->nf);
+        case ARGC: return number((double)s->argc);
+        case FILENAME: return (AwkValue){string_text(s->filename), 0, STRING};
+        case FS: return (AwkValue){buffer_text(&s->fs), 0, STRING};
+        case OFS: return (AwkValue){buffer_text(&s->ofs), 0, STRING};
+        case RS: return (AwkValue){buffer_text(&s->rs), 0, STRING};
+        case ORS: return (AwkValue){buffer_text(&s->ors), 0, STRING};
+        default: break;
+    }
+    AwkValue a = e->left ? operand(s, e->left) : input(s->record);
+    char d1[32], d2[32];
+    switch (op) {
+        case '!': return number(!truth(s, a));
+        case AND: return number(truth(s, a) && truth(s, evaluate(s, e->right)));
+        case OR: return number(truth(s, a) || truth(s, evaluate(s, e->right)));
+        case '?': return evaluate(s, truth(s, a) ? e->right : e->other);
+        case LENGTH: {
+            AwkText t = as_text(a, d1);
+            return number((double)rt_utf8_codepoint_count(t.data, t.length));
         }
-        case AWK_EXPR_LAST_FIELD: return state->nf ? state->last_field : buffer_text(&state->line);
-        case AWK_EXPR_FS: return buffer_text(&state->fs);
-        case AWK_EXPR_OFS: return buffer_text(&state->ofs);
-        case AWK_EXPR_RS: return buffer_text(&state->rs);
-        case AWK_EXPR_ORS: return buffer_text(&state->ors);
-        case AWK_EXPR_FILENAME: return string_text(state->filename);
-        case AWK_EXPR_VARIABLE: {
-            AwkVariable *variable = find_variable(state, expression->text);
-            return variable ? buffer_text(&variable->value) : string_text("");
+        case INTEGER: return number(math_trunc(as_number(s, a)));
+        case NEGATE: return number(-as_number(s, a));
+        case POSITIVE: return number(as_number(s, a));
+        case INDIRECT: {
+            double index = as_number(s, a);
+            if (index < 0 || index >= 0x1p64) { s->error = "invalid field index"; return number(0); }
+            return field(s, (unsigned long long)index);
         }
-        case AWK_EXPR_NUMBER:
-        case AWK_EXPR_STRING: return string_text(expression->text);
-        case AWK_EXPR_NR: number = state->nr; break;
-        case AWK_EXPR_NF: number = state->nf; break;
-        case AWK_EXPR_FNR: number = state->fnr; break;
-        case AWK_EXPR_ARGC: number = state->argc; break;
-        default: return string_text("");
-    }
-    rt_unsigned_to_string(number, digits, 32U);
-    return string_text(digits);
-}
-
-static int may_be_numeric(const AwkExpression *expression, AwkState *state) {
-    if (expression->type == AWK_EXPR_VARIABLE) {
-        AwkVariable *variable = find_variable(state, expression->text);
-        return variable && variable->numeric;
-    }
-    return expression->type != AWK_EXPR_STRING && expression->type != AWK_EXPR_FILENAME;
-}
-
-/* Keep the sign separate so the magnitude of LLONG_MIN is representable. */
-static int integer_part(AwkText text, unsigned long long *magnitude, int *negative) {
-    size_t i = 0U;
-    int digits = 0;
-    *magnitude = 0ULL;
-    while (i < text.length && rt_is_space(text.data[i])) ++i;
-    *negative = i < text.length && text.data[i] == '-';
-    if (*negative || (i < text.length && text.data[i] == '+')) ++i;
-    while (i < text.length && text.data[i] >= '0' && text.data[i] <= '9') {
-        unsigned int digit = (unsigned int)(text.data[i++] - '0');
-        if (*magnitude > (ULLONG_MAX - digit) / 10ULL) return -1;
-        *magnitude = *magnitude * 10ULL + digit;
-        digits = 1;
-    }
-    if (i < text.length && text.data[i] == '.') {
-        ++i;
-        while (i < text.length && text.data[i] >= '0' && text.data[i] <= '9') {
-            digits = 1;
-            ++i;
+        case PRE_INC: case POST_INC: case PRE_DEC: case POST_DEC: {
+            double before = as_number(s, a);
+            double after = before + (op == PRE_INC || op == POST_INC ? 1 : -1);
+            e->left->variable->value = number(after);
+            return number(op == PRE_INC || op == PRE_DEC ? after : before);
         }
+        case MATCH: case NOT_MATCH: {
+            const char *text = terminated(s, as_text(a, d1));
+            size_t start, end;
+            int match = tool_regex_search_prepared(e->pattern, text, 0, &start, &end);
+            if (match < 0) s->error = "regex match limit exceeded";
+            return number(op == MATCH ? match : !match);
+        }
+        default: break;
     }
-    while (i < text.length && rt_is_space(text.data[i])) ++i;
-    if (!*magnitude) *negative = 0;
-    return digits && i == text.length;
-}
-
-static int write_repeated_char(AwkState *state, char ch, size_t count) {
-    char buffer[64];
-    rt_memset(buffer, ch, sizeof(buffer));
-    while (count) {
-        size_t chunk = count > sizeof(buffer) ? sizeof(buffer) : count;
-        if (tool_output_buffer_write(&state->output, buffer, chunk) != 0) return -1;
-        count -= chunk;
+    AwkValue b = operand(s, e->right);
+    if (op == '=' || (op >= ADD_ASSIGN && op <= MOD_ASSIGN)) {
+        if (op != '=') b = number(calculate(s, "+-*/%"[op - ADD_ASSIGN], as_number(s, a), as_number(s, b)));
+        if (!s->error) {
+            int rc = e->left->op == VARIABLE ? assign(e->left->variable, b) :
+                     awk_assign_variable(s, e->left->name, as_text(b, d1));
+            if (rc) s->error = "assignment failed";
+        }
+        return b;
     }
-    return 0;
+    if (op == CONCAT) {
+        AwkText l = as_text(a, d1), r = as_text(b, d2);
+        if (l.length >= (size_t)-1 - r.length) { s->error = "string too long"; return number(0); }
+        size_t len = l.length + r.length;
+        char *text = rt_arena_alloc(&s->temporary, len + 1U);
+        if (!text) { s->error = "out of memory"; return number(0); }
+        memcpy(text, l.data, l.length);
+        memcpy(text + l.length, r.data, r.length);
+        text[len] = 0;
+        return (AwkValue){{text, len}, 0, STRING};
+    }
+    if (op == '<' || op == '>' || (op >= EQ && op <= GE)) {
+        int cmp = a.kind == NUMBER && b.kind == NUMBER ?
+                  (a.number > b.number) - (a.number < b.number) : compare(s, a, b);
+        return number(relation(op, cmp));
+    }
+    return number(calculate(s, op, as_number(s, a), as_number(s, b)));
 }
 
-static int write_padded_text(AwkState *state, AwkText text, size_t width, int left_align, char pad) {
-    size_t padding = width > text.length ? width - text.length : 0U;
-    if (padding && !left_align && write_repeated_char(state, pad, padding) != 0) return -1;
-    if (tool_output_buffer_write(&state->output, text.data, text.length) != 0) return -1;
-    if (padding && left_align) return write_repeated_char(state, ' ', padding);
-    return 0;
-}
-
-static int write_formatted_number(AwkState *state, unsigned long long magnitude, int negative,
-                                  char specifier, size_t width, int left_align, char pad, int precision) {
+static int format_argument(AwkState *s, const ToolFormat *f, AwkValue value) {
     char digits[32];
-    unsigned int base = specifier == 'o' ? 8U : (specifier == 'x' || specifier == 'X') ? 16U : 10U;
-    size_t length, zeros, total, padding;
-
-    tool_format_unsigned_base(magnitude, base, specifier == 'X', digits, sizeof(digits));
-    length = !magnitude && precision == 0 ? 0U : rt_strlen(digits);
-    zeros = precision > (int)length ? (size_t)precision - length : 0U;
-    total = length + zeros + (negative ? 1U : 0U);
-    padding = width > total ? width - total : 0U;
-    if (pad == '0' && !left_align && precision < 0) {
-        zeros += padding;
-        padding = 0U;
+    if (f->spec == 's') {
+        AwkText t = as_text(value, digits);
+        return tool_format_string(&s->output, f, t.data, t.length);
     }
-    if (padding && !left_align && write_repeated_char(state, ' ', padding) != 0) return -1;
-    if (negative && tool_output_buffer_write_char(&state->output, '-') != 0) return -1;
-    if (zeros && write_repeated_char(state, '0', zeros) != 0) return -1;
-    if (tool_output_buffer_write(&state->output, digits, length) != 0) return -1;
-    if (padding && left_align) return write_repeated_char(state, ' ', padding);
-    return 0;
+    if (value.text.length >= 16U && tool_contains_char("diuxXo", f->spec)) {
+        /* Integer fields must not lose their low bits through binary64. */
+        AwkText t = value.text;
+        size_t i = 0;
+        while (i < t.length && tool_ascii_is_space(t.data[i])) ++i;
+        int negative = i < t.length && t.data[i] == '-';
+        if (negative || (i < t.length && t.data[i] == '+')) ++i;
+        unsigned long long magnitude = 0;
+        int overflow = 0;
+        while (i < t.length && tool_ascii_is_digit(t.data[i])) {
+            unsigned int d = (unsigned int)(t.data[i++] - '0');
+            if (magnitude > (ULLONG_MAX - d) / 10U) overflow = 1;
+            magnitude = magnitude * 10U + d;
+        }
+        if (i < t.length && t.data[i] == '.') {
+            ++i;
+            while (i < t.length && tool_ascii_is_digit(t.data[i])) ++i;
+        }
+        if (i == t.length || (t.data[i] != 'e' && t.data[i] != 'E')) {
+            if (overflow || ((f->spec == 'd' || f->spec == 'i') && magnitude > (unsigned long long)LLONG_MAX + negative)) {
+                s->error = "printf integer out of range";
+                return -2;
+            }
+            return tool_format_integer(&s->output, f, magnitude, negative && magnitude);
+        }
+    }
+    double n = 0;
+    int is_number = !(f->spec == 'c' && value.kind == STRING) && numeric(s, value, &n);
+    if (f->spec == 'c' && !is_number) {
+        char c = value.text.length ? value.text.data[0] : 0;
+        return tool_format_string(&s->output, f, &c, 1);
+    }
+    if (tool_contains_char("eEfFgG", f->spec)) return tool_format_float(&s->output, f, n);
+    if (!tool_contains_char("cdiuxXo", f->spec)) return -2;
+    if (math_abs(n) >= 0x1p64 || ((f->spec == 'd' || f->spec == 'i') && (n < -0x1p63 || n >= 0x1p63))) {
+        s->error = "printf integer out of range";
+        return -2;
+    }
+    unsigned long long magnitude = (unsigned long long)math_abs(n);
+    if (f->spec == 'c') {
+        char c = (char)(n < 0 ? 0ULL - magnitude : magnitude);
+        return tool_format_string(&s->output, f, &c, 1);
+    }
+    return tool_format_integer(&s->output, f, magnitude, n < 0 && magnitude);
 }
 
-static int format_count(const char **cursor) {
-    int value = 0;
-    while (**cursor >= '0' && **cursor <= '9') {
-        int digit = *(*cursor)++ - '0';
-        if (value > (INT_MAX - digit) / 10) return -1;
-        value = value * 10 + digit;
+static int formatted(AwkState *s, const AwkExpression *arg) {
+    char digits[32];
+    AwkText format = as_text(evaluate(s, arg), digits);
+    const char *p = format.data;
+    if (p[format.length]) {
+        /* Regex evaluation in an argument may reuse the field scratch buffer. */
+        char *copy = rt_arena_alloc(&s->temporary, format.length + 1U);
+        if (!copy) { s->error = "out of memory"; return -2; }
+        memcpy(copy, p, format.length);
+        copy[format.length] = 0;
+        p = copy;
     }
-    return value;
-}
-
-enum { AWK_WRITE_ERROR = -1, AWK_FORMAT_ERROR = -2, AWK_NUMBER_ERROR = -3, AWK_MEMORY_ERROR = -4 };
-
-static int execute_printf_statement(const AwkStatement *statement, AwkState *state) {
-    char format_digits[32];
-    const char *p = terminated_text(state, expression_text(&statement->expressions[0], state, format_digits));
-    size_t arg = 1U;
-    if (!p) return AWK_MEMORY_ERROR;
-
-    while (*p) {
-        int left_align = 0, width, precision = -1;
-        char pad = ' ', specifier, digits[32];
-        const AwkExpression *expression;
-        AwkText value;
-        unsigned long long magnitude;
-        int negative, numeric;
-
+    arg = arg->next;
+    while (*p && !s->error) {
         if (*p != '%') {
             const char *start = p;
             while (*p && *p != '%') ++p;
-            if (tool_output_buffer_write(&state->output, start, (size_t)(p - start)) != 0) return AWK_WRITE_ERROR;
+            if (tool_output_buffer_write(&s->output, start, (size_t)(p - start))) return -1;
             continue;
         }
-        ++p;
-        if (*p == '%') {
-            if (tool_output_buffer_write_char(&state->output, *p++) != 0) return AWK_WRITE_ERROR;
-            continue;
-        }
-        while (*p == '-' || *p == '0') {
-            if (*p == '-') left_align = 1;
-            else pad = '0';
+        if (*++p == '%') {
             ++p;
-        }
-        width = format_count(&p);
-        if (width < 0) return AWK_FORMAT_ERROR;
-        if (*p == '.') {
-            ++p;
-            precision = format_count(&p);
-            if (precision < 0) return AWK_FORMAT_ERROR;
-        }
-        if (!*p || arg >= statement->expression_count) return AWK_FORMAT_ERROR;
-        specifier = *p++;
-        expression = &statement->expressions[arg++];
-        value = expression_text(expression, state, digits);
-        if (specifier == 's') {
-            if (precision >= 0 && value.length > (size_t)precision) value.length = (size_t)precision;
-            if (write_padded_text(state, value, (size_t)width, left_align, pad) != 0) return AWK_WRITE_ERROR;
+            if (tool_output_buffer_write_char(&s->output, '%')) return -1;
             continue;
         }
-        if (specifier == 'c') {
-            char ch = value.data[0];
-            if (may_be_numeric(expression, state)) {
-                numeric = integer_part(value, &magnitude, &negative);
-                if (numeric < 0) return AWK_NUMBER_ERROR;
-                if (numeric) ch = (char)(negative ? 0ULL - magnitude : magnitude);
+        ToolFormat f;
+        if (tool_format_spec(&p, &f)) return -2;
+        for (int i = 0; i < 2; ++i) {
+            int *item = i ? &f.precision : &f.width;
+            if (*item != -2) continue;
+            if (!arg) return -2;
+            double n = as_number(s, evaluate(s, arg));
+            if (math_abs(n) > 2147483647.0) return -2;
+            if (n < 0 && !i) f.left = 1;
+            *item = n < 0 && i ? -1 : (int)math_abs(n);
+            arg = arg->next;
+        }
+        if (!arg) return -2;
+        int rc = format_argument(s, &f, operand(s, arg));
+        if (rc) return rc;
+        arg = arg->next;
+    }
+    return 0;
+}
+
+static int print(AwkState *s, const AwkExpression *e) {
+    if (!e) {
+        if (tool_output_buffer_write(&s->output, s->record.data, s->record.length)) return -1;
+        return tool_output_buffer_write(&s->output, (const char *)s->ors.data, s->ors.size);
+    }
+    for (; e; e = e->next) {
+        char digits[32];
+        AwkText t;
+        switch (e->op) {
+            case RECORD: t = s->record; break;
+            case FIELD:
+                if (s->pending_fields && split_fields(s)) return -1;
+                t = e->field > s->fields.count ? (AwkText){"", 0} : ((AwkText *)s->fields.data)[e->field - 1U];
+                break;
+            case LAST_FIELD:
+                if (s->pending_fields && split_fields(s)) return -1;
+                t = s->nf ? s->last_field : s->record;
+                break;
+            case LITERAL: t = e->literal; break;
+            case NF:
+                if (s->pending_fields && split_fields(s)) return -1;
+                rt_unsigned_to_string(s->nf, digits, sizeof(digits));
+                t = string_text(digits);
+                break;
+            default: t = as_text(operand(s, e), digits); break;
+        }
+        const ToolByteBuffer *sep = e->next ? &s->ofs : &s->ors;
+        if (sep->size == 1 && t.length < sizeof(s->output.buffer) - s->output.length) {
+            memcpy(s->output.buffer + s->output.length, t.data, t.length);
+            s->output.length += t.length;
+            s->output.buffer[s->output.length++] = (char)sep->data[0];
+        } else if (tool_output_buffer_write(&s->output, t.data, t.length) ||
+                   tool_output_buffer_write(&s->output, (const char *)sep->data, sep->size)) return -1;
+    }
+    return 0;
+}
+
+static void reset_temporary(AwkState *s) {
+    if (s->temporary.blocks) rt_arena_reset(&s->temporary);
+}
+
+static int condition(AwkState *s, const AwkExpression *e) {
+    /* Avoid building intermediate string/number values on every record
+       or loop iteration for simple comparisons against a constant. */
+    int op = e->op;
+    if ((op == '<' || op == '>' || (op >= EQ && op <= GE)) && e->right->op == CONSTANT) {
+        const AwkExpression *left = e->left;
+        double x, y = e->right->number;
+        if (left->op == NR) x = (double)s->nr;
+        else if (left->op == FNR) x = (double)s->fnr;
+        else if (left->op == VARIABLE && left->variable->value.kind == NUMBER) x = left->variable->value.number;
+        else return truth(s, evaluate(s, e));
+        return relation(op, (x > y) - (x < y));
+    }
+    return truth(s, evaluate(s, e));
+}
+
+static void execute(AwkState *s, const AwkStatement *st) {
+    for (; st && !s->error && !s->flow; st = st->next) {
+        reset_temporary(s);
+        const AwkExpression *e = st->expr;
+        if (st->kind == PRINT || st->kind == PRINTF) {
+            int rc = st->kind == PRINT ? print(s, e) : formatted(s, e);
+            if (rc && !s->error) s->error = rc == -1 ? "write error" : "invalid printf format or missing argument";
+        } else if (st->kind == EXPR) {
+            evaluate(s, e);
+        } else if (st->kind == IF) {
+            execute(s, condition(s, e) ? st->body : st->otherwise);
+        } else if (st->kind == LOOP) {
+            if (st->init) evaluate(s, st->init);
+            while (!s->error) {
+                reset_temporary(s);
+                if (e && !condition(s, e)) break;
+                execute(s, st->body);
+                if (s->flow == BREAK) { s->flow = 0; break; }
+                if (s->flow == CONTINUE) s->flow = 0;
+                if (s->flow || s->error) break;
+                if (st->step) evaluate(s, st->step);
             }
-            AwkText character = {&ch, 1U};
-            if (write_padded_text(state, character, (size_t)width, left_align, pad) != 0) return AWK_WRITE_ERROR;
-            continue;
-        }
-        if (integer_part(value, &magnitude, &negative) < 0) return AWK_NUMBER_ERROR;
-        if (specifier == 'd' || specifier == 'i') {
-            if (magnitude > (unsigned long long)LLONG_MAX + (unsigned int)negative) return AWK_NUMBER_ERROR;
-        } else if (specifier == 'x' || specifier == 'X' || specifier == 'o' || specifier == 'u') {
-            if (negative) magnitude = 0ULL - magnitude;
-            negative = 0;
         } else {
-            return AWK_FORMAT_ERROR;
-        }
-        if (write_formatted_number(state, magnitude, negative, specifier, (size_t)width,
-                                   left_align, pad, precision) != 0) return AWK_WRITE_ERROR;
-    }
-    return 0;
-}
-
-static int execute_statement(const AwkStatement *statement, AwkState *state) {
-    char digits[32];
-    if (statement->kind == AWK_STATEMENT_ASSIGN) {
-        const AwkExpression *expression = &statement->expressions[0];
-        AwkText value = expression_text(expression, state, digits);
-        return awk_assign_variable(state, statement->variable_name, value, may_be_numeric(expression, state));
-    }
-    if (statement->kind == AWK_STATEMENT_PRINTF) return execute_printf_statement(statement, state);
-
-    if (!statement->expression_count) {
-        AwkText line = buffer_text(&state->line);
-        if (tool_output_buffer_write(&state->output, line.data, line.length) != 0) return AWK_WRITE_ERROR;
-    }
-    for (size_t i = 0; i < statement->expression_count; ++i) {
-        AwkText value = expression_text(&statement->expressions[i], state, digits);
-        if (i && tool_output_buffer_write(&state->output, (const char *)state->ofs.data, state->ofs.size) != 0) {
-            return AWK_WRITE_ERROR;
-        }
-        if (tool_output_buffer_write(&state->output, value.data, value.length) != 0) return AWK_WRITE_ERROR;
-    }
-    return tool_output_buffer_write(&state->output, (const char *)state->ors.data, state->ors.size);
-}
-
-static int compare_values(unsigned long long lhs, AwkCompareOp op, unsigned long long rhs) {
-    switch (op) {
-        case AWK_COMPARE_EQ: return lhs == rhs;
-        case AWK_COMPARE_NE: return lhs != rhs;
-        case AWK_COMPARE_LT: return lhs < rhs;
-        case AWK_COMPARE_LE: return lhs <= rhs;
-        case AWK_COMPARE_GT: return lhs > rhs;
-        case AWK_COMPARE_GE: return lhs >= rhs;
-    }
-    return 0;
-}
-
-static int clause_matches(const AwkClause *clause, AwkState *state) {
-    char digits[32];
-    size_t start, end;
-    AwkText value;
-    const char *text;
-    int matched;
-
-    switch (clause->pattern_type) {
-        case AWK_PATTERN_NONE: return 1;
-        case AWK_PATTERN_NR: return compare_values(state->nr, clause->compare_op, clause->compare_value);
-        case AWK_PATTERN_NF: return compare_values(state->nf, clause->compare_op, clause->compare_value);
-        case AWK_PATTERN_FNR: return compare_values(state->fnr, clause->compare_op, clause->compare_value);
-        case AWK_PATTERN_REGEX:
-            value = buffer_text(&state->line);
-            break;
-        case AWK_PATTERN_EXPR_REGEX:
-            value = expression_text(&clause->match_expression, state, digits);
-            break;
-    }
-    text = terminated_text(state, value);
-    if (!text) return AWK_MEMORY_ERROR;
-    matched = tool_regex_search_prepared(&clause->pattern, text, 0U, &start, &end);
-    if (matched < 0) return matched;
-    return clause->pattern_type == AWK_PATTERN_EXPR_REGEX && clause->match_negated ? !matched : matched;
-}
-
-int execute_clauses(const AwkProgram *program, AwkClauseKind kind, AwkState *state) {
-    for (size_t i = 0; i < program->clause_count; ++i) {
-        const AwkClause *clause = &program->clauses[i];
-        if (clause->kind != kind) continue;
-        if (kind == AWK_CLAUSE_MAIN) {
-            int matched = clause_matches(clause, state);
-            if (matched < 0) {
-                tool_write_error("awk", matched == AWK_MEMORY_ERROR ? "cannot copy field" : "regex match limit exceeded", 0);
-                return -1;
+            s->flow = st->kind;
+            if (st->kind == EXIT) {
+                s->exiting = 1;
+                if (e) {
+                    double status = as_number(s, evaluate(s, e));
+                    if (status < 0 || status > 255) s->error = "invalid exit status";
+                    else s->status = (int)status;
+                }
             }
-            if (!matched) continue;
-        }
-        for (size_t j = 0; j < clause->statement_count; ++j) {
-            const AwkStatement *statement = &clause->statements[j];
-            int result = execute_statement(statement, state);
-            if (result == 0) continue;
-            if (statement->kind == AWK_STATEMENT_ASSIGN) {
-                tool_write_error("awk", "cannot assign ", statement->variable_name);
-            } else if (result == AWK_FORMAT_ERROR) {
-                tool_write_error("awk", "invalid printf format or missing argument", 0);
-            } else if (result == AWK_NUMBER_ERROR) {
-                tool_write_error("awk", "printf integer out of range", 0);
-            } else if (result == AWK_MEMORY_ERROR) {
-                tool_write_error("awk", "cannot copy format", 0);
-            } else {
-                tool_write_error("awk", "write error", 0);
-            }
-            return -1;
         }
     }
-    return 0;
 }
 
-static int emit_record(const AwkProgram *program, AwkState *state, size_t length) {
-    state->line.size = length;
-    state->line.data[length] = '\0';
-    if (state->nr == ULLONG_MAX || state->fnr == ULLONG_MAX) {
-        tool_write_error("awk", "record counter overflow", 0);
-        return -1;
+int execute_clauses(const AwkProgram *program, AwkClauseKind kind, AwkState *s) {
+    s->flow = 0;
+    for (const AwkClause *c = program->clauses[kind]; c && !s->flow && !s->error; c = c->next) {
+        if (c->condition) {
+            reset_temporary(s);
+            if (!condition(s, c->condition)) continue;
+        }
+        execute(s, c->body);
     }
-    ++state->nr;
-    ++state->fnr;
-    if (split_fields(program, state) != 0) return -1;
-    return execute_clauses(program, AWK_CLAUSE_MAIN, state);
+    if (!s->error) return 0;
+    tool_write_error("awk", s->error, 0);
+    return -1;
 }
 
-int awk_stream(int fd, const AwkProgram *program, AwkState *state) {
-    unsigned char chunk[65536];
-    size_t length = 0U;
-    long bytes;
+static int emit_record(const AwkProgram *program, AwkState *s, char *text, size_t length) {
+    s->record = (AwkText){text, length};
+    text[length] = 0;
+    if (++s->nr == 0 || ++s->fnr == 0) s->error = "record counter overflow";
+    s->pending_fields = program->needs_nf || program->max_field ? program : 0;
+    if (program->simple_print && !s->error) {
+        reset_temporary(s);
+        if (print(s, program->simple_print->expr) && !s->error) s->error = "write error";
+        if (!s->error) return 0;
+    }
+    return execute_clauses(program, AWK_CLAUSE_MAIN, s);
+}
 
-    while ((bytes = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        size_t i = 0U;
-        unsigned char *line;
-        /* Keep the last complete record intact until new input actually arrives. */
-        state->line.size = length;
-        if (tool_byte_buffer_reserve_extra(&state->line, (size_t)bytes + 1U) != 0) {
+/* No observable record state: copy complete blocks and only synthesize the
+   missing final separator. Still reject binary data like the record path. */
+static int copy_records(int fd, AwkState *s) {
+    char data[16384];
+    long n;
+    char last = '\n';
+    while ((n = platform_read(fd, data, sizeof(data))) > 0) {
+        for (long i = 0; i < n; ++i) {
+            if (!data[i]) { tool_write_error("awk", "NUL byte in input: ", s->filename); return -1; }
+        }
+        if (tool_output_buffer_write(&s->output, data, (size_t)n)) goto error;
+        last = data[n - 1];
+    }
+    if (n < 0) { tool_write_error("awk", "read error on ", s->filename); return -1; }
+    if (last == '\n' || !tool_output_buffer_write_char(&s->output, '\n')) return 0;
+error:
+    tool_write_error("awk", "write error", 0);
+    return -1;
+}
+
+int awk_stream(int fd, const AwkProgram *program, AwkState *s) {
+    ToolByteBuffer *input = &s->input;
+    if (program->simple_print && !program->clauses[AWK_CLAUSE_END] &&
+        !s->nr && !s->fnr && s->rs.size == 1 && *s->rs.data == '\n' && s->ors.size == 1 && *s->ors.data == '\n') {
+        const AwkExpression *e = program->simple_print->expr;
+        if (!e || (e->op == RECORD && !e->next)) return copy_records(fd, s);
+    }
+    input->size = 0;
+    for (;;) {
+        if (tool_byte_buffer_reserve_extra(input, 65536U + 1U)) {
             tool_write_error("awk", "cannot grow record buffer", 0);
             return -1;
         }
-        line = state->line.data;
-        while (i < (size_t)bytes) {
-            size_t size = state->rs.size;
-            unsigned char last = size ? state->rs.data[size - 1U] : '\n';
-            do {
-                unsigned char ch = chunk[i++];
-                if (ch == '\0') {
-                    tool_write_error("awk", "NUL byte in input: ", state->filename);
-                    return -1;
-                }
-                if (ch == last && (size <= 1U ||
-                    (length >= size - 1U && memcmp(line + length - (size - 1U), state->rs.data, size - 1U) == 0))) {
-                    if (size > 1U) length -= size - 1U;
-                    if (emit_record(program, state, length) != 0) return -1;
-                    length = 0U;
-                    break;
-                }
-                line[length++] = ch;
-            } while (i < (size_t)bytes);
+        char *data = (char *)input->data;
+        long bytes = platform_read(fd, data + input->size, 65536U);
+        if (bytes < 0) { tool_write_error("awk", "read error on ", s->filename); return -1; }
+        if (!bytes) return input->size ? emit_record(program, s, data, input->size) : 0;
+        size_t start = 0, end = input->size + (size_t)bytes;
+        for (size_t i = input->size; i < end;) {
+            size_t size = s->rs.size ? s->rs.size : 1U;
+            char last = s->rs.size ? (char)s->rs.data[size - 1U] : '\n';
+            while (i < end) {
+                char ch = data[i++];
+                if (!ch) { tool_write_error("awk", "NUL byte in input: ", s->filename); return -1; }
+                if (ch != last || i - start < size ||
+                    (size > 1U && memcmp(data + i - size, s->rs.data, size - 1U))) continue;
+                if (emit_record(program, s, data + start, i - start - size)) return -1;
+                if (s->exiting) return 0;
+                start = i;
+                break;
+            }
         }
+        /* Only a record spanning reads needs moving. A zero-byte read
+           leaves the last complete record and its field views valid for END. */
+        input->size = end - start;
+        if (start && input->size) memmove(data, data + start, input->size);
     }
-    if (bytes < 0) {
-        tool_write_error("awk", "read error on ", state->filename);
-        return -1;
-    }
-    return length ? emit_record(program, state, length) : 0;
 }
