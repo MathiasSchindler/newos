@@ -96,7 +96,9 @@ int tool_output_buffer_write(ToolOutputBuffer *output, const char *text, size_t 
 }
 
 int tool_output_buffer_write_char(ToolOutputBuffer *output, char ch) {
-    return tool_output_buffer_write(output, &ch, 1U);
+    if (output->length == sizeof(output->buffer) && tool_output_buffer_flush(output)) return -1;
+    output->buffer[output->length++] = ch;
+    return 0;
 }
 
 int tool_output_buffer_write_cstr(ToolOutputBuffer *output, const char *text) {
@@ -106,8 +108,8 @@ int tool_output_buffer_write_cstr(ToolOutputBuffer *output, const char *text) {
 int tool_output_buffer_write_uint(ToolOutputBuffer *output, unsigned long long value) {
     char digits[32];
 
-    rt_unsigned_to_string(value, digits, sizeof(digits));
-    return tool_output_buffer_write_cstr(output, digits);
+    size_t n = rt_unsigned_to_string(value, digits, sizeof(digits));
+    return tool_output_buffer_write(output, digits, n);
 }
 
 void tool_record_reader_init(ToolRecordReader *reader, int fd, char delimiter) {
@@ -135,8 +137,8 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
         }
 
         long start = reader->chunk_pos;
-        while (reader->chunk_pos < reader->chunk_len && reader->chunk[reader->chunk_pos] != reader->delimiter)
-            ++reader->chunk_pos;
+        reader->chunk_pos += (long)rt_find_byte(reader->chunk + start, (size_t)(reader->chunk_len - start),
+                                                (unsigned char)reader->delimiter);
         if (tool_byte_buffer_append(record, reader->chunk + start, (size_t)(reader->chunk_pos - start))) return -1;
         if (reader->chunk_pos < reader->chunk_len) {
             ++reader->chunk_pos;

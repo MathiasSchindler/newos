@@ -62,8 +62,8 @@ int tool_byte_buffer_append_cstr(ToolByteBuffer *buffer, const char *text) {
 int tool_byte_buffer_append_uint(ToolByteBuffer *buffer, unsigned long long value) {
     char digits[32];
 
-    rt_unsigned_to_string(value, digits, sizeof(digits));
-    return tool_byte_buffer_append_cstr(buffer, digits);
+    size_t n = rt_unsigned_to_string(value, digits, sizeof(digits));
+    return tool_byte_buffer_append(buffer, digits, n);
 }
 
 int tool_byte_buffer_append_u16_be(ToolByteBuffer *buffer, unsigned int value) {

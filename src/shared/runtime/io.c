@@ -32,39 +32,18 @@ int rt_write_char(int fd, char ch) {
     return rt_write_all(fd, &ch, 1);
 }
 
-static size_t format_unsigned_decimal(unsigned long long value, char *buffer) {
-    char reverse[32];
-    size_t digits = 0;
-    size_t i;
-
-    do {
-        reverse[digits] = (char)('0' + (value % 10));
-        value /= 10;
-        digits += 1;
-    } while (value != 0);
-
-    for (i = 0; i < digits; ++i) {
-        buffer[i] = reverse[digits - i - 1];
-    }
-
-    return digits;
-}
-
 int rt_write_uint(int fd, unsigned long long value) {
     char buffer[32];
-    size_t len = format_unsigned_decimal(value, buffer);
+    size_t len = rt_unsigned_to_string(value, buffer, sizeof(buffer));
     return rt_write_all(fd, buffer, len);
 }
 
 int rt_write_int(int fd, long long value) {
-    unsigned long long magnitude;
-
     if (value < 0) {
-        if (rt_write_char(fd, '-') != 0) {
-            return -1;
-        }
-        magnitude = (unsigned long long)(-(value + 1)) + 1;
-        return rt_write_uint(fd, magnitude);
+        char buffer[32];
+        buffer[0] = '-';
+        size_t n = rt_unsigned_to_string(0ULL - (unsigned long long)value, buffer + 1, sizeof(buffer) - 1U);
+        return rt_write_all(fd, buffer, n + 1U);
     }
 
     return rt_write_uint(fd, (unsigned long long)value);

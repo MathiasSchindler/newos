@@ -373,11 +373,20 @@ for mode in -n -mn; do
     assert_files_equal "$WORK_DIR/merged.expected" "$WORK_DIR/left" "sort overwrote -o despite failed input"
 done
 
-# Cross the run budget and merge a tail containing both new and repeated keys.
+# Exercise duplicate filtering, then force a real spill with multiple keys.
 awk 'BEGIN { for (i = 0; i < 320000; ++i) print i % 7, i; print "-1 tail"; print "8 last" }' > "$WORK_DIR/spill.txt"
 printf '%s\n' '-1 tail' '0 0' '1 1' '2 2' '3 3' '4 4' '5 5' '6 6' '8 last' > "$WORK_DIR/spill.expected"
 NEWOS_SORT_WORKERS=3 "$sort_bin" -nu "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.out"
 assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.out" "sort -u lost stable representatives across runs"
+NEWOS_SORT_WORKERS=3 "$sort_bin" -nu -k1,1 -k1,1 "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.multi"
+assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.multi" "sort lost representatives when merging the in-memory tail"
+printf '0001 first\n1.0 duplicate\n-0 zero\nn/a equivalent\n1.25 decimal\n1 duplicate-again\n123456789123456789 long\n' |
+    "$sort_bin" -nru > "$WORK_DIR/adaptive"
+printf '123456789123456789 long\n1.25 decimal\n0001 first\n-0 zero\n' > "$WORK_DIR/adaptive.expected"
+assert_files_equal "$WORK_DIR/adaptive.expected" "$WORK_DIR/adaptive" "sort -nru lost stability after switching to exact decimal keys"
+printf 'aé\314\243Z\naé\314\243z\nae\314\243\314\201Z\n' | "$sort_bin" --normalize -fu > "$WORK_DIR/mixed"
+printf 'aé\314\243Z\n' > "$WORK_DIR/mixed.expected"
+assert_files_equal "$WORK_DIR/mixed.expected" "$WORK_DIR/mixed" "mixed ASCII spans broke combining order or folding"
 awk 'BEGIN { for (i = 0; i < 3000; ++i) print (i % 3) - 1, i }' > "$WORK_DIR/ties"
 awk 'BEGIN { for (j = 2; j >= 0; --j) for (i = j; i < 3000; i += 3) print j - 1, i }' > "$WORK_DIR/ties.expected"
 "$sort_bin" -nr "$WORK_DIR/ties" > "$WORK_DIR/ties.out"

@@ -3,7 +3,7 @@
 
 #include "runtime.h"
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_GREP_DISABLE_NEON)
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_GREP_DISABLE_NEON)
 #include "../../arch/aarch64/grep.h"
 #define NEWOS_GREP_NEON 1
 #else
@@ -17,6 +17,7 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
     const unsigned char *p = (const unsigned char *)data;
 #if defined(NEWOS_GREP_NEON)
     size_t i = aarch64_grep_skip(p, n, a, b);
+    if (i < n && (p[i] == a || p[i] == b)) return i;
 #else
     size_t i = 0;
     while (n - i >= 8U) {
@@ -32,6 +33,16 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
     }
 #endif
     while (i < n && p[i] != a && p[i] != b) ++i;
+    return i;
+}
+
+static inline size_t platform_grep_skip_set(const char *data, size_t n, const unsigned char *mask) {
+    const unsigned char *p = (const unsigned char *)data;
+    size_t i = 0;
+#if defined(NEWOS_GREP_NEON)
+    i = aarch64_grep_set(p, n, mask);
+#endif
+    while (i < n && !(mask[p[i] >> 3] & (1U << (p[i] & 7U)))) ++i;
     return i;
 }
 

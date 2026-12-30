@@ -34,6 +34,15 @@ printf 'A\tB\001\n' > "$WORK_DIR/cat_visible.txt"
 "${TEST_BIN_DIR}/cat" -A "$WORK_DIR/cat_visible.txt" > "$WORK_DIR/cat_visible.out"
 assert_file_contains "$WORK_DIR/cat_visible.out" '^A\^IB\^A\$$' "cat -A did not render control characters visibly"
 
+printf '%016384d' 0 > "$WORK_DIR/first"
+printf '\t\200\377\n\n\nlast' > "$WORK_DIR/second"
+printf '     1\t%016384d^IM-^@M-^?$\n$\n     2\tlast' 0 > "$WORK_DIR/combined.expected"
+"$TEST_BIN_DIR/cat" -bsA "$WORK_DIR/first" "$WORK_DIR/second" > "$WORK_DIR/combined"
+assert_files_equal "$WORK_DIR/combined.expected" "$WORK_DIR/combined" "cat lost numbering or control bytes across buffers and files"
+if "$TEST_BIN_DIR/cat" -n "$WORK_DIR/left.txt" < "$WORK_DIR/left.txt" 1<&0 2>/dev/null; then
+    fail "cat ignored final buffered output failure"
+fi
+
 ODD_FILE="$WORK_DIR/odd name [v1] !.txt"
 printf 'odd-data\n' > "$ODD_FILE"
 "${TEST_BIN_DIR}/cat" "$ODD_FILE" > "$WORK_DIR/odd.out"

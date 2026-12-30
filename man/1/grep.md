@@ -25,6 +25,9 @@ automaton. `-o` and color output still select the leftmost, longest match.
 `-c`. Use `-e` or `--` when a pattern starts with a dash.
 
 Lines can span input buffers. A final unterminated line is processed normally.
+For short, case-sensitive nonempty literal patterns, plain `-q` can search
+across buffers without retaining a whole line. It still checks the matching
+line for NUL bytes before reporting success.
 Overlapping or adjacent context ranges are merged, and `--` separates
 disjoint groups. Before-context storage grows as lines are encountered.
 

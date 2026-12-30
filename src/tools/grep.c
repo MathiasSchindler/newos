@@ -24,12 +24,14 @@ typedef struct {
     size_t longest;
     unsigned int starts;
     unsigned char first, second;
+    unsigned char initial[32];
     unsigned char skip[256];
 } LiteralSearch;
 
 typedef struct {
     ToolArray patterns;
     LiteralSearch literals;
+    int anchored_start, anchored_end;
     int show_line_no;
     int ignore_case;
     int invert_match;
@@ -155,6 +157,7 @@ static int prepare_literals(GrepOptions *options) {
                 nodes[state].child = next;
                 if (!state) {
                     search->root[c] = next;
+                    search->initial[c >> 3] |= (unsigned char)(1U << (c & 7U));
                     if (!search->starts) search->first = c;
                     search->second = c;
                     ++search->starts;
@@ -198,6 +201,20 @@ static int prepare_patterns(GrepOptions *options) {
             return -1;
         }
     }
+    if (options->patterns.count == 1 && !options->fixed_strings && !options->ignore_case && !options->whole_word) {
+        const ToolRegexPattern *p = &((const GrepPattern *)options->patterns.data)->search;
+        int start = p->length && p->pattern[0] == '^';
+        int end = p->length && p->pattern[p->length - 1] == '$';
+        if (start || end) {
+            size_t i = (size_t)start;
+            while (i < p->length - end && !tool_contains_char("\\[](){}^$.*+?|", p->pattern[i])) ++i;
+            if (i == p->length - end) {
+                options->anchored_start = start;
+                options->anchored_end = end;
+                return 0;
+            }
+        }
+    }
     if (prepare_literals(options)) {
         report_error(GREP_MEMORY, 0);
         return -1;
@@ -216,11 +233,23 @@ static int find_next_match(const GrepOptions *options, const char *line, size_t 
     const GrepPattern *patterns = (const GrepPattern *)options->patterns.data;
     const LiteralSearch *search = &options->literals;
     int found = 0;
+    if (options->anchored_start || options->anchored_end) {
+        const ToolRegexPattern *p = &patterns->search;
+        size_t n = p->length - options->anchored_start - options->anchored_end;
+        if (n > length) return 0;
+        size_t start = options->anchored_end ? length - n : 0;
+        if (start < pos || (options->anchored_start && start) ||
+            memcmp(line + start, p->pattern + options->anchored_start, n)) return 0;
+        *match = (GrepMatch){start, start + n};
+        return 1;
+    }
     if (search->nodes) {
         unsigned int state = 0;
         while (pos < length) {
-            if (!state && search->starts <= 2) {
-                pos += platform_grep_skip(line + pos, length - pos, search->first, search->second);
+            if (!state) {
+                pos += search->starts <= 2 ?
+                    platform_grep_skip(line + pos, length - pos, search->first, search->second) :
+                    platform_grep_skip_set(line + pos, length - pos, search->initial);
                 if (pos == length) break;
             }
             unsigned char c = (unsigned char)line[pos++];
@@ -413,13 +442,42 @@ static int handle_line(GrepStream *stream, const char *line, size_t length) {
     return 0;
 }
 
+/* Literals never contain a newline. A bounded suffix is enough to catch
+   split matches; validate the matching line for NUL before stopping. */
+static int quiet_literals(int fd, GrepStream *stream, char *chunk) {
+    size_t carry = 0, overlap = stream->options->literals.longest - 1U;
+    int pending = 0;
+    for (;;) {
+        long got = platform_read(fd, chunk + carry, 65536);
+        if (got < 0) return GREP_READ;
+        if (!got) break;
+        size_t length = carry + (size_t)got;
+        size_t valid = platform_grep_skip(chunk, length, 0, 0);
+        GrepMatch match;
+        size_t after = 0;
+        if (!pending && find_next_match(stream->options, chunk, valid, 0, &match)) {
+            pending = 1;
+            after = match.end;
+        }
+        if (pending && rt_find_byte(chunk + after, valid - after, '\n') < valid - after) break;
+        if (valid < length) return GREP_BINARY;
+        carry = pending ? 0 : (length < overlap ? length : overlap);
+        if (carry) memmove(chunk, chunk + length - carry, carry);
+    }
+    stream->count = (unsigned long long)pending;
+    return 0;
+}
+
 static int grep_stream(int fd, GrepStream *stream) {
-    char chunk[65536];
+    char chunk[65536 + 255];
+    if (stream->options->quiet && !stream->options->invert_match &&
+        stream->options->literals.longest && stream->options->literals.longest <= 256)
+        return quiet_literals(fd, stream, chunk);
     ToolByteBuffer carry = {0};
     int result = 0;
     long bytes;
     tool_array_init(&stream->before, sizeof(ToolByteBuffer));
-    while ((bytes = platform_read(fd, chunk, sizeof(chunk))) > 0) {
+    while ((bytes = platform_read(fd, chunk, 65536)) > 0) {
         size_t begin = 0U;
         for (size_t i = 0; i < (size_t)bytes; ++i) {
             i += platform_grep_skip(chunk + i, (size_t)bytes - i, '\n', 0);

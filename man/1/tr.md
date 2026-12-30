@@ -15,6 +15,12 @@ tr [-c] [-d] [-s] SET1 [SET2]
 `tr` reads from standard input, applies character translation, deletion, or
 squeeze operations, and writes to standard output.
 
+In the `C` and `POSIX` locales, `tr` treats input and sets as raw bytes.
+For example, `LC_ALL=C tr '\000' '\377'` replaces each zero byte with
+one `FF` byte. Other locales use UTF-8 code points. The first nonempty
+value of `LC_ALL`, `LC_CTYPE` and `LANG` selects the mode. With none set,
+the default is UTF-8.
+
 ## CURRENT CAPABILITIES
 
 - Translate characters in SET1 to corresponding characters in SET2
@@ -37,8 +43,9 @@ squeeze operations, and writes to standard output.
 
 - No repeat (`[c*n]`) notation.
 - No equivalence classes (`[=c=]`).
-- Input is treated as bytes; multi-byte/wide-character encodings are not handled.
-- SET capacity is 512 characters.
+- Character classes use ASCII definitions in both modes.
+- Each expanded set is limited to 512 elements. Translation requires a
+  nonempty second set.
 
 ## EXAMPLES
 

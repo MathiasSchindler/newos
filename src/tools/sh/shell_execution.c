@@ -111,10 +111,22 @@ int sh_capture(const char *text, ToolByteBuffer *out) {
 }
 
 static int here_input(const char *text) {
+    size_t length = rt_strlen(text);
+    /* A fresh pipe can accept up to the POSIX minimum PIPE_BUF before
+       the reader starts. Larger documents must not block their writer. */
+    if (length <= 512U) {
+        int pipe[2];
+        if (platform_create_pipe(pipe)) return -1;
+        int error = rt_write_all(pipe[1], text, length);
+        platform_close(pipe[1]);
+        if (!error) return pipe[0];
+        platform_close(pipe[0]);
+        return -1;
+    }
     char path[SH_MAX_LINE];
     int fd = platform_create_temp_file(path, sizeof(path), SH_HEREDOC_PREFIX, 0600);
     if (fd < 0) return -1;
-    int error = rt_write_cstr(fd, text);
+    int error = rt_write_all(fd, text, length);
     int input = error ? -1 : platform_open_read(path);
     platform_close(fd);
     if (platform_remove_file(path)) {
@@ -334,7 +346,8 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
     }
     int status = 0, output_fd = 1;
     int direct = !child && !env->argc && cmd->argc &&
-                 (!rt_strcmp(cmd->argv[0], "printf") || !rt_strcmp(cmd->argv[0], "echo")) &&
+                 (!rt_strcmp(cmd->argv[0], "printf") || !rt_strcmp(cmd->argv[0], "echo") ||
+                  !rt_strcmp(cmd->argv[0], "cat")) &&
                  !sh_lookup_shell_function(cmd->argv[0]);
     if (redirects(node->words, child ? 0 : saved, direct ? &output_fd : 0)) {
         rt_write_line(2, "sh: redirection failed");
@@ -347,7 +360,7 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
     else {
         ShNode *body = sh_lookup_shell_function(cmd->argv[0]);
         if (body) status = sh_call(body, cmd);
-        else if (tool_is_shell_builtin_name(cmd->argv[0])) status = sh_builtin(cmd, output_fd);
+        else if (sh_can_run_builtin(cmd)) status = sh_builtin(cmd, output_fd);
         else status = external(cmd);
     }
     if (output_fd >= 0 && output_fd != 1 && platform_close(output_fd)) {
@@ -394,7 +407,7 @@ static int pipeline(ShNode *first) {
             rt_write_line(2, "sh: expansion failed");
             status = 2;
         } else if (count == 1 && !background && n->type != SH_SUB &&
-                   (!args.argc || tool_is_shell_builtin_name(args.argv[0]) || sh_lookup_shell_function(args.argv[0]))) {
+                   (!args.argc || sh_can_run_builtin(&args) || sh_lookup_shell_function(args.argv[0]))) {
             status = run_stage(n, &args, &env, 0);
         } else if (n->pipe && platform_create_pipe(pipe)) {
             rt_write_line(2, "sh: pipe creation failed");

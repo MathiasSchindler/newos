@@ -67,6 +67,30 @@ assert_files_equal expected 'direct out' "builtin printf lost binary data or app
 assert_text_equals "$(cat one)" after "multiple redirects changed the first target"
 assert_text_equals "$(cat two)" beforetail "multiple redirects changed the final target"
 assert_text_equals "$(cat actual)" visible "builtin redirect leaked to stdout"
+
+"$shell" -c 'command -v pwd; command -v basename; command -v dirname; command -v cat; command -v cmp' > actual
+printf 'pwd\nbasename\ndirname\ncat\ncmp\n' > expected
+assert_files_equal expected actual "lightweight builtins were not registered"
+"$shell" -c 'basename -s .c path/demo.c; dirname path/demo.c; cat <<EOF
+hello
+EOF
+cmp -s one one && echo same
+cat -n one' > actual
+printf 'demo\npath\nhello\nsame\n     1\tafter' > expected
+assert_files_equal expected actual "builtin path commands, heredoc or external cat fallback failed"
+"$shell" -c 'v=$(printf "%0512d" 0); cat <<EOF
+$v
+EOF' > actual
+printf '%0512d\n' 0 > expected
+assert_files_equal expected actual "long heredoc failed after switching to file storage"
+printf '  a\\b  \nx:y:z\nnext\n' > input
+"$shell" -c '{ IFS= read -r v; IFS=: read -r x y; printf "<%s><%s><%s>\n" "$v" "$x" "$y"; cat; } < input' > actual
+printf '<  a\\b  ><x><y:z>\nnext\n' > expected
+assert_files_equal expected actual "read lost literal bytes, split the last variable or read ahead"
+"$shell" -c '(exit 7) & p=$!; wait -n -p done_pid; rc=$?; [ "$done_pid" = "$p" ] || exit 1
+    echo "$rc"; wait -n; echo "$?"; true | false & wait -n; echo "$?"' > actual
+printf '7\n127\n1\n' > expected
+assert_files_equal expected actual "wait -n lost a saved PID, exit code or pipeline status"
 "$shell" -c 'value=$1; echo "$value"; echo "$(echo "$value")"' test 'one | two > not-a-file $HOME' > actual
 printf '%s\n' 'one | two > not-a-file $HOME' 'one | two > not-a-file $HOME' > expected
 assert_files_equal expected actual "expanded data was reinterpreted as syntax"

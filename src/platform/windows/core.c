@@ -1725,6 +1725,11 @@ int platform_wait_process(int pid, int *exit_status_out) {
     return -1;
 }
 
+int platform_wait_any_process(int *exit_status_out) {
+    (void)exit_status_out;
+    return -1;
+}
+
 int platform_wait_process_usage(int pid, int *exit_status_out, PlatformProcessUsage *usage_out) {
     if (usage_out != 0) {
         usage_out->user_time_ns = 0ULL;

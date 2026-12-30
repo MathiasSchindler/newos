@@ -16,7 +16,8 @@ static int tool_strings_equal_ignore_case(const char *left, const char *right) {
 
 static const char builtin_names[][9] = {
     "cd","exit","jobs","history","fg","bg","export","unset","command","alias","set","shift",
-    ":",".","return","break","continue","wait","trap","ulimit","true","false","echo","printf","test","["
+    ":",".","return","break","continue","wait","read","trap","ulimit","true","false","echo","printf","test","[",
+    "pwd","dirname","basename","cat","cmp"
 };
 
 const char *tool_shell_builtin_name(size_t index) {

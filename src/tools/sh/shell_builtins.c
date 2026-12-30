@@ -2,6 +2,8 @@
 #include "tool_echo.h"
 #include "tool_printf.h"
 #include "tool_test.h"
+#include "tool_cat.h"
+#include "tool_cmp.h"
 
 static char *traps[32];
 static volatile int pending[32];
@@ -73,7 +75,49 @@ static int stack_limit(int argc, char **argv) {
     return platform_stack_limit(1, &bytes);
 }
 
+static int valid_name(const char *name) {
+    if (!sh_is_name_start_char(*name)) return 0;
+    for (++name; *name; ++name) if (!sh_is_name_char(*name)) return 0;
+    return 1;
+}
+
+static int wait_next(const char *variable) {
+    if (variable && (!valid_name(variable) || sh_unset(variable))) return -1;
+    for (;;) {
+        int active = 0;
+        for (size_t i = 0; i < shell_jobs_count; ++i) {
+            ShJob *job = &shell_jobs[i];
+            if (!job->active) continue;
+            active = 1;
+            int k = 0;
+            while (k < job->pid_count && job->statuses[k] >= 0) ++k;
+            if (k != job->pid_count) continue;
+            if (variable) {
+                char pid[24];
+                rt_unsigned_to_string((unsigned int)job->pids[k - 1], pid, sizeof(pid));
+                if (sh_assign(variable, pid, 0)) return -1;
+            }
+            return sh_wait_job(job);
+        }
+        if (!active) return 127;
+        int status;
+        int pid = platform_wait_any_process(&status);
+        if (pid < 0) return -1;
+        for (size_t i = 0; i < shell_jobs_count; ++i) {
+            ShJob *job = &shell_jobs[i];
+            if (!job->active) continue;
+            for (int k = 0; k < job->pid_count; ++k)
+                if (job->pids[k] == pid && job->statuses[k] < 0) job->statuses[k] = status;
+        }
+    }
+}
+
 static int wait_jobs(int argc, char **argv) {
+    if (argc > 1 && !rt_strcmp(argv[1], "-n")) {
+        if (argc == 2) return wait_next(0);
+        if (argc == 4 && !rt_strcmp(argv[2], "-p")) return wait_next(argv[3]);
+        return -1;
+    }
     if (argc == 1) {
         for (size_t i = 0; i < shell_jobs_count; ++i)
             if (shell_jobs[i].active) sh_wait_job(&shell_jobs[i]);
@@ -101,8 +145,7 @@ static int environment(int argc, char **argv, int unset) {
         while (*p && *p != '=') ++p;
         int assigned = *p == '=' && !unset;
         if (assigned) *p = 0;
-        int error = !sh_is_name_start_char(*name);
-        for (char *q = name; *q; ++q) if (!sh_is_name_char(*q)) error = 1;
+        int error = !valid_name(name);
         if (!error) {
             const char *value = assigned ? p + 1 : sh_value(name);
             error = unset ? sh_unset(name) : sh_assign(name, value ? value : "", 1);
@@ -131,11 +174,80 @@ int sh_options(const char *flags, int invocation) {
     return 0;
 }
 
+static int read_fields(int count, char **names, char *text, const char *ifs, int raw) {
+    char *p = text;
+    for (int i = 0; i < count; ++i) {
+        while (*p && tool_contains_char(ifs, *p) && rt_is_space(*p)) ++p;
+        char *start = p, *out = p, *end = p;
+        while (*p) {
+            int quoted = !raw && *p == '\\' && p[1];
+            if (quoted) ++p;
+            int separator = !quoted && tool_contains_char(ifs, *p);
+            if (separator && i + 1 < count) break;
+            *out++ = *p++;
+            if (!separator || !rt_is_space(out[-1])) end = out;
+        }
+        while (*p && tool_contains_char(ifs, *p) && rt_is_space(*p)) ++p;
+        if (*p && tool_contains_char(ifs, *p)) ++p;
+        *end = 0;
+        if (sh_assign(names[i], start, 0)) return -1;
+    }
+    return 0;
+}
+
+static int read_line(int argc, char **argv) {
+    int raw = argc > 1 && !rt_strcmp(argv[1], "-r");
+    int i = 1 + raw;
+    if (i < argc && !rt_strcmp(argv[i], "--")) ++i;
+    for (int j = i; j < argc; ++j) if (!valid_name(argv[j])) return -1;
+    ToolByteBuffer line = {0};
+    int escaped = 0, result = -1;
+    /* Do not read ahead: a subsequent external command may inherit stdin. */
+    for (;;) {
+        char ch;
+        long got = platform_read(0, &ch, 1);
+        if (got < 0) goto done;
+        if (!got || ch == '\n') {
+            if (got && escaped) {
+                --line.size;
+                escaped = 0;
+                continue;
+            }
+            if (tool_byte_buffer_terminate(&line)) goto done;
+            const char *value = sh_value("IFS");
+            if (!value) value = " \t\n";
+            char *ifs = sh_copy(value, rt_strlen(value));
+            if (!ifs) goto done;
+            char *reply = "REPLY";
+            result = i < argc ? read_fields(argc - i, argv + i, (char *)line.data, ifs, raw) :
+                                read_fields(1, &reply, (char *)line.data, "", raw);
+            rt_free(ifs);
+            if (!result && !got) result = 1;
+            break;
+        }
+        if (!ch) continue;
+        if (tool_byte_buffer_append_char(&line, ch)) goto done;
+        escaped = !raw && !escaped && ch == '\\';
+    }
+done:
+    tool_byte_buffer_free(&line);
+    return result;
+}
+
 static int lookup(const char *name) {
     if (tool_is_shell_builtin_name(name) || sh_lookup_shell_alias(name) || sh_lookup_shell_function(name))
         return rt_write_line(1, name) != 0;
     char path[SH_MAX_LINE];
     return sh_resolve_shell_command_path(name, path, sizeof(path)) || rt_write_line(1, path);
+}
+
+int sh_can_run_builtin(const ShCommand *cmd) {
+    char **args = cmd->argv;
+    if (!rt_strcmp(args[0], "cat"))
+        return cmd->argc == 1 || args[1][0] != '-' || !args[1][1] || !rt_strcmp(args[1], "--");
+    if (!rt_strcmp(args[0], "cmp"))
+        return cmd->argc == 4 && !rt_strcmp(args[1], "-s") && (args[2][0] != '-' || !args[2][1]);
+    return tool_is_shell_builtin_name(args[0]);
 }
 
 static int run(ShCommand *cmd, int output_fd) {
@@ -147,6 +259,17 @@ static int run(ShCommand *cmd, int output_fd) {
     if (!rt_strcmp(name, "false")) return 1;
     if (!rt_strcmp(name, "echo")) return tool_echo(output_fd, argc, argv);
     if (!rt_strcmp(name, "printf")) return tool_printf(output_fd, argc, argv);
+    if (!rt_strcmp(name, "pwd")) return tool_pwd(argc, argv, sh_value("PWD"));
+    if (!rt_strcmp(name, "dirname")) return tool_path_names(argc, argv, 0);
+    if (!rt_strcmp(name, "basename")) return tool_path_names(argc, argv, 1);
+    if (!rt_strcmp(name, "cat")) {
+        int start = argc > 1 && !rt_strcmp(argv[1], "--") ? 2 : 1;
+        return tool_cat_raw(output_fd, argc - start, argv + start);
+    }
+    if (!rt_strcmp(name, "cmp")) {
+        ToolCmpOptions options = {.limit = ~0ULL, .silent = 1};
+        return tool_cmp_files(argv + 2, &options);
+    }
     if (!rt_strcmp(name, "[") || !rt_strcmp(name, "test")) {
         if (*name == '[' && (argc < 2 || rt_strcmp(argv[--argc], "]"))) return -1;
         int status = test_run_expression(argc - 1, argv + 1);
@@ -201,6 +324,7 @@ static int run(ShCommand *cmd, int output_fd) {
     }
     if (!rt_strcmp(name, "export") || !rt_strcmp(name, "unset")) return environment(argc, argv, *name == 'u');
     if (!rt_strcmp(name, "wait")) return wait_jobs(argc, argv);
+    if (!rt_strcmp(name, "read")) return read_line(argc, argv);
     if (!rt_strcmp(name, "trap")) return trap(argc, argv);
     if (!rt_strcmp(name, "ulimit")) return stack_limit(argc, argv);
     if (!rt_strcmp(name, "command")) {

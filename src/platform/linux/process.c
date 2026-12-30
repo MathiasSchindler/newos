@@ -1417,6 +1417,17 @@ int platform_wait_process(int pid, int *exit_status_out) {
     return platform_wait_process_usage(pid, exit_status_out, 0);
 }
 
+int platform_wait_any_process(int *exit_status_out) {
+    int status;
+    long pid;
+    do {
+        pid = linux_syscall4(LINUX_SYS_WAIT4, -1, (long)&status, 0, 0);
+    } while (pid == -LINUX_EINTR);
+    if (pid < 0) return -1;
+    *exit_status_out = linux_decode_wait_status(status);
+    return (int)pid;
+}
+
 int platform_poll_process_exit(int pid, int *finished_out, int *exit_status_out) {
     int status = 0;
     long waited;

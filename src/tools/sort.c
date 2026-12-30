@@ -12,6 +12,7 @@
 #define SORT_TEMP_PATH_CAPACITY 256U
 #define SORT_DEFAULT_MAX_WORKERS 8U
 #define SORT_PARALLEL_MIN_LINES 8192U
+#define SORT_SEEN_SLOTS 4096U
 
 typedef enum {
     SORT_TEXT, SORT_NUMERIC, SORT_HUMAN, SORT_MONTH, SORT_VERSION
@@ -77,6 +78,7 @@ typedef struct {
     SortLine **order;
     size_t capacity;
     size_t row_cost, byte_cost;
+    unsigned long long *seen;
     RtTaskPool pool;
     unsigned int workers;
     int initialized;
@@ -204,6 +206,7 @@ static int prepare_number(SortKey *key, int human, RtArena *arena) {
     key->length = whole;
     if (!whole && !fraction) return 0;
     if (fraction || scale) {
+        if (!arena) return 1;
         /* 1024^6 fits in 19 decimal digits; digit * factor + carry fits in 64 bits. */
         size_t padding = scale ? 19U : 0U;
         if (whole + fraction > (size_t)-1 - padding) return -1;
@@ -427,7 +430,7 @@ static int read_line(SortInput *input, const SortOptions *options, SortRecord *p
             input->length = (size_t)bytes;
         }
         size_t start = input->pos;
-        while (input->pos < input->length && input->buffer[input->pos] != '\n') ++input->pos;
+        input->pos += rt_find_byte(input->buffer + start, input->length - start, '\n');
         size_t length = input->pos - start;
         int complete = input->pos < input->length;
         if (complete) ++input->pos;
@@ -830,12 +833,36 @@ static int store_line(SortCollection *collection, const SortLine *line) {
     return 0;
 }
 
+/* A short integer's rank and every digit fit in the prefix; the prefix
+   is never zero. Stop filtering on complex keys or a crowded probe chain.
+   The normal stable -u merge still keeps the earliest representative. */
+static int seen_number(SortCollection *collection, const SortOptions *options, const SortLine *line) {
+    SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options);
+    if (!prepare_number(&key, 0, 0) && key.length <= 7U) {
+        unsigned long long value = key_prefix(&key, SORT_NUMERIC);
+        unsigned long long hash = (value ^ (value >> 32U)) * 0x9e3779b97f4a7c15ULL;
+        size_t slot = (size_t)(hash >> 32U) % SORT_SEEN_SLOTS;
+        for (size_t n = 0; n < 16U; ++n) {
+            unsigned long long *entry = &collection->seen[(slot + n) % SORT_SEEN_SLOTS];
+            if (*entry == value) return 1;
+            if (!*entry) {
+                *entry = value;
+                return 0;
+            }
+        }
+    }
+    rt_free(collection->seen);
+    collection->seen = 0;
+    return 0;
+}
+
 static int collect_input(const char *path, SortCollection *collection, const SortOptions *options, ToolArray *runs) {
     SortInput input = {0};
     if (open_input(&input, path) != 0) return 2;
     int status;
     while ((status = read_line(&input, 0, 0)) > 0) {
         SortLine *line = &input.current.line;
+        if (collection->seen && seen_number(collection, options, line)) continue;
         size_t rows = collection->lines.count + 1U;
         size_t room = rows > SORT_RUN_BYTES / collection->row_cost ? 0 :
                       (SORT_RUN_BYTES - rows * collection->row_cost) / collection->byte_cost;
@@ -939,6 +966,11 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
     if (options->key_count > SORT_RUN_BYTES / per_key) return memory_error();
     collection.row_cost = sizeof(SortLine) + 2U * sizeof(SortLine *) + options->key_count * per_key;
     collection.byte_cost = 1U + options->key_count * expanded;
+    if (options->unique && options->mode == SORT_NUMERIC && options->key_count == 1) {
+        collection.seen = rt_malloc_array(SORT_SEEN_SLOTS, sizeof(*collection.seen));
+        if (!collection.seen) return memory_error();
+        rt_memset(collection.seen, 0, SORT_SEEN_SLOTS * sizeof(*collection.seen));
+    }
     tool_array_init(&runs, sizeof(SortRun));
     tool_array_init(&collection.lines, sizeof(SortLine));
     rt_arena_init(&collection.keys, 256U * 1024U);
@@ -958,6 +990,7 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
     }
 done:
     if (collection.initialized) rt_task_pool_destroy(&collection.pool);
+    rt_free(collection.seen);
     rt_free(collection.order);
     tool_array_free(&collection.lines);
     tool_byte_buffer_free(&collection.storage);

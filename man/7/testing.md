@@ -52,7 +52,12 @@ changes.
 ## SUITES
 
 - `tests/phase1/run_phase1_tests.sh` — runs the canonical per-tool correctness
-  suite
+  suite. `PHASE1_JOBS` selects one to eight workers. With `wait -n -p`
+  support the parent starts another group as soon as one completes. Other
+  shells use fixed round-robin workers. Both paths block on child completion
+  instead of polling. Parallel logs and per-group statuses live in
+  `tests/tmp/phase1_runner/`; logs replay in discovery order and missing
+  statuses or failed groups fail the run.
 - `scripts/stocktake-strace-phase1.sh` — runs existing Phase 1 groups with
   macOS project-linked trace record capture enabled, then replays the records
   through `strace -c` for stocktake reports

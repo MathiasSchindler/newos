@@ -29,6 +29,20 @@ cmp_list_out=$("${TEST_BIN_DIR}/cmp" -l "$WORK_DIR/left.txt" "$WORK_DIR/other.tx
 printf '%s\n' "$cmp_list_out" > "$WORK_DIR/cmp_l.out"
 assert_file_contains "$WORK_DIR/cmp_l.out" '^[0-9][0-9]* ' "cmp -l did not report the differing byte positions"
 
+printf 'A\000\377' > "$WORK_DIR/binary-a"
+printf '\377\000A' > "$WORK_DIR/binary-b"
+rc=0
+"$TEST_BIN_DIR/cmp" -l "$WORK_DIR/binary-a" "$WORK_DIR/binary-b" > "$WORK_DIR/list" || rc=$?
+assert_text_equals "$rc" 1 "cmp -l must report differences"
+printf '1 101 377\n3 377 101\n' > "$WORK_DIR/list.expected"
+assert_files_equal "$WORK_DIR/list.expected" "$WORK_DIR/list" "cmp -l byte values are not octal"
+"$TEST_BIN_DIR/cmp" -s -i1 -n1 "$WORK_DIR/binary-a" "$WORK_DIR/binary-b"
+{ printf 'sa'; sleep 0.05; printf 'me\n'; } | "$TEST_BIN_DIR/cmp" -s - "$WORK_DIR/left.txt" ||
+    fail "cmp mistook a partial pipe read for EOF"
+rc=0
+"$TEST_BIN_DIR/cmp" -s "$WORK_DIR/missing" "$WORK_DIR/left.txt" 2>/dev/null || rc=$?
+assert_text_equals "$rc" 2 "cmp must distinguish unreadable files from differing contents"
+
 if "${TEST_BIN_DIR}/diff" -c "$WORK_DIR/left.txt" "$WORK_DIR/other.txt" > "$WORK_DIR/diff_c.out"; then
     fail "diff -c should have reported a change"
 fi

@@ -162,8 +162,8 @@ static AwkText as_text(AwkValue v, char digits[32]) {
     double magnitude = math_abs(n);
     if (magnitude < 0x1p64 && (double)(unsigned long long)magnitude == magnitude) {
         if (n < 0) digits[0] = '-';
-        rt_unsigned_to_string((unsigned long long)magnitude, digits + (n < 0), 31U);
-        return string_text(digits);
+        size_t len = rt_unsigned_to_string((unsigned long long)magnitude, digits + (n < 0), 31U);
+        return (AwkText){digits, len + (n < 0)};
     }
     return (AwkText){digits, tool_format_general(n, digits)};
 }
@@ -455,8 +455,7 @@ static int print(AwkState *s, const AwkExpression *e) {
             case LITERAL: t = e->literal; break;
             case NF:
                 if (s->pending_fields && split_fields(s)) return -1;
-                rt_unsigned_to_string(s->nf, digits, sizeof(digits));
-                t = string_text(digits);
+                t = (AwkText){digits, rt_unsigned_to_string(s->nf, digits, sizeof(digits))};
                 break;
             default: t = as_text(operand(s, e), digits); break;
         }

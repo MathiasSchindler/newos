@@ -29,10 +29,14 @@ input in more visible forms for inspection.
 - `-n` number all output lines
 - `-b` number only non-blank lines
 - `-s` squeeze adjacent blank lines
-- `-u` accepted for compatibility; output is already direct syscall streaming
+- `-u` — flush transformed output immediately. Otherwise transformed output
+  is buffered and flushed before reading more input.
 - `-v`, `-E`, `-T`, `-A` make content more visible
 
 ## LIMITATIONS
+
+- The newos shell handles plain concatenation directly, including `-`
+  operands and `--`. Options such as `-n` invoke the external command.
 
 - the implementation focuses on the currently supported visibility and numbering modes
 - compatibility with every GNU/BSD flag combination is not guaranteed

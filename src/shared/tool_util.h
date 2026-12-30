@@ -323,6 +323,8 @@ int tool_literal_prefix_matches(const char *pattern, const char *text, int ignor
 #define TOOL_PATH_MODE_SYMLINK 0120000U
 
 const char *tool_base_name(const char *path);
+int tool_path_names(int argc, char **argv, int basename_mode);
+int tool_pwd(int argc, char **argv, const char *logical_pwd);
 int tool_path_has_separator(const char *path);
 size_t tool_path_component_length(const char *path);
 int tool_path_is_dash(const char *path);

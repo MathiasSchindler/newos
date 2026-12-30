@@ -2460,6 +2460,14 @@ int platform_wait_process(int pid, int *exit_status_out) {
     return platform_wait_process_usage(pid, exit_status_out, 0);
 }
 
+int platform_wait_any_process(int *exit_status_out) {
+    int status;
+    int pid = waitpid(-1, &status, 0);
+    if (pid < 0) return -1;
+    *exit_status_out = decode_wait_status(status);
+    return pid;
+}
+
 int platform_poll_process_exit(int pid, int *finished_out, int *exit_status_out) {
     int status = 0;
     int waited;

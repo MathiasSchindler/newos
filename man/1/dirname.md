@@ -12,8 +12,8 @@ dirname [-z] path ...
 
 ## DESCRIPTION
 
-`dirname` prints the directory component of each PATH — everything up to and
-including the last `/`. If no `/` is present, `.` is printed.
+`dirname` strips trailing slashes and the final component of each PATH.
+If no directory component remains, it prints `.`. The root directory stays `/`.
 
 ## CURRENT CAPABILITIES
 

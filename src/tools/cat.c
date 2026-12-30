@@ -1,6 +1,4 @@
-#include "platform.h"
-#include "runtime.h"
-#include "tool_util.h"
+#include "tool_cat.h"
 
 #define CAT_BUFFER_SIZE 16384U
 
@@ -26,92 +24,56 @@ static void print_usage(const char *program_name) {
     rt_write_line(2, " [-n] [-b] [-s] [-u] [-v] [-E] [-T] [-A] [file ...]");
 }
 
-static int write_line_number(unsigned long long value) {
-    char digits[32];
-    size_t digits_len;
-    size_t padding;
-
-    rt_unsigned_to_string(value, digits, sizeof(digits));
-    digits_len = rt_strlen(digits);
-    padding = (digits_len < 6U) ? (6U - digits_len) : 0U;
-
-    while (padding > 0U) {
-        if (rt_write_char(1, ' ') != 0) {
-            return -1;
-        }
-        padding -= 1U;
-    }
-
-    if (rt_write_cstr(1, digits) != 0) {
-        return -1;
-    }
-    return rt_write_char(1, '\t');
+static int write_line_number(ToolOutputBuffer *out, unsigned long long value) {
+    char digits[32] = "      ";
+    size_t n = rt_unsigned_to_string(value, digits + 6, sizeof(digits) - 6);
+    digits[6 + n] = '\t';
+    size_t start = n < 6 ? n : 6;
+    return tool_output_buffer_write(out, digits + start, 7 + n - start);
 }
 
-static int write_literal(const char *text) {
-    return rt_write_cstr(1, text != 0 ? text : "");
-}
-
-static int write_visible_char(unsigned char ch, const CatOptions *options) {
+static int write_visible_char(ToolOutputBuffer *out, unsigned char ch, const CatOptions *options) {
     if (ch == '\n') {
-        if (options->show_ends && rt_write_char(1, '$') != 0) {
-            return -1;
-        }
-        return rt_write_char(1, '\n');
+        return options->show_ends ? tool_output_buffer_write(out, "$\n", 2) :
+                                    tool_output_buffer_write_char(out, '\n');
     }
 
     if (ch == '\t') {
         if (options->show_tabs) {
-            return write_literal("^I");
+            return tool_output_buffer_write(out, "^I", 2);
         }
-        return rt_write_char(1, '\t');
+        return tool_output_buffer_write_char(out, '\t');
     }
 
     if (!options->show_nonprinting) {
-        return rt_write_char(1, (char)ch);
+        return tool_output_buffer_write_char(out, (char)ch);
     }
 
     if (ch >= 128U) {
-        if (write_literal("M-") != 0) {
+        if (tool_output_buffer_write(out, "M-", 2) != 0) {
             return -1;
         }
         ch = (unsigned char)(ch - 128U);
     }
 
     if (ch == 127U) {
-        return write_literal("^?");
+        return tool_output_buffer_write(out, "^?", 2);
     }
 
     if (ch < 32U) {
-        if (rt_write_char(1, '^') != 0) {
+        if (tool_output_buffer_write_char(out, '^') != 0) {
             return -1;
         }
-        return rt_write_char(1, (char)(ch + 64U));
+        return tool_output_buffer_write_char(out, (char)(ch + 64U));
     }
 
-    return rt_write_char(1, (char)ch);
-}
-
-static int cat_copy_raw_fd(int fd) {
-    char buffer[CAT_BUFFER_SIZE];
-
-    for (;;) {
-        long bytes_read = platform_read(fd, buffer, sizeof(buffer));
-
-        if (bytes_read < 0) {
-            return -1;
-        }
-        if (bytes_read == 0) {
-            return 0;
-        }
-        if (rt_write_all(1, buffer, (size_t)bytes_read) != 0) {
-            return -1;
-        }
-    }
+    return tool_output_buffer_write_char(out, (char)ch);
 }
 
 static int cat_transform_fd(int fd, const CatOptions *options, CatState *state) {
     char buffer[CAT_BUFFER_SIZE];
+    ToolOutputBuffer out;
+    tool_output_buffer_init(&out, 1);
 
     for (;;) {
         long bytes_read = platform_read(fd, buffer, sizeof(buffer));
@@ -132,47 +94,41 @@ static int cat_transform_fd(int fd, const CatOptions *options, CatState *state) 
                 continue;
             }
 
-            if (state->at_line_start) {
-                if (options->number_nonblank) {
-                    if (ch != '\n') {
-                        if (write_line_number(state->next_line_number++) != 0) {
-                            return -1;
-                        }
-                    }
-                } else if (options->number_all) {
-                    if (write_line_number(state->next_line_number++) != 0) {
-                        return -1;
-                    }
-                }
+            if (state->at_line_start && (options->number_nonblank ? ch != '\n' : options->number_all)) {
+                if (write_line_number(&out, state->next_line_number++)) return -1;
             }
 
-            if (write_visible_char((unsigned char)ch, options) != 0) {
-                return -1;
+            if (!options->unbuffered && ch != '\n') {
+                long start = i;
+                if (!options->show_nonprinting && !options->show_tabs)
+                    i += (long)rt_find_byte(buffer + i, (size_t)(bytes_read - i), '\n');
+                else while (i < bytes_read) {
+                    unsigned char c = (unsigned char)buffer[i];
+                    if (c == '\n' || (options->show_tabs && c == '\t') ||
+                        (options->show_nonprinting && (c < 32 || c >= 127))) break;
+                    ++i;
+                }
+                if (i > start) {
+                    if (tool_output_buffer_write(&out, buffer + start, (size_t)(i - start))) return -1;
+                    state->blank_run = 0;
+                    state->at_line_start = 0;
+                    --i;
+                    continue;
+                }
             }
+            if (write_visible_char(&out, (unsigned char)ch, options) ||
+                (options->unbuffered && tool_output_buffer_flush(&out))) return -1;
 
             if (ch == '\n') {
-                if (blank_line) {
-                    state->blank_run += 1U;
-                } else {
-                    state->blank_run = 0U;
-                }
+                state->blank_run = (unsigned int)blank_line;
                 state->at_line_start = 1;
             } else {
                 state->blank_run = 0U;
                 state->at_line_start = 0;
             }
         }
+        if (tool_output_buffer_flush(&out)) return -1;
     }
-}
-
-static int cat_from_fd(int fd, const CatOptions *options, CatState *state) {
-    int needs_transform = options->number_all || options->number_nonblank || options->squeeze_blank ||
-                          options->show_nonprinting || options->show_tabs || options->show_ends;
-
-    if (!needs_transform) {
-        return cat_copy_raw_fd(fd);
-    }
-    return cat_transform_fd(fd, options, state);
 }
 
 static int cat_path(const char *path, const CatOptions *options, CatState *state) {
@@ -184,7 +140,7 @@ static int cat_path(const char *path, const CatOptions *options, CatState *state
         return -1;
     }
 
-    result = cat_from_fd(fd, options, state);
+    result = cat_transform_fd(fd, options, state);
     tool_close_input(fd, should_close);
     return result;
 }
@@ -245,6 +201,9 @@ int main(int argc, char **argv) {
         argi += 1;
     }
 
+    if (!options.number_all && !options.number_nonblank && !options.squeeze_blank &&
+        !options.show_nonprinting && !options.show_tabs && !options.show_ends)
+        return tool_cat_raw(1, argc - argi, argv + argi);
     if (argi >= argc) {
         if (cat_path(NULL, &options, &state) != 0) {
             rt_write_line(2, "cat: stdin: I/O error");

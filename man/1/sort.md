@@ -108,6 +108,12 @@ keys. A final line without a newline is included and terminated on output.
   spill to temporary files, keeping the final run in memory for the merge.
 - Large numeric runs with one key and at most seven significant digits
   can use stable radix sorting. Longer keys retain exact decimal comparison.
+- With a single numeric key, `-nu` can discard repeated short integer keys
+  during input. A bounded table preserves the first record and falls back
+  to stable sorting and deduplication for complex keys or crowded tables.
+- `--normalize` copies ASCII spans directly and reorders combining marks
+  within their Unicode sequences; mixed keys need not be decoded in full
+  into an intermediate code-point array.
 - Temporary runs are merged eight at a time, using additional passes when
   necessary. `-m` expects already sorted inputs and opens the supplied files
   together. With `-o`, a merge stages output in a temporary file before

@@ -70,30 +70,26 @@ int rt_join_path(const char *dir_path, const char *name, char *buffer, size_t bu
     return 0;
 }
 
-void rt_unsigned_to_string(unsigned long long value, char *buffer, size_t buffer_size) {
-    char reverse[32];
-    size_t digits = 0;
-    size_t i;
-
-    if (buffer_size == 0) {
-        return;
+size_t rt_unsigned_to_string(unsigned long long value, char *buffer, size_t buffer_size) {
+    static const char pairs[] =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+        "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    char storage[20], *end = storage + sizeof(storage), *p = end;
+    if (!buffer_size) return 0;
+    while (value >= 100U) {
+        unsigned int i = (unsigned int)(value % 100U) * 2U;
+        *--p = pairs[i + 1U];
+        *--p = pairs[i];
+        value /= 100U;
     }
-
-    do {
-        reverse[digits] = (char)('0' + (value % 10));
-        value /= 10;
-        digits += 1;
-    } while (value != 0 && digits < sizeof(reverse));
-
-    if (digits + 1 > buffer_size) {
-        digits = buffer_size - 1;
-    }
-
-    for (i = 0; i < digits; ++i) {
-        buffer[i] = reverse[digits - i - 1];
-    }
-
+    *--p = (char)('0' + value % 10U);
+    if (value >= 10U) *--p = (char)('0' + value / 10U);
+    size_t digits = (size_t)(end - p);
+    if (digits >= buffer_size) digits = buffer_size - 1U;
+    memcpy(buffer, end - digits, digits);
     buffer[digits] = '\0';
+    return digits;
 }
 
 int rt_is_digit_string(const char *text) {

@@ -213,21 +213,34 @@ static int rt_large_cache_put(RtLargeBlock *block) {
 #endif
 }
 
+/* Byte-aligned aliasing loads let the compiler choose legal instructions
+   even on strict-alignment targets. Volatile stores avoid libc recursion. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef size_t RtWord __attribute__((__aligned__(1), __may_alias__));
+#else
+typedef unsigned char RtWord;
+#endif
+
 void *memcpy(void *dst, const void *src, size_t count) {
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
-    if ((((uintptr_t)out ^ (uintptr_t)in) & (sizeof(size_t) - 1U)) == 0U) {
-        while (count != 0U && ((uintptr_t)out & (sizeof(size_t) - 1U)) != 0U) {
-            *out++ = *in++;
-            --count;
-        }
-        while (count >= sizeof(size_t)) {
-            *(volatile size_t *)out = *(const volatile size_t *)in;
-            out += sizeof(size_t);
-            in += sizeof(size_t);
-            count -= sizeof(size_t);
-        }
+    while (count >= 4U * sizeof(RtWord)) {
+        volatile RtWord *to = (volatile RtWord *)out;
+        const volatile RtWord *from = (const volatile RtWord *)in;
+        to[0] = from[0];
+        to[1] = from[1];
+        to[2] = from[2];
+        to[3] = from[3];
+        out += 4U * sizeof(RtWord);
+        in += 4U * sizeof(RtWord);
+        count -= 4U * sizeof(RtWord);
+    }
+    while (count >= sizeof(RtWord)) {
+        *(volatile RtWord *)out = *(const volatile RtWord *)in;
+        out += sizeof(RtWord);
+        in += sizeof(RtWord);
+        count -= sizeof(RtWord);
     }
 
     while (count != 0U) {
@@ -241,9 +254,11 @@ void *memcpy(void *dst, const void *src, size_t count) {
 int memcmp(const void *left, const void *right, size_t count) {
     const unsigned char *left_bytes = (const unsigned char *)left;
     const unsigned char *right_bytes = (const unsigned char *)right;
-    size_t index;
-
-    for (index = 0U; index < count; ++index) {
+    size_t index = 0;
+    while (count - index >= sizeof(RtWord) &&
+           *(const RtWord *)(left_bytes + index) == *(const RtWord *)(right_bytes + index))
+        index += sizeof(RtWord);
+    for (; index < count; ++index) {
         if (left_bytes[index] != right_bytes[index]) {
             return (int)left_bytes[index] - (int)right_bytes[index];
         }
@@ -251,24 +266,36 @@ int memcmp(const void *left, const void *right, size_t count) {
     return 0;
 }
 
+size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
+    const unsigned char *p = data;
+    const size_t ones = (size_t)-1 / 255U;
+    size_t i = 0;
+    while (length - i >= sizeof(RtWord)) {
+        size_t word = *(const RtWord *)(p + i) ^ (ones * byte);
+        if ((word - ones) & ~word & (ones * 128U)) break;
+        i += sizeof(RtWord);
+    }
+    while (i < length && p[i] != byte) ++i;
+    return i;
+}
+
 void *memset(void *buffer, int byte_value, size_t count) {
     volatile unsigned char *out = (volatile unsigned char *)buffer;
     unsigned char value = (unsigned char)byte_value;
-    size_t word = 0U;
-    size_t index;
-
-    for (index = 0U; index < sizeof(size_t); ++index) {
-        word = (word << 8U) | value;
+    RtWord word = (RtWord)(((size_t)-1 / 255U) * value);
+    while (count >= 4U * sizeof(RtWord)) {
+        volatile RtWord *to = (volatile RtWord *)out;
+        to[0] = word;
+        to[1] = word;
+        to[2] = word;
+        to[3] = word;
+        out += 4U * sizeof(RtWord);
+        count -= 4U * sizeof(RtWord);
     }
-
-    while (count != 0U && ((uintptr_t)out & (sizeof(size_t) - 1U)) != 0U) {
-        *out++ = value;
-        --count;
-    }
-    while (count >= sizeof(size_t)) {
-        *(volatile size_t *)out = word;
-        out += sizeof(size_t);
-        count -= sizeof(size_t);
+    while (count >= sizeof(RtWord)) {
+        *(volatile RtWord *)out = word;
+        out += sizeof(RtWord);
+        count -= sizeof(RtWord);
     }
     while (count != 0U) {
         *out++ = value;

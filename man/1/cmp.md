@@ -13,7 +13,9 @@ cmp [-s] [-l] [-i SKIP1[:SKIP2]] [-n LIMIT] file1 file2
 ## DESCRIPTION
 
 `cmp` compares FILE1 and FILE2 byte by byte. By default it reports the first
-position where they differ and exits 0 if identical, 1 if different.
+position where they differ. Exit status is 0 if identical, 1 if different,
+or 2 for invalid arguments and I/O errors. A short read from a pipe does
+not imply end of input.
 
 ## CURRENT CAPABILITIES
 
@@ -25,7 +27,8 @@ position where they differ and exits 0 if identical, 1 if different.
 
 ## OPTIONS
 
-- `-s` — silent; suppress output, report result via exit code only
+- `-s` — stop at the first difference without printing it. The newos shell
+  also implements `cmp -s FILE1 FILE2` as a builtin.
 - `-l` — list all differing bytes: offset, FILE1 octal value, FILE2 octal value
 - `-i SKIP1[:SKIP2]` — skip SKIP1 bytes of FILE1 and SKIP2 bytes of FILE2
   before comparing (SKIP2 defaults to SKIP1 if omitted)

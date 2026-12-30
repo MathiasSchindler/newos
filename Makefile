@@ -852,10 +852,13 @@ $(addprefix $(INCEPTION_BUILD_DIR)/,$(INCEPTION_UNICODE_TOOLS)): $(INCEPTION_BUI
 $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/base64 $(MACOS_BUILD_DIR)/.obj/src/tools/base64.lto.o): src/platform/common/base64.h src/arch/aarch64/base64.h
 $(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o): src/platform/common/wc.h src/arch/aarch64/wc.h
 $(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h
+$(sort $(BUILD_DIR)/tr $(TARGET_BUILD_DIR)/tr $(INCEPTION_BUILD_DIR)/tr $(MACOS_BUILD_DIR)/.obj/src/tools/tr.lto.o): src/platform/common/tr.h src/arch/aarch64/tr.h
 $(sort $(BUILD_DIR)/objdump $(TARGET_BUILD_DIR)/objdump $(INCEPTION_BUILD_DIR)/objdump $(MACOS_BUILD_DIR)/.obj/src/tools/objdump.lto.o): src/arch/aarch64/disasm.h src/arch/x86_64/disasm.h src/shared/object_util.h
 $(MACOS_BUILD_DIR)/.obj/src/shared/object_util.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/nm.lto.o: src/shared/object_util.h
 $(call macos_objects,$(SHELL_SOURCES)): src/tools/sh/shell_shared.h
-$(sort $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h src/shared/tool_test.h src/shared/tool_printf.h
+$(sort $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h src/shared/tool_test.h src/shared/tool_printf.h src/shared/tool_cmp.h src/shared/tool_cat.h
+$(sort $(BUILD_DIR)/cmp $(TARGET_BUILD_DIR)/cmp $(INCEPTION_BUILD_DIR)/cmp $(MACOS_BUILD_DIR)/.obj/src/tools/cmp.lto.o): src/shared/tool_cmp.h
+$(sort $(BUILD_DIR)/cat $(TARGET_BUILD_DIR)/cat $(INCEPTION_BUILD_DIR)/cat $(MACOS_BUILD_DIR)/.obj/src/tools/cat.lto.o): src/shared/tool_cat.h
 $(sort $(BUILD_DIR)/printf $(TARGET_BUILD_DIR)/printf $(INCEPTION_BUILD_DIR)/printf $(MACOS_BUILD_DIR)/.obj/src/tools/printf.lto.o): src/shared/tool_printf.h
 $(sort $(BUILD_DIR)/echo $(TARGET_BUILD_DIR)/echo $(INCEPTION_BUILD_DIR)/echo $(MACOS_BUILD_DIR)/.obj/src/tools/echo.lto.o): src/shared/tool_echo.h
 $(foreach dir,$(sort $(BUILD_DIR) $(TARGET_BUILD_DIR) $(INCEPTION_BUILD_DIR)),$(dir)/test $(dir)/[) $(MACOS_BUILD_DIR)/.obj/src/tools/test.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/[.lto.o: src/shared/tool_test.h

@@ -134,6 +134,25 @@ static int json_case(void) {
     return failures;
 }
 
+static int memory_case(void) {
+    unsigned char a[112], b[112];
+    for (size_t n = 0; n <= 80; ++n) {
+        for (size_t offset = 0; offset < 8; ++offset) {
+            for (size_t i = 0; i < sizeof(a); ++i) a[i] = (unsigned char)i;
+            memset(b, 0xff, sizeof(b));
+            memcpy(b + 1, a + offset, n);
+            if (b[0] != 0xff || b[n + 1] != 0xff || memcmp(a + offset, b + 1, n) ||
+                rt_find_byte(b + 1, n, 0xff) != n) return check(0, "unaligned copy and scan boundaries");
+            if (n) {
+                b[n] = 0xff;
+                if (memcmp(a + offset, b + 1, n) >= 0 || rt_find_byte(b + 1, n, 0xff) != n - 1)
+                    return check(0, "last byte difference or match");
+            }
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     ToolByteBuffer bytes;
     ToolOutputBuffer output;
@@ -162,6 +181,7 @@ int main(void) {
     failures += check(tool_output_buffer_write_uint(&output, 1ULL) != 0,
                       "stream decimal flush errors propagate");
 
+    failures += memory_case();
     failures += json_case();
     failures += lzss_case();
     if (failures == 0) rt_write_line(1, "shared tool tests passed");

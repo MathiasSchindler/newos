@@ -15,10 +15,13 @@ hosted and freestanding builds.
 
 ### Core runtime (`src/shared/runtime`)
 
-- `memory.c` — freestanding memory primitives, size-class heap allocation,
+- `memory.c` — freestanding memory primitives, bounded byte scanning
+  (`rt_find_byte` returns the supplied length on a miss), size-class heap allocation,
   page-backed large allocations, checked array helpers, and arenas; see
   [memory](memory.md) for the allocator design
-- `string.c` — string copying, comparison, parsing, and path joining helpers
+- `string.c` — string copying, comparison, parsing, and path joining helpers.
+  `rt_unsigned_to_string` returns the number of digits written, excluding
+  the terminator, so callers can append without scanning the result.
 - `parse.c` — numeric parsing used by command-line tools
 - `io.c` — descriptor writes, partial-write completion through `rt_write_all`,
   and text/integer output over the platform layer. Tools use `rt_write_all`

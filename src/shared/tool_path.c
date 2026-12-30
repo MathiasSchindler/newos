@@ -2,6 +2,87 @@
 #include "runtime.h"
 #include "tool_util.h"
 
+static int write_path_name(const char *path, int base, const char *suffix, int zero) {
+    size_t end = rt_strlen(path), start = 0;
+    while (end > 1 && path[end - 1] == '/') --end;
+    if (base) {
+        if (end != 1 || path[0] != '/') {
+            start = end;
+            while (start && path[start - 1] != '/') --start;
+        }
+        size_t n = suffix ? rt_strlen(suffix) : 0;
+        if (n && n < end - start && !memcmp(path + end - n, suffix, n)) end -= n;
+    } else {
+        while (end && path[end - 1] != '/') --end;
+        while (end > 1 && path[end - 1] == '/') --end;
+    }
+    if (!end) { path = "."; end = 1; }
+    return rt_write_all(1, path + start, end - start) || rt_write_char(1, zero ? '\0' : '\n');
+}
+
+int tool_path_names(int argc, char **argv, int base) {
+    const char *suffix = 0;
+    int i = 1, multi = !base, zero = 0;
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        const char *arg = argv[i++];
+        if (!rt_strcmp(arg, "--")) break;
+        if (!rt_strcmp(arg, "--zero")) zero = 1;
+        else if (base && !rt_strcmp(arg, "--multiple")) multi = 1;
+        else if (base && !rt_strcmp(arg, "--suffix")) {
+            if (i == argc) goto usage;
+            suffix = argv[i++];
+        } else if (base && tool_starts_with(arg, "--suffix=")) suffix = arg + 9;
+        else for (const char *p = arg + 1; *p; ++p) {
+            if (*p == 'z') zero = 1;
+            else if (base && *p == 'a') multi = 1;
+            else if (base && *p == 's' && (p[1] || i < argc)) {
+                suffix = p[1] ? p + 1 : argv[i++];
+                break;
+            } else goto usage;
+        }
+        if (suffix && !*suffix) goto usage;
+    }
+    if (i == argc) goto usage;
+    if (!multi && !suffix && argc - i == 2) suffix = argv[--argc];
+    else if (!multi && !suffix && argc - i != 1) goto usage;
+    for (; i < argc; ++i)
+        if (write_path_name(argv[i], base, suffix, zero)) return 1;
+    return 0;
+usage:
+    rt_write_line(2, base ? "Usage: basename [-a] [-s suffix] [-z] name ..." : "Usage: dirname [-z] path ...");
+    return 1;
+}
+
+int tool_pwd(int argc, char **argv, const char *logical_pwd) {
+    char buffer[4096];
+    int physical = 0;
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!rt_strcmp(arg, "--logical")) physical = 0;
+        else if (!rt_strcmp(arg, "--physical")) physical = 1;
+        else if (arg[0] == '-' && arg[1]) {
+            while (*++arg) {
+                if (*arg == 'L') physical = 0;
+                else if (*arg == 'P') physical = 1;
+                else goto usage;
+            }
+        } else goto usage;
+    }
+    if (platform_get_current_directory(buffer, sizeof(buffer))) {
+        rt_write_line(2, "pwd: unable to read current directory");
+        return 1;
+    }
+    if (!physical && logical_pwd && logical_pwd[0] == '/') {
+        char resolved[4096];
+        if (!tool_canonicalize_path(logical_pwd, 1, 0, resolved, sizeof(resolved)) && !rt_strcmp(resolved, buffer))
+            return rt_write_line(1, logical_pwd) != 0;
+    }
+    return rt_write_line(1, buffer) != 0;
+usage:
+    tool_write_usage(argv[0], "[-L|-P]");
+    return 1;
+}
+
 const char *tool_base_name(const char *path) {
     const char *last = path;
     size_t i = 0;

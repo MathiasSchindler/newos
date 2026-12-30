@@ -1,11 +1,13 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/tr.h"
 
 #define TR_SET_CAPACITY 512
-#define TR_IO_BUFFER_SIZE 8192U
+#define TR_IO_BUFFER_SIZE 32768U
 
 typedef struct {
+    int bytes;
     int complement_set1;
     int delete_chars;
     int squeeze_chars;
@@ -15,7 +17,7 @@ typedef struct {
     size_t set1_len;
     unsigned int set2[TR_SET_CAPACITY];
     size_t set2_len;
-    unsigned int squeeze_set[TR_SET_CAPACITY];
+    const unsigned int *squeeze_set;
     size_t squeeze_set_len;
 } TrOptions;
 
@@ -108,8 +110,9 @@ static int tr_class_matches(const char *name, size_t name_len, unsigned char ch)
     return 0;
 }
 
-static int append_codepoint(unsigned int *buffer, size_t buffer_size, size_t *length, unsigned int codepoint) {
-    if (*length >= buffer_size) {
+static int append_codepoint(unsigned int *buffer, size_t *length, unsigned int codepoint) {
+    if (*length >= TR_SET_CAPACITY || codepoint > 0x10ffffU ||
+        (codepoint >= 0xd800U && codepoint <= 0xdfffU)) {
         return -1;
     }
     buffer[*length] = codepoint;
@@ -117,12 +120,12 @@ static int append_codepoint(unsigned int *buffer, size_t buffer_size, size_t *le
     return 0;
 }
 
-static int append_class_chars(unsigned int *buffer, size_t buffer_size, size_t *length, const char *name, size_t name_len) {
+static int append_class_chars(unsigned int *buffer, size_t *length, const char *name, size_t name_len) {
     unsigned int ch;
 
     for (ch = 0U; ch <= 255U; ++ch) {
         if (tr_class_matches(name, name_len, (unsigned char)ch) &&
-            append_codepoint(buffer, buffer_size, length, ch) != 0) {
+            append_codepoint(buffer, length, ch) != 0) {
             return -1;
         }
     }
@@ -132,17 +135,15 @@ static int append_class_chars(unsigned int *buffer, size_t buffer_size, size_t *
 
 
 
-static size_t decode_escape_codepoint(const char *text, size_t index, unsigned int *out) {
+static size_t decode_escape_codepoint(const char *text, size_t text_length, size_t index, unsigned int *out, int bytes) {
     unsigned char code;
     size_t pos;
     int value;
-    size_t text_length;
     size_t decode_index;
 
     if (text[index] != '\\' || text[index + 1U] == '\0') {
-        text_length = rt_strlen(text);
         decode_index = index;
-        if (rt_utf8_decode(text, text_length, &decode_index, out) == 0 && decode_index > index) {
+        if (!bytes && rt_utf8_decode(text, text_length, &decode_index, out) == 0 && decode_index > index) {
             return decode_index - index;
         }
         *out = (unsigned char)text[index];
@@ -184,6 +185,7 @@ static size_t decode_escape_codepoint(const char *text, size_t index, unsigned i
             }
             while (tool_hex_value(text[pos]) >= 0) {
                 value = (value * 16) + tool_hex_value(text[pos]);
+                if (value > 0x10ffff) return 0;
                 pos += 1U;
             }
             *out = (unsigned int)value;
@@ -223,9 +225,10 @@ static size_t parse_class_token(const char *text, size_t index, const char **nam
     return 0U;
 }
 
-static int expand_set(const char *text, unsigned int *buffer, size_t buffer_size, size_t *length_out) {
+static int expand_set(const char *text, unsigned int *buffer, size_t *length_out, int bytes) {
     size_t length = 0U;
     size_t i = 0U;
+    size_t text_length = rt_strlen(text);
 
     while (text[i] != '\0') {
         const char *class_name = 0;
@@ -235,14 +238,15 @@ static int expand_set(const char *text, unsigned int *buffer, size_t buffer_size
         size_t first_len;
 
         if (class_len != 0U) {
-            if (append_class_chars(buffer, buffer_size, &length, class_name, class_name_len) != 0) {
+            if (append_class_chars(buffer, &length, class_name, class_name_len) != 0) {
                 return -1;
             }
             i += class_len;
             continue;
         }
 
-        first_len = decode_escape_codepoint(text, i, &first);
+        first_len = decode_escape_codepoint(text, text_length, i, &first, bytes);
+        if (!first_len || (bytes && first > 255U)) return -1;
         if (text[i + first_len] == '-' && text[i + first_len + 1U] != '\0') {
             const char *range_class = 0;
             size_t range_class_name_len = 0U;
@@ -250,12 +254,13 @@ static int expand_set(const char *text, unsigned int *buffer, size_t buffer_size
 
             if (range_class_len == 0U) {
                 unsigned int last;
-                size_t last_len = decode_escape_codepoint(text, i + first_len + 1U, &last);
+                size_t last_len = decode_escape_codepoint(text, text_length, i + first_len + 1U, &last, bytes);
+                if (!last_len || (bytes && last > 255U)) return -1;
                 int step = (first <= last) ? 1 : -1;
                 unsigned int value = first;
 
                 while (1) {
-                    if (append_codepoint(buffer, buffer_size, &length, value) != 0) {
+                    if (append_codepoint(buffer, &length, value) != 0) {
                         return -1;
                     }
                     if (value == last) {
@@ -269,7 +274,7 @@ static int expand_set(const char *text, unsigned int *buffer, size_t buffer_size
             }
         }
 
-        if (append_codepoint(buffer, buffer_size, &length, first) != 0) {
+        if (append_codepoint(buffer, &length, first) != 0) {
             return -1;
         }
         i += first_len;
@@ -368,6 +373,10 @@ static int parse_options(int argc, char **argv, TrOptions *options) {
     int remaining;
 
     rt_memset(options, 0, sizeof(*options));
+    const char *locale = platform_getenv("LC_ALL");
+    if (!locale || !*locale) locale = platform_getenv("LC_CTYPE");
+    if (!locale || !*locale) locale = platform_getenv("LANG");
+    options->bytes = locale && (!rt_strcmp(locale, "C") || !rt_strcmp(locale, "POSIX"));
 
     while (arg_index < argc && argv[arg_index][0] == '-' && argv[arg_index][1] != '\0') {
         const char *flag = argv[arg_index] + 1;
@@ -394,127 +403,93 @@ static int parse_options(int argc, char **argv, TrOptions *options) {
     }
 
     remaining = argc - arg_index;
-    if (!options->delete_chars && !options->squeeze_chars) {
-        if (remaining != 2) {
-            return -1;
-        }
-        if (expand_set(argv[arg_index], options->set1, sizeof(options->set1), &options->set1_len) != 0 ||
-            expand_set(argv[arg_index + 1], options->set2, sizeof(options->set2), &options->set2_len) != 0) {
-            return -1;
-        }
-        options->translate_chars = 1;
-        return 0;
+    if (remaining < 1 || remaining > 2 ||
+        (!options->squeeze_chars && remaining != (options->delete_chars ? 1 : 2))) return -1;
+    if (expand_set(argv[arg_index], options->set1, &options->set1_len, options->bytes)) return -1;
+    if (remaining == 2 && expand_set(argv[arg_index + 1], options->set2, &options->set2_len, options->bytes)) return -1;
+    options->translate_chars = !options->delete_chars && remaining == 2;
+    if (options->translate_chars && !options->set2_len) return -1;
+    if (options->squeeze_chars) {
+        options->squeeze_set_len = remaining == 2 ? options->set2_len : options->set1_len;
+        options->squeeze_complement = remaining == 1 && options->complement_set1;
+        options->squeeze_set = remaining == 2 ? options->set2 : options->set1;
     }
-
-    if (options->delete_chars && !options->squeeze_chars) {
-        if (remaining != 1) {
-            return -1;
-        }
-        return expand_set(argv[arg_index], options->set1, sizeof(options->set1), &options->set1_len);
-    }
-
-    if (!options->delete_chars && options->squeeze_chars) {
-        if (remaining != 1 && remaining != 2) {
-            return -1;
-        }
-        if (expand_set(argv[arg_index], options->set1, sizeof(options->set1), &options->set1_len) != 0) {
-            return -1;
-        }
-        if (remaining == 2) {
-            if (expand_set(argv[arg_index + 1], options->set2, sizeof(options->set2), &options->set2_len) != 0) {
-                return -1;
-            }
-            options->translate_chars = 1;
-            memcpy(options->squeeze_set, options->set2, options->set2_len);
-            options->squeeze_set_len = options->set2_len;
-            options->squeeze_complement = 0;
-        } else {
-            memcpy(options->squeeze_set, options->set1, options->set1_len);
-            options->squeeze_set_len = options->set1_len;
-            options->squeeze_complement = options->complement_set1;
-        }
-        return 0;
-    }
-
-    if (remaining != 1 && remaining != 2) {
-        return -1;
-    }
-
-    if (expand_set(argv[arg_index], options->set1, sizeof(options->set1), &options->set1_len) != 0) {
-        return -1;
-    }
-
-    if (remaining == 2) {
-        options->squeeze_complement = 0;
-        return expand_set(argv[arg_index + 1], options->squeeze_set, sizeof(options->squeeze_set), &options->squeeze_set_len);
-    }
-
-    memcpy(options->squeeze_set, options->set1, options->set1_len);
-    options->squeeze_set_len = options->set1_len;
-    options->squeeze_complement = options->complement_set1;
     return 0;
 }
 
-static int tr_translation_is_identity(const TrOptions *options) {
-    unsigned int ch;
-
-    if (!options->translate_chars || options->delete_chars || options->squeeze_chars) {
-        return 0;
-    }
-    for (ch = 0U; ch <= 255U; ++ch) {
-        if (translate_codepoint(ch,
-                                options->set1,
-                                options->set1_len,
-                                options->set2,
-                                options->set2_len,
-                                options->complement_set1) != ch) {
-            return 0;
-        }
-    }
+static int byte_transform(const TrOptions *options) {
+    if (options->bytes) return 1;
+    if (options->complement_set1) return 0;
+    for (size_t i = 0; i < options->set1_len; ++i) if (options->set1[i] > 127U) return 0;
+    for (size_t i = 0; i < options->set2_len; ++i) if (options->set2[i] > 127U) return 0;
     return 1;
 }
 
-static int tr_copy_raw_stdin(void) {
-    char buffer[TR_IO_BUFFER_SIZE];
-    long bytes_read;
-
-    while ((bytes_read = platform_read(0, buffer, sizeof(buffer))) > 0) {
-        if (rt_write_all(1, buffer, (size_t)bytes_read) != 0) {
-            return 1;
+static int transform_bytes(const TrOptions *o) {
+    unsigned char map[256], drop[256], squeeze[256], buffer[65536];
+    size_t complement_index = 0;
+    rt_memset(drop, o->complement_set1 && o->delete_chars, sizeof(drop));
+    rt_memset(squeeze, o->squeeze_complement, sizeof(squeeze));
+    for (size_t i = 0; i < o->squeeze_set_len; ++i) squeeze[o->squeeze_set[i]] = !o->squeeze_complement;
+    for (unsigned int c = 0; c < 256; ++c) {
+        map[c] = (unsigned char)c;
+    }
+    for (size_t i = o->set1_len; i; --i) {
+        unsigned int c = o->set1[i - 1];
+        if (o->delete_chars) drop[c] = !o->complement_set1;
+        if (o->translate_chars && !o->complement_set1)
+            map[c] = (unsigned char)o->set2[(i > o->set2_len ? o->set2_len : i) - 1];
+    }
+    if (o->translate_chars && o->complement_set1) {
+        for (unsigned int c = 0; c < 256; ++c) {
+            if (codepoint_in_set(c, o->set1, o->set1_len)) continue;
+            map[c] = (unsigned char)o->set2[complement_index];
+            if (complement_index + 1 < o->set2_len) ++complement_index;
         }
     }
-    return bytes_read < 0 ? 1 : 0;
+    int identity = 1;
+    for (unsigned int c = 0; c < 256; ++c) if (map[c] != c) { identity = 0; break; }
+    unsigned int last = 256;
+    long n;
+    while ((n = platform_read(0, buffer, sizeof(buffer))) > 0) {
+        size_t used = (size_t)n;
+        if (o->squeeze_chars) {
+            used = 0;
+            for (long i = 0; i < n; ++i) {
+                if (drop[buffer[i]]) continue;
+                unsigned char c = map[buffer[i]];
+                if (c == last && squeeze[c]) continue;
+                buffer[used++] = c;
+                last = c;
+            }
+        } else if (o->delete_chars) {
+            used = 0;
+            for (long i = 0; i < n; ++i) {
+                unsigned char c = buffer[i];
+                buffer[used] = c;
+                used += !drop[c];
+            }
+        } else if (!identity) {
+            platform_translate_bytes(buffer, used, map);
+        }
+        if (rt_write_all(1, buffer, used)) return -2;
+    }
+    return n < 0 ? -1 : 0;
 }
 
-int main(int argc, char **argv) {
-    TrOptions options;
-    char read_buffer[TR_IO_BUFFER_SIZE];
+static int transform_unicode(const TrOptions *options) {
     char input[TR_IO_BUFFER_SIZE + 8U];
-    char carry[8];
     size_t carry_len = 0U;
     long bytes_read;
     int have_last_output = 0;
     unsigned int last_output = 0U;
 
-    if (parse_options(argc, argv, &options) != 0) {
-        print_usage(argv[0]);
-        return 1;
-    }
-
-    if (tr_translation_is_identity(&options)) {
-        return tr_copy_raw_stdin();
-    }
-
-    while ((bytes_read = platform_read(0, read_buffer, sizeof(read_buffer))) > 0) {
+    while ((bytes_read = platform_read(0, input + carry_len, TR_IO_BUFFER_SIZE)) > 0) {
         char out[TR_IO_BUFFER_SIZE];
         size_t out_len = 0U;
         size_t total_len;
         size_t index = 0U;
 
-        if (carry_len > 0U) {
-            memcpy(input, carry, carry_len);
-        }
-        memcpy(input + carry_len, read_buffer, (size_t)bytes_read);
         total_len = carry_len + (size_t)bytes_read;
 
         while (index < total_len) {
@@ -530,25 +505,25 @@ int main(int argc, char **argv) {
             }
 
             current = original;
-            if (options.translate_chars) {
+            if (options->translate_chars) {
                 current = translate_codepoint(current,
-                                              options.set1,
-                                              options.set1_len,
-                                              options.set2,
-                                              options.set2_len,
-                                              options.complement_set1);
+                                              options->set1,
+                                              options->set1_len,
+                                              options->set2,
+                                              options->set2_len,
+                                              options->complement_set1);
             }
 
-            if (options.delete_chars &&
-                codepoint_in_effective_set(original, options.set1, options.set1_len, options.complement_set1)) {
+            if (options->delete_chars &&
+                codepoint_in_effective_set(original, options->set1, options->set1_len, options->complement_set1)) {
                 index += advance;
                 continue;
             }
 
-            if (options.squeeze_chars &&
+            if (options->squeeze_chars &&
                 have_last_output &&
                 current == last_output &&
-                codepoint_in_effective_set(current, options.squeeze_set, options.squeeze_set_len, options.squeeze_complement)) {
+                codepoint_in_effective_set(current, options->squeeze_set, options->squeeze_set_len, options->squeeze_complement)) {
                 index += advance;
                 continue;
             }
@@ -560,7 +535,7 @@ int main(int argc, char **argv) {
 
             if (out_len + encoded_len > sizeof(out)) {
                 if (rt_write_all(1, out, out_len) != 0) {
-                    return 1;
+                    return -2;
                 }
                 out_len = 0U;
             }
@@ -573,24 +548,35 @@ int main(int argc, char **argv) {
         }
 
         if (out_len > 0U && rt_write_all(1, out, out_len) != 0) {
-            return 1;
+            return -2;
         }
 
         carry_len = total_len - index;
         if (carry_len > 0U) {
-            memcpy(carry, input + index, carry_len);
+            memmove(input, input + index, carry_len);
         }
     }
 
     if (bytes_read < 0) {
-        return 1;
+        return -1;
     }
 
     if (carry_len > 0U) {
-        if (rt_write_all(1, carry, carry_len) != 0) {
-            return 1;
+        if (rt_write_all(1, input, carry_len) != 0) {
+            return -2;
         }
     }
 
     return 0;
+}
+
+int main(int argc, char **argv) {
+    TrOptions options;
+    if (parse_options(argc, argv, &options)) {
+        print_usage(argv[0]);
+        return 1;
+    }
+    int rc = byte_transform(&options) ? transform_bytes(&options) : transform_unicode(&options);
+    if (rc) tool_write_error("tr", rc == -1 ? "read error" : "write error", 0);
+    return rc != 0;
 }

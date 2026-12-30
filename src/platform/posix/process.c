@@ -976,6 +976,17 @@ int platform_wait_process(int pid, int *exit_status_out) {
     return platform_wait_process_usage(pid, exit_status_out, NULL);
 }
 
+int platform_wait_any_process(int *exit_status_out) {
+    int status;
+    pid_t pid;
+    do {
+        pid = waitpid(-1, &status, 0);
+    } while (pid < 0 && errno == EINTR);
+    if (pid < 0) return -1;
+    *exit_status_out = decode_wait_status(status);
+    return (int)pid;
+}
+
 int platform_poll_process_exit(int pid, int *finished_out, int *exit_status_out) {
     int status = 0;
     pid_t waited;

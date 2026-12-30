@@ -24,10 +24,6 @@ static long replies[3];
 static size_t calls;
 static size_t accepted;
 
-size_t rt_strlen(const char *text) {
-    return strlen(text);
-}
-
 long platform_write(int fd, const void *data, size_t count) {
     long result;
 
@@ -81,5 +77,6 @@ EOF
 
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/src/shared" \
     "$WORK_DIR/runtime_io_test.c" "$ROOT_DIR/src/shared/runtime/io.c" \
+    "$ROOT_DIR/src/shared/runtime/string.c" "$ROOT_DIR/src/shared/runtime/parse.c" \
     -o "$WORK_DIR/runtime_io_test"
 assert_command_succeeds "$WORK_DIR/runtime_io_test"

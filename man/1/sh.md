@@ -36,6 +36,7 @@ script path it runs the file non-interactively.
   byte lengths (`${#x}`), prefix/suffix removal (`#`, `##`, `%`, `%%`),
   integer arithmetic `$((...))`, and command substitution `$(...)`
 - builtins `:`, `true`, `false`, `echo`, `printf`, `test`, `[`, `cd`, `exit`,
+  `pwd`, `dirname`, `basename`, `read`, plain `cat`, `cmp -s`,
   `history`, `set`, `shift`, `alias` and `command -v`
 - background jobs with `&`, `$!`, `jobs`, `fg`, `bg`, `wait [PID ...]`,
   and `trap ACTION EXIT` or `trap ACTION SIGNAL ...`
@@ -61,8 +62,23 @@ each argument separate, including empty arguments. `$(...)` strips trailing
 newlines, not spaces. Expanded values are not re-parsed as shell syntax.
 
 `wait PID` returns the saved status of the background job identified by
-`$!`. `wait` without arguments waits for all outstanding jobs. Signal
-actions run between commands, not inside the signal handler. `trap - SIGNAL`
+`$!`. `wait` without arguments waits for all outstanding jobs. `wait -n`
+returns the status of one completed background job, waiting if needed, or
+127 if none remain. `wait -n -p NAME` also stores its last pipeline PID
+in NAME. Other jobs retain their statuses for subsequent waits.
+
+`read [-r] [NAME ...]` reads one line from standard input without consuming
+the next one. It splits on `IFS`, assigning the remainder to the last name.
+Use `IFS= read -r line` to preserve spaces and backslashes, or omit the
+names to use `REPLY`. EOF before a newline returns a nonzero status.
+
+Small here-documents (up to 512 bytes after expansion) use a pipe. Larger
+ones use a temporary file so the shell cannot block filling an unread pipe.
+Plain `cat` and `cmp -s FILE1 FILE2` run in the shell; other options for
+these commands use the external executable. Explicit paths always run
+the specified executable.
+
+Signal actions run between commands, not inside the signal handler. `trap - SIGNAL`
 restores the default disposition. `ulimit -s` prints the soft stack limit
 in KiB or `unlimited`; `ulimit -s N` changes it for this shell and future
 children, subject to the system hard limit.

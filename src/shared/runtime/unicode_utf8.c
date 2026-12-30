@@ -32,17 +32,16 @@ int rt_utf8_decode(const char *text, size_t text_length, size_t *index_io, unsig
     }
 
     lead = (unsigned char)text[index];
-    length = rt_utf8_sequence_length(lead);
-    if (length == 0U || index + length > text_length) {
-        *index_io = index + 1U;
-        *codepoint_out = 0xfffdU;
-        return -1;
-    }
-
-    if (length == 1U) {
+    if (lead < 128U) {
         *index_io = index + 1U;
         *codepoint_out = (unsigned int)lead;
         return 0;
+    }
+    length = rt_utf8_sequence_length(lead);
+    if (length == 0U || length > text_length - index) {
+        *index_io = index + 1U;
+        *codepoint_out = 0xfffdU;
+        return -1;
     }
 
     if (length == 2U) {
@@ -714,6 +713,12 @@ static int rt_normalized_decompose(RtNormalizedText *text, unsigned int codepoin
     return rt_normalized_append(text, codepoint);
 }
 
+static unsigned int rt_normalized_next(const char *source, size_t length, size_t *index) {
+    unsigned int codepoint;
+    if (rt_utf8_decode(source, length, index, &codepoint) != 0) return 0xfffdU;
+    return codepoint;
+}
+
 static int rt_normalized_decode(const char *source, size_t length, int ignore_case, RtNormalizedText *text) {
     size_t index = 0U;
 
@@ -721,12 +726,7 @@ static int rt_normalized_decode(const char *source, size_t length, int ignore_ca
     text->count = 0U;
     text->capacity = RT_NORMALIZED_INLINE_CAPACITY;
     while (index < length) {
-        unsigned int codepoint;
-        size_t before = index;
-        if (rt_utf8_decode(source, length, &index, &codepoint) != 0) {
-            if (index <= before) index = before + 1U;
-            codepoint = 0xfffdU;
-        }
+        unsigned int codepoint = rt_normalized_next(source, length, &index);
         if (rt_normalized_decompose(text, codepoint, ignore_case) != 0) {
             rt_normalized_free(text);
             return -1;
@@ -739,20 +739,43 @@ static int rt_normalized_decode(const char *source, size_t length, int ignore_ca
 int rt_unicode_normalized_key(const char *text, size_t length, int ignore_case, char *key,
                               size_t capacity, size_t *key_length) {
     RtNormalizedText normalized;
-    size_t used = 0U;
+    size_t used = 0U, pos = 0U;
     if (!text || !key || !key_length) return -1;
-    if (rt_normalized_decode(text, length, ignore_case, &normalized) != 0) return -1;
-    for (size_t i = 0; i < normalized.count; ++i) {
-        size_t size;
-        if (rt_utf8_encode(normalized.items[i], key + used, capacity - used, &size) != 0) {
-            rt_normalized_free(&normalized);
-            return -1;
+    normalized.items = normalized.inline_items;
+    normalized.capacity = RT_NORMALIZED_INLINE_CAPACITY;
+    while (pos < length) {
+        /* ASCII starters cannot reorder with adjacent combining marks. */
+        size_t start = pos;
+        while (pos < length && (unsigned char)text[pos] < 128U) ++pos;
+        size_t n = pos - start;
+        if (n > capacity - used) goto failed;
+        if (n && !ignore_case) memcpy(key + used, text + start, n);
+        else for (size_t i = 0; i < n; ++i) {
+            char c = text[start + i];
+            key[used + i] = c >= 'A' && c <= 'Z' ? (char)(c + 32) : c;
         }
-        used += size;
+        used += n;
+        if (pos == length) break;
+        normalized.count = 0;
+        do {
+            size_t next = pos;
+            unsigned int cp = rt_normalized_next(text, length, &next);
+            if (normalized.count && !rt_unicode_combining_class(cp)) break;
+            if (rt_normalized_decompose(&normalized, cp, ignore_case)) goto failed;
+            pos = next;
+        } while (pos < length && (unsigned char)text[pos] >= 128U);
+        for (size_t i = 0; i < normalized.count; ++i) {
+            size_t size;
+            if (rt_utf8_encode(normalized.items[i], key + used, capacity - used, &size)) goto failed;
+            used += size;
+        }
     }
     rt_normalized_free(&normalized);
     *key_length = used;
     return 0;
+failed:
+    rt_normalized_free(&normalized);
+    return -1;
 }
 
 int rt_unicode_normalized_compare(const char *left, size_t left_length, const char *right, size_t right_length, int ignore_case, int *result_out) {
