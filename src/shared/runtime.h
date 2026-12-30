@@ -113,7 +113,16 @@ int rt_grapheme_next_width(const char *text, size_t text_length, size_t start, u
 int rt_grapheme_previous(const char *text, size_t text_length, size_t end, RtGraphemeCluster *cluster_out);
 void rt_grapheme_state_reset(RtGraphemeState *state);
 int rt_grapheme_state_push(RtGraphemeState *state, unsigned int codepoint, unsigned int ambiguous_width, unsigned int *completed_width_out);
+/* Consume a run of bytes in [0x20, 0x7e], returning the completed width. */
+size_t rt_grapheme_state_push_ascii(RtGraphemeState *state, const char *text, size_t length);
 unsigned int rt_grapheme_state_finish(RtGraphemeState *state);
+
+typedef enum {
+	RT_ANSI_TEXT, RT_ANSI_ESCAPE, RT_ANSI_CSI, RT_ANSI_OSC, RT_ANSI_OSC_ESCAPE
+} RtAnsiState;
+
+/* Nonzero if the input belongs to an ANSI escape, including its terminator. */
+int rt_ansi_consume(RtAnsiState *state, unsigned int codepoint);
 
 #define RT_TEXT_SEGMENT_ANSI            (1U << 0)
 #define RT_TEXT_SEGMENT_INCOMPLETE      (1U << 1)

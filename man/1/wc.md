@@ -12,7 +12,11 @@ wc [-lwcmL] [--json] [file ...]
 
 ## DESCRIPTION
 
-The wc tool counts lines, words, bytes, characters, and maximum line length. With no flags it prints lines, words, and bytes.
+With no flags, `wc` prints newline, word, and byte counts. With multiple
+flags it prints the selected counts in the order `-l`, `-w`, `-m`, `-c`,
+`-L`, regardless of the option order. Use `-` or omit file names to read
+standard input. With multiple operands, `total` sums the counts and reports
+the greatest display width, not the sum of widths.
 
 ## CURRENT CAPABILITIES
 
@@ -25,16 +29,23 @@ The wc tool counts lines, words, bytes, characters, and maximum line length. Wit
 
 | Flag | Description |
 |------|-------------|
-| `-l` | Print the line count. |
-| `-w` | Print the word count. |
-| `-c` | Print the byte count. |
-| `-m` | Print the character count using UTF-8 decoding. |
-| `-L` | Print the maximum terminal display width. |
+| `-l`, `--lines` | Count newline bytes. An unterminated final line does not add a newline. |
+| `-w`, `--words` | Count runs of non-whitespace code points using Unicode whitespace. |
+| `-c`, `--bytes` | Count bytes. |
+| `-m`, `--chars` | Count decoded UTF-8 code points. |
+| `-L`, `--max-line-length` | Report the furthest display column reached on any line, including an unterminated final line. |
 | `--json` | Write newline-delimited JSON events. |
+| `-h`, `--help` | Show usage. |
+
+Tabs advance to the next eight-column stop. Carriage return moves to column
+zero and backspace moves left one column, without erasing an earlier peak.
+ANSI control sequences (including CSI and OSC) contribute no display width,
+but their contents still count toward lines, words, characters, and bytes.
 
 ## LIMITATIONS
 
-- Character counting with `-m` is UTF-8-based and may be wrong for other encodings.
+- Invalid or incomplete UTF-8 is counted as one replacement character per
+  invalid byte.
 - No `-0` mode is implemented.
 - display width (`-L`) uses compact in-tree Unicode tables, not a system locale database; set `NEWOS_AMBIGUOUS_WIDTH=2` for double-column East Asian Ambiguous characters
 - rare grapheme rules and terminal-specific emoji presentation can still differ from a particular terminal
@@ -52,7 +63,7 @@ wc --json file.txt
 
 ## JSON Output
 
-With `--json`, `wc` writes JSON Lines using the common envelope documented in `json-output`. Each processed file or stdin target emits a `wc_result` event on stdout. The `data` object contains:
+With `--json`, `wc` writes JSON Lines using the common envelope documented in `json-output`. Each processed file or stdin target emits a `wc_result` event on stdout. The `data` object always contains all counts, even when selection flags are present:
 
 - `file`: file path, or `null` for stdin
 - `lines`: lines count

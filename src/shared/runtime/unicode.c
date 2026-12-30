@@ -275,6 +275,27 @@ int rt_grapheme_state_push(RtGraphemeState *state, unsigned int codepoint, unsig
     return include ? 0 : 1;
 }
 
+/* Printable ASCII starts one cluster per byte, except after a joiner. Keep
+   the final cluster open for a following combining mark or joiner. */
+size_t rt_grapheme_state_push_ascii(RtGraphemeState *state, const char *text, size_t length) {
+    if (!length) return 0U;
+    size_t completed = state->display_width;
+    state->previous_codepoint = (unsigned char)text[length - 1U];
+    if (state->after_joiner) {
+        if (!completed) completed = 1U;
+        --length;
+    }
+    state->after_joiner = 0U;
+    state->regional_count = 0U;
+    state->active = 1U;
+    if (!length) {
+        state->display_width = (unsigned int)completed;
+        return 0U;
+    }
+    state->display_width = 1U;
+    return completed + length - 1U;
+}
+
 unsigned int rt_grapheme_state_finish(RtGraphemeState *state) {
     unsigned int width;
     if (state == 0 || !state->active) return 0U;
@@ -346,8 +367,28 @@ int rt_grapheme_previous(const char *text, size_t text_length, size_t end, RtGra
     return -1;
 }
 
-static int rt_text_is_ansi_final_byte(unsigned char ch) {
-    return ch >= 0x40U && ch <= 0x7eU;
+int rt_ansi_consume(RtAnsiState *state, unsigned int codepoint) {
+    switch (*state) {
+        case RT_ANSI_TEXT:
+            if (codepoint != '\033') return 0;
+            *state = RT_ANSI_ESCAPE;
+            break;
+        case RT_ANSI_ESCAPE:
+            *state = codepoint == '[' ? RT_ANSI_CSI : codepoint == ']' ? RT_ANSI_OSC : RT_ANSI_TEXT;
+            break;
+        case RT_ANSI_CSI:
+            if (codepoint >= 0x40U && codepoint <= 0x7eU) *state = RT_ANSI_TEXT;
+            break;
+        case RT_ANSI_OSC:
+        case RT_ANSI_OSC_ESCAPE:
+            if (codepoint == '\a' || (*state == RT_ANSI_OSC_ESCAPE && codepoint == '\\')) {
+                *state = RT_ANSI_TEXT;
+            } else {
+                *state = codepoint == '\033' ? RT_ANSI_OSC_ESCAPE : RT_ANSI_OSC;
+            }
+            break;
+    }
+    return 1;
 }
 
 static int rt_text_ascii_fast_segment(unsigned char ch, size_t start, RtTextSegment *segment_out) {
@@ -369,52 +410,17 @@ static int rt_text_ascii_fast_segment(unsigned char ch, size_t start, RtTextSegm
 }
 
 static int rt_text_ansi_escape_end(const char *text, size_t text_length, size_t start, size_t *end_out, int *incomplete_out) {
-    size_t index;
+    RtAnsiState state = RT_ANSI_ESCAPE;
+    size_t index = start + 1U;
 
     if (start >= text_length || text[start] != '\033') {
         return 0;
     }
-    *incomplete_out = 0;
-
-    if (start + 1U >= text_length) {
-        *end_out = text_length;
-        *incomplete_out = 1;
-        return 1;
+    while (index < text_length && state != RT_ANSI_TEXT) {
+        rt_ansi_consume(&state, (unsigned char)text[index++]);
     }
-
-    if (text[start + 1U] == '[') {
-        index = start + 2U;
-        while (index < text_length) {
-            if (rt_text_is_ansi_final_byte((unsigned char)text[index])) {
-                *end_out = index + 1U;
-                return 1;
-            }
-            index += 1U;
-        }
-        *end_out = text_length;
-        *incomplete_out = 1;
-        return 1;
-    }
-
-    if (text[start + 1U] == ']') {
-        index = start + 2U;
-        while (index < text_length) {
-            if (text[index] == '\a') {
-                *end_out = index + 1U;
-                return 1;
-            }
-            if (text[index] == '\033' && index + 1U < text_length && text[index + 1U] == '\\') {
-                *end_out = index + 2U;
-                return 1;
-            }
-            index += 1U;
-        }
-        *end_out = text_length;
-        *incomplete_out = 1;
-        return 1;
-    }
-
-    *end_out = start + 2U;
+    *end_out = index;
+    *incomplete_out = state != RT_ANSI_TEXT;
     return 1;
 }
 
