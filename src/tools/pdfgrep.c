@@ -337,7 +337,11 @@ static int scan_text_stream(PdfGrepContext *context, const PdfObjectSpan *object
             size_t start = offset;
 
             while (offset < size && !pdf_is_delim(data[offset])) offset += 1U;
-            if (context->output && offset-start == 2 && data[start] == 'T' && data[start+1] == 'f') {
+            if (context->output && ((offset-start == 3 && !memcmp(data+start,"BDC",3)) ||
+                                    (offset-start == 2 && !memcmp(data+start,"DP",2)))) {
+                /* Property strings such as /Lang (en-GB) are not text operands. */
+                pending.size = 0;
+            } else if (context->output && offset-start == 2 && data[start] == 'T' && data[start+1] == 'f') {
                 if (select_font(context,font)) stop = -1;
             } else if (token_is_text_show(data, start, offset)) {
                 stop = emit_pending(context, object, &pending);

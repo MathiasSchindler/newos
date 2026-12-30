@@ -7,18 +7,32 @@ base64 - encode or decode RFC 4648 base64 data
 ## SYNOPSIS
 
 ```
-base64 [-d] [-w COLS] [FILE]
+base64 [-d] [--strict] [-w COLS] [FILE]
 ```
 
 ## DESCRIPTION
 
-`base64` encodes FILE, or standard input, to base64. With `-d` it decodes base64
-input back to bytes.
+`base64` encodes FILE, or standard input if FILE is omitted or `-`, using the
+RFC 4648 section 4 alphabet (`+` and `/`) and `=` padding. By default it wraps
+at 76 columns and ends each nonempty line with a newline. Use `--strict` or
+`-w 0` for an unbroken encoding with no trailing newline.
+
+Decoding requires complete four-character groups with padding where needed.
+Padding ends the stream. By default the decoder ignores ASCII whitespace and
+accepts nonzero unused pad bits. It rejects other non-alphabet bytes, including
+the base64url characters `-` and `_`. With `--strict`, it also rejects whitespace
+and nonzero pad bits.
+
+The command streams its output. If decoding fails, a prefix may already have
+been written. Check the exit status before using the result.
 
 ## OPTIONS
 
 - `-d`, `--decode` - decode input.
-- `-w COLS` - wrap encoded output after COLS columns. Use `-w 0` to disable wrapping.
+- `--strict` - encode without line breaks or require canonical RFC 4648 input
+  when decoding. Cannot be combined with a nonzero wrap width.
+- `-w COLS`, `-wCOLS` - wrap encoded output after COLS columns (0 to 4096).
+  Zero disables wrapping and the final newline.
 - `-h`, `--help` - show usage.
 
 ## JSON Output
