@@ -330,3 +330,55 @@ merge_many_count=$(wc -l < "$WORK_DIR/merge_limit.out" | tr -d ' \r\n')
 merge_many_last=$(tail -n 1 "$WORK_DIR/merge_limit.out" | tr -d '\r\n')
 assert_text_equals "$merge_many_count" '12' "sort -m retained the old fixed input limit"
 assert_text_equals "$merge_many_last" '12' "sort -m misordered dynamically stored inputs"
+
+sort_bin="$TEST_BIN_DIR/sort"
+printf '11x\n2 first\n10\n02 second\nno number\n+2.0 third\n-0\n-0.001\n' > "$WORK_DIR/prefix_numbers"
+printf '%s\n' '-0.001' 'no number' '-0' '2 first' '02 second' '+2.0 third' 10 11x > "$WORK_DIR/prefix.expected"
+"$sort_bin" -ns "$WORK_DIR/prefix_numbers" > "$WORK_DIR/prefix.out"
+assert_files_equal "$WORK_DIR/prefix.expected" "$WORK_DIR/prefix.out" "sort numeric prefixes were unstable"
+"$sort_bin" -nu "$WORK_DIR/prefix_numbers" > "$WORK_DIR/equal.out"
+printf '%s\n' '-0.001' 'no number' '2 first' 10 11x > "$WORK_DIR/equal.expected"
+assert_files_equal "$WORK_DIR/equal.expected" "$WORK_DIR/equal.out" "sort -nu lost the first equivalent key"
+status=0
+"$sort_bin" -Cnu "$WORK_DIR/prefix.expected" 2> "$WORK_DIR/check.err" || status=$?
+assert_text_equals "$status" 1 "sort -Cnu must detect duplicate numeric values"
+[ ! -s "$WORK_DIR/check.err" ] || fail "sort -Cnu printed a disorder diagnostic"
+
+printf 'z 1 c\nb 1 b\na 1 a\n' | "$sort_bin" -k2 > "$WORK_DIR/open_key.out"
+printf 'a 1 a\nb 1 b\nz 1 c\n' > "$WORK_DIR/open_key.expected"
+assert_files_equal "$WORK_DIR/open_key.expected" "$WORK_DIR/open_key.out" "sort -k2 stopped before the end of the line"
+printf '2:1:b\n1:20:y\n1:2:z\n1:02:a\n' > "$WORK_DIR/multi_key"
+"$sort_bin" -nt: -k1,1 -k2,2 "$WORK_DIR/multi_key" > "$WORK_DIR/multi_key.out"
+printf '1:2:z\n1:02:a\n1:20:y\n2:1:b\n' > "$WORK_DIR/multi_key.expected"
+assert_files_equal "$WORK_DIR/multi_key.expected" "$WORK_DIR/multi_key.out" "sort ignored an earlier key or reordered ties"
+"$sort_bin" -Cnt: -k1,1 -k2,2 "$WORK_DIR/multi_key.out"
+
+printf '100E\n2E\n1E\n1.0002K\n1.0001K\n1024\n1KiB\n' | "$sort_bin" --human-numeric-sort -u > "$WORK_DIR/exact_sizes.out"
+printf '1024\n1.0001K\n1.0002K\n1E\n2E\n100E\n' > "$WORK_DIR/exact_sizes.expected"
+assert_files_equal "$WORK_DIR/exact_sizes.expected" "$WORK_DIR/exact_sizes.out" "human-size keys lost precision or saturated"
+printf 'Dec\nJanuary\n???\nJAN\nNov\n' | "$sort_bin" -Mu > "$WORK_DIR/month_equal.out"
+printf '???\nJanuary\nNov\nDec\n' > "$WORK_DIR/month_equal.expected"
+assert_files_equal "$WORK_DIR/month_equal.expected" "$WORK_DIR/month_equal.out" "sort -M did not group equal month keys"
+
+printf 'first:01\nleft:3\n' > "$WORK_DIR/left"
+printf 'second:1\nright:2\n' > "$WORK_DIR/right"
+"$sort_bin" -mnu -t: -k2,2 -o "$WORK_DIR/left" "$WORK_DIR/left" "$WORK_DIR/right"
+printf 'first:01\nright:2\nleft:3\n' > "$WORK_DIR/merged.expected"
+assert_files_equal "$WORK_DIR/merged.expected" "$WORK_DIR/left" "sort -mu lost a stable key or truncated an input"
+for mode in -n -mn; do
+    status=0
+    "$sort_bin" "$mode" -o "$WORK_DIR/left" "$WORK_DIR/right" "$WORK_DIR/missing" 2> "$WORK_DIR/io.err" || status=$?
+    assert_text_equals "$status" 2 "sort must distinguish input errors from disorder"
+    assert_file_contains "$WORK_DIR/io.err" 'cannot open' "sort did not diagnose an input error"
+    assert_files_equal "$WORK_DIR/merged.expected" "$WORK_DIR/left" "sort overwrote -o despite failed input"
+done
+
+# Cross the real line-count threshold, then the text limit with a single record.
+awk 'BEGIN { for (i = 0; i < 131080; ++i) print i % 7, i }' > "$WORK_DIR/spill.txt"
+printf '0 0\n1 1\n2 2\n3 3\n4 4\n5 5\n6 6\n' > "$WORK_DIR/spill.expected"
+NEWOS_SORT_WORKERS=3 "$sort_bin" -nu "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.out"
+assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.out" "sort -u lost stable representatives across runs"
+printf 'z%04194304d\na' 0 > "$WORK_DIR/oversize"
+"$sort_bin" "$WORK_DIR/oversize" > "$WORK_DIR/oversize.out"
+printf 'a\nz%04194304d\n' 0 > "$WORK_DIR/oversize.expected"
+assert_files_equal "$WORK_DIR/oversize.expected" "$WORK_DIR/oversize.out" "sort rejected or truncated a record larger than a run"

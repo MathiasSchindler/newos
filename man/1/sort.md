@@ -7,7 +7,7 @@ sort - sort text lines
 ## SYNOPSIS
 
 ```
-sort [-bCcdfiMmnrsuV] [--normalize] [-o FILE] [-t CHAR] [-k FIELD[,FIELD]] [file ...]
+sort [-bCcdfiMmnrsuV] [--normalize] [-o FILE] [-t CHAR] [-k FIELD[,FIELD]]... [file ...]
 sort --human-numeric-sort [-bCcfmnrsu] [-o FILE] [-t CHAR]
   [-k FIELD[,FIELD]] [file ...]
 sort -h
@@ -55,11 +55,11 @@ file, and memory-friendlier merge operation for already sorted inputs.
 | `-n` | Compare according to numeric value. |
 | `-r` | Reverse the sort order. |
 | `-s` | Request stable ordering for equal keys. |
-| `-u` | Output unique lines only. |
+| `-u` | Keep the first input line for each distinct comparison key. |
 | `-V` | Compare embedded digit runs as version numbers. |
 | `-o FILE` | Write the sorted result to FILE instead of standard output. |
 | `-t CHAR` | Use `CHAR` as the field separator. |
-| `-k FIELD[,FIELD]` | Sort using a 1-based field or field range. |
+| `-k FIELD[,FIELD]` | Sort by a 1-based field range. Repeat to add secondary keys. |
 | `--dictionary-order` | Long form of `-d`. |
 | `--human-numeric-sort` | Compare scaled values such as `950`, `1K`, `1.5M`, or `2GiB`. |
 | `--ignore-nonprinting` | Long form of `-i`. |
@@ -69,26 +69,45 @@ file, and memory-friendlier merge operation for already sorted inputs.
 | `-h`, `--help` | Print a short usage line. |
 
 Without `-t`, fields are runs of non-blank text separated by spaces or tabs.
-With `-t`, every instance of `CHAR` separates fields. `FIELD` and `FIELD,FIELD`
-are 1-based; overflowing, zero, or descending key ranges are rejected.
+With `-t`, every instance of `CHAR` separates fields. `-k2` extends from field
+2 through the end of the line; `-k2,2` selects just field 2. Keys are compared
+in argument order using the global comparison options. Missing fields are
+empty. Overflowing, zero, or descending key ranges are rejected.
 
-Numeric comparisons accept optional leading blanks, an optional sign, decimal
-digits, and an optional fractional part. If either compared key is not a complete
-numeric value, comparison falls back to bytewise text ordering for that pair.
+Numeric comparisons use the decimal prefix after optional leading blanks and
+an optional sign. The prefix may contain a fractional part. Remaining text is
+ignored. A missing numeric prefix compares as zero. Thus `2`, `02.0` and
+`+2 items` have the same numeric value.
 
 Human-size comparisons accept the same numeric prefix followed by optional
 binary scale suffixes `K`, `M`, `G`, `T`, `P`, or `E`, with optional `i` and `B`
-suffix letters. Version comparisons compare digit runs by numeric value, so
+suffix letters. Scaling is exact even for very large or fractional sizes.
+Version comparisons compare digit runs by numeric value, so
 `file-2` sorts before `file-10`. Month comparisons recognize English month names
-by their first three letters after leading blanks.
+by their first three letters after leading blanks. Unrecognized months sort
+before January.
+
+Equal keys retain input order, including with `-r`. The same comparison
+applies to `-m`, `-c`, and `-C`. With `-u`, checks also reject equal adjacent
+keys. A final line without a newline is included and terminated on output.
+
+## EXIT STATUS
+
+- `0` — successful sort, merge, or check.
+- `1` — `-c` or `-C` found disorder or a disallowed duplicate.
+- `2` — invalid arguments or an operational error. Check mode cannot be
+  combined with `-m` or `-o`.
 
 ## LIMITATIONS
 
 - Default comparisons are bytewise rather than locale-aware. `--normalize` handles canonical equivalence, not locale collation.
-- `-u` removes duplicate output lines after sorting; it is not a replacement for `uniq` when you need adjacent-group counts.
-- Normal sorting uses bounded in-memory chunks of up to 131072 lines and 4 MiB of stored text, then spills additional sorted chunks to temporary files under `/tmp` and merges them back. Individual lines, the temporary-run registry, and merge input state grow through the runtime allocator.
-- External merging uses an eight-way internal fan-in to bound simultaneously open temporary files; it performs additional merge passes when needed rather than imposing an eight-input limit. If `-o FILE` names one of the input paths, sort buffers first so the input is not truncated before it is read.
-- Human-size arithmetic saturates at the largest unsigned machine value for extremely large scaled inputs.
+- Normal sorting uses chunks of up to 131072 lines or 4 MiB of stored text,
+  plus space for the index and prepared keys. A single oversized line can
+  occupy a run by itself. Larger inputs spill to temporary files.
+- Temporary runs are merged eight at a time, using additional passes when
+  necessary. `-m` expects already sorted inputs and opens the supplied files
+  together. With `-o`, a merge stages output in a temporary file before
+  opening the destination, including when an input aliases that destination.
 - No `--parallel` command-line mode or locale collation is implemented. Large in-memory chunks may be sorted with the project task pool, using `NEWOS_SORT_WORKERS` as a debugging and benchmark knob; small chunks run inline without creating a pool.
 
 ## EXAMPLES
@@ -107,6 +126,7 @@ sort -u words.txt
 sort large-input.txt > sorted.txt
 sort -t : -k 3,3 /etc/passwd
 sort -n -t : -k 3,3 /etc/passwd
+sort -t : -k 1,1 -k 3,3 records.txt
 sort -m part1.sorted part2.sorted
 sort -o final.txt input.txt
 ```

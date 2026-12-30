@@ -735,6 +735,26 @@ static int rt_normalized_decode(const char *source, size_t length, int ignore_ca
     return 0;
 }
 
+/* UTF-8 preserves code point order, so repeated comparisons can use memcmp. */
+int rt_unicode_normalized_key(const char *text, size_t length, int ignore_case, char *key,
+                              size_t capacity, size_t *key_length) {
+    RtNormalizedText normalized;
+    size_t used = 0U;
+    if (!text || !key || !key_length) return -1;
+    if (rt_normalized_decode(text, length, ignore_case, &normalized) != 0) return -1;
+    for (size_t i = 0; i < normalized.count; ++i) {
+        size_t size;
+        if (rt_utf8_encode(normalized.items[i], key + used, capacity - used, &size) != 0) {
+            rt_normalized_free(&normalized);
+            return -1;
+        }
+        used += size;
+    }
+    rt_normalized_free(&normalized);
+    *key_length = used;
+    return 0;
+}
+
 int rt_unicode_normalized_compare(const char *left, size_t left_length, const char *right, size_t right_length, int ignore_case, int *result_out) {
     RtNormalizedText normalized_left;
     RtNormalizedText normalized_right;

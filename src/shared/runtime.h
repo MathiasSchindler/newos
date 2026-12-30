@@ -88,6 +88,7 @@ RtWordBreakClass rt_unicode_word_break_class(unsigned int codepoint);
 int rt_unicode_is_word_boundary(const char *text, size_t text_length, size_t index);
 int rt_word_next(const char *text, size_t text_length, size_t start, RtWordSpan *span_out);
 int rt_unicode_normalized_compare(const char *left, size_t left_length, const char *right, size_t right_length, int ignore_case, int *result_out);
+int rt_unicode_normalized_key(const char *text, size_t length, int ignore_case, char *key, size_t capacity, size_t *key_length);
 int rt_unicode_normalized_equal(const char *left, size_t left_length, const char *right, size_t right_length, int ignore_case);
 int rt_unicode_normalized_contains(const char *text, size_t text_length, const char *needle, size_t needle_length, int ignore_case);
 unsigned int rt_unicode_display_width(unsigned int codepoint);
