@@ -1,31 +1,20 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/base64.h"
 
-#define BASE64_BUFFER_SIZE 16384U
-
-static const char BASE64_ALPHABET[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+#define BASE64_BUFFER_SIZE 65536U
+#define BASE64_SMALL_INPUT 4096U
 
 static void print_usage(void) {
     tool_write_usage("base64", "[-d] [--strict] [-w COLS] [FILE]");
 }
 
-static void encode_triplets(const unsigned char *input, unsigned char *out, size_t groups) {
-    while (groups != 0U) {
-        unsigned int bits = ((unsigned int)input[0] << 16U) | ((unsigned int)input[1] << 8U) | input[2];
-        out[0] = BASE64_ALPHABET[bits >> 18U];
-        out[1] = BASE64_ALPHABET[(bits >> 12U) & 63U];
-        out[2] = BASE64_ALPHABET[(bits >> 6U) & 63U];
-        out[3] = BASE64_ALPHABET[bits & 63U];
-        input += 3U;
-        out += 4U;
-        --groups;
-    }
-}
-
 static int encode_fd(int fd, unsigned int wrap) {
     unsigned char input[BASE64_BUFFER_SIZE + 2U];
     unsigned char output[BASE64_BUFFER_SIZE];
+    PlatformBase64EncodeTable table;
+    const PlatformBase64EncodeTable *lookup = 0;
     size_t carry = 0U, used = 0U;
     unsigned int column = 0U;
 
@@ -34,6 +23,10 @@ static int encode_fd(int fd, unsigned int wrap) {
         size_t n, i = 0U;
         if (bytes < 0) return -1;
         n = carry + (size_t)bytes;
+        if (!lookup && n > BASE64_SMALL_INPUT) {
+            platform_base64_init_encode_table(&table);
+            lookup = &table;
+        }
         while (i + 3U <= n || (bytes == 0 && i < n)) {
             size_t groups = (n - i) / 3U;
             size_t space;
@@ -44,7 +37,7 @@ static int encode_fd(int fd, unsigned int wrap) {
             if (groups > space) groups = space;
             if (wrap && groups > (wrap - column) / 4U) groups = (wrap - column) / 4U;
             if (groups) {
-                encode_triplets(input + i, output + used, groups);
+                platform_base64_encode_triplets(input + i, output + used, groups, lookup);
                 i += groups * 3U;
                 used += groups * 4U;
                 if (wrap) {
@@ -61,7 +54,7 @@ static int encode_fd(int fd, unsigned int wrap) {
                     input[n] = 0;
                     input[n + 1U] = 0;
                 }
-                encode_triplets(input + i, quad, 1U);
+                platform_base64_encode_triplets(input + i, quad, 1U, 0);
                 if (n - i < 3U) quad[3] = '=';
                 if (n - i < 2U) quad[2] = '=';
                 for (j = 0; j < 4U; ++j) {
@@ -75,6 +68,8 @@ static int encode_fd(int fd, unsigned int wrap) {
             }
         }
         if (bytes == 0) break;
+        /* A short read may be the last data available until a pipe producer gets a reply. */
+        if ((size_t)bytes < BASE64_BUFFER_SIZE && tool_output_flush_buffer(1, output, &used) != 0) return -1;
         carry = n - i;
         if (carry) input[0] = input[i];
         if (carry == 2U) input[1] = input[i + 1U];
@@ -87,29 +82,24 @@ static int decode_fd(int fd, int strict) {
     unsigned char input[BASE64_BUFFER_SIZE];
     /* Up to three carried symbols still fit in this many complete quartets. */
     unsigned char output[BASE64_BUFFER_SIZE / 4U * 3U];
-    unsigned char map[256];
-    unsigned int count = 0U, pads = 0U, bits = 0U, k;
+    PlatformBase64DecodeTable table;
+    unsigned int count = 0U, pads = 0U, bits = 0U;
     int finished = 0;
     long bytes;
 
-    for (k = 0; k < 256U; ++k) map[k] = 255U;
-    for (k = 0; k < 64U; ++k) map[(unsigned char)BASE64_ALPHABET[k]] = (unsigned char)k;
+    platform_base64_init_decode_table(&table);
     while ((bytes = platform_read(fd, input, sizeof(input))) > 0) {
-        long i = 0;
+        size_t n = (size_t)bytes;
+        size_t i = 0U;
         size_t used = 0U;
-        while (i < bytes) {
+        while (i < n) {
             unsigned char ch;
             if (!count && !finished) {
-                while (i + 4 <= bytes) {
-                    unsigned int a = map[input[i]], b = map[input[i + 1]];
-                    unsigned int c = map[input[i + 2]], d = map[input[i + 3]];
-                    if ((a | b | c | d) >= 64U) break;
-                    output[used++] = (unsigned char)((a << 2U) | (b >> 4U));
-                    output[used++] = (unsigned char)((b << 4U) | (c >> 2U));
-                    output[used++] = (unsigned char)((c << 6U) | d);
-                    i += 4;
-                }
-                if (i == bytes) break;
+                size_t groups = platform_base64_decode_quartets(input + i, output + used, (n - i) / 4U,
+                                                                &table, n > BASE64_SMALL_INPUT);
+                i += groups * 4U;
+                used += groups * 3U;
+                if (i == n) break;
             }
             ch = input[i++];
             if (!strict && rt_is_space((char)ch)) continue;
@@ -119,8 +109,8 @@ static int decode_fd(int fd, int strict) {
                 if (count < 2U) return -1;
                 ++pads;
             } else {
-                if (pads || map[ch] == 255U) return -1;
-                bits |= map[ch];
+                if (pads || table.map[ch] == 255U) return -1;
+                bits |= table.map[ch];
             }
             if (++count == 4U) {
                 if (strict && ((pads == 2U && (bits & 0xffffU)) || (pads == 1U && (bits & 0xffU)))) return -1;

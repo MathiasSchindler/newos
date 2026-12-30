@@ -33,9 +33,9 @@ assert_files_equal "$WORK_DIR/expected" "$WORK_DIR/wrapped" "base64 split-quarte
 "$tool" -d "$WORK_DIR/wrapped" > "$WORK_DIR/out"
 assert_files_equal "$WORK_DIR/raw" "$WORK_DIR/out" "base64 wrapped binary round trip failed"
 
-awk 'BEGIN { for (i = 0; i < 5462; ++i) printf "foo"; printf "f" }' > "$WORK_DIR/raw"
+awk 'BEGIN { for (i = 0; i < 21846; ++i) printf "foo"; printf "f" }' > "$WORK_DIR/raw"
 awk 'BEGIN {
-    for (i = 1; i <= 5462; ++i) {
+    for (i = 1; i <= 21846; ++i) {
         printf "Zm9v"
         if (i % 19 == 0) printf "\n"
     }
@@ -45,6 +45,13 @@ awk 'BEGIN {
 assert_files_equal "$WORK_DIR/expected" "$WORK_DIR/wrapped" "base64 lost wrap position or carry across buffers"
 "$tool" -d "$WORK_DIR/wrapped" > "$WORK_DIR/out"
 assert_files_equal "$WORK_DIR/raw" "$WORK_DIR/out" "base64 lost symbols across input buffers"
+
+LC_ALL=C awk 'BEGIN { for (i = 0; i < 2048; ++i) printf "%c%c%c", 251, 255, 191 }' > "$WORK_DIR/raw"
+awk 'BEGIN { for (i = 0; i < 2048; ++i) printf "+/+/" }' > "$WORK_DIR/expected"
+"$tool" --strict "$WORK_DIR/raw" > "$WORK_DIR/encoded"
+assert_files_equal "$WORK_DIR/expected" "$WORK_DIR/encoded" "base64 bulk encoding lost high bits"
+"$tool" --strict -d "$WORK_DIR/encoded" > "$WORK_DIR/out"
+assert_files_equal "$WORK_DIR/raw" "$WORK_DIR/out" "base64 bulk decoding lost + or /"
 
 expect_failure() {
     if "$tool" "$@" > "$WORK_DIR/out" 2> "$WORK_DIR/err"; then
@@ -57,8 +64,13 @@ for invalid in 'Zg=' 'Zg===' 'Z=g=' 'Zg=A' 'Zg==Zm9v' 'Zm8=Zg==' '-_8=' 'A==='; 
     printf '%s' "$invalid" | expect_failure -d
 done
 printf 'Zm\000v' | expect_failure -d
-awk 'BEGIN { for (i = 0; i < 4095; ++i) printf "AAAA"; printf "Zg==Zm9v" }' > "$WORK_DIR/invalid"
+awk 'BEGIN { for (i = 0; i < 16383; ++i) printf "AAAA"; printf "Zg==Zm9v" }' > "$WORK_DIR/invalid"
 expect_failure -d "$WORK_DIR/invalid"
+{
+    printf 'Zm\200v'
+    cat "$WORK_DIR/encoded"
+} > "$WORK_DIR/invalid"
+expect_failure --strict -d "$WORK_DIR/invalid"
 
 printf 'f' > "$WORK_DIR/expected"
 printf ' Z\th=\r=\n' | "$tool" -d > "$WORK_DIR/out"

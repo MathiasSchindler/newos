@@ -23,8 +23,11 @@ accepts nonzero unused pad bits. It rejects other non-alphabet bytes, including
 the base64url characters `-` and `_`. With `--strict`, it also rejects whitespace
 and nonzero pad bits.
 
-The command streams its output. If decoding fails, a prefix may already have
-been written. Check the exit status before using the result.
+The command streams its output. On a short input read, the encoder writes
+complete groups without waiting for end of input. It retains up to two bytes
+for the next read and adds padding only at end of input. If decoding fails,
+a prefix may already have been written. Check the exit status before using
+the result.
 
 ## OPTIONS
 

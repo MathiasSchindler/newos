@@ -60,8 +60,11 @@ implementation files they live in a same-named subdirectory owned by that tool.
 - Shell-specific code stays in `src/tools/sh/` and is compiled only into `sh`.
 - `src/compiler/` is largely private to `ncc`; other tools should not grow hard
   dependencies on it.
-- OS-specific behavior belongs in `src/platform/*` or `src/arch/*`, not in the
-  generic tool code.
+- Keep OS-specific behavior in `src/platform/` and CPU-specific kernels in
+  `src/arch/`. Select optimized implementations behind a portable interface,
+  not in the command. For example, `src/platform/common/base64.h` selects the
+  AArch64 NEON routines in `src/arch/aarch64/base64.h` or a portable C fallback.
+  The command handles wrapping, padding, and strict input validation.
 - Legacy planning notes may still exist elsewhere in the tree, but the manual
   pages under `man/` should be treated as the current source of truth.
 
