@@ -84,3 +84,78 @@ fi
 if LC_ALL=C grep -q "$(printf '\033')\\[" "$WORK_DIR/plain.out"; then
     fail "grep --color=never unexpectedly emitted ANSI color sequences"
 fi
+
+grep_bin="$TEST_BIN_DIR/grep"
+printf '%0131072dTAIL\nmiss\nTAIL' 0 > "$WORK_DIR/oversize.txt"
+printf '%0131072dTAIL\nTAIL\n' 0 > "$WORK_DIR/oversize.expected"
+"$grep_bin" TAIL "$WORK_DIR/oversize.txt" > "$WORK_DIR/oversize.out"
+assert_files_equal "$WORK_DIR/oversize.expected" "$WORK_DIR/oversize.out" "grep lost text across multiple input buffers"
+"$grep_bin" -Fnoc TAIL "$WORK_DIR/oversize.txt" > "$WORK_DIR/long-count.out"
+assert_file_contains "$WORK_DIR/long-count.out" '^2$' "grep -c missed long or unterminated lines"
+"$grep_bin" -Eo '^.*TAIL$' "$WORK_DIR/oversize.txt" > "$WORK_DIR/long-fragments.out"
+assert_files_equal "$WORK_DIR/oversize.expected" "$WORK_DIR/long-fragments.out" "grep -o truncated a long match"
+
+printf 'abc ab\nno\ncabc\n' > "$WORK_DIR/patterns.txt"
+"$grep_bin" -noe a -e abc -eab "$WORK_DIR/patterns.txt" > "$WORK_DIR/patterns.out"
+printf '1:abc\n1:ab\n3:abc\n' > "$WORK_DIR/patterns.expected"
+assert_files_equal "$WORK_DIR/patterns.expected" "$WORK_DIR/patterns.out" "grep -e did not select leftmost longest fragments"
+"$grep_bin" -Eon '(a|ab|abc)' "$WORK_DIR/patterns.txt" > "$WORK_DIR/alternatives.out"
+assert_files_equal "$WORK_DIR/patterns.expected" "$WORK_DIR/alternatives.out" "grep -E preferred the first alternative over the longest"
+"$grep_bin" -on '^' "$WORK_DIR/patterns.txt" > "$WORK_DIR/zero.out"
+[ ! -s "$WORK_DIR/zero.out" ] || fail "grep -o printed empty matches or prefixes"
+printf 'baac\n' | "$grep_bin" -o 'a*' > "$WORK_DIR/zero.out"
+printf 'aa\n' > "$WORK_DIR/zero.expected"
+assert_files_equal "$WORK_DIR/zero.expected" "$WORK_DIR/zero.out" "grep -o lost a nonempty match after an empty match"
+printf 'abc\n' | "$grep_bin" -l abc > "$WORK_DIR/stdin.out"
+assert_file_contains "$WORK_DIR/stdin.out" '^(standard input)$' "grep -l did not label stdin"
+
+printf '1\n2\n3\n4\nhit\n6\nhit\n8\n9\n10\n11\nhit\n' | "$grep_bin" -nC1 hit > "$WORK_DIR/context.out"
+printf '4-4\n5:hit\n6-6\n7:hit\n8-8\n--\n11-11\n12:hit\n' > "$WORK_DIR/context.expected"
+assert_files_equal "$WORK_DIR/context.expected" "$WORK_DIR/context.out" "grep context groups overlapped or lost separators"
+awk 'BEGIN { for (i=1; i<=84; ++i) print i; print "hit" }' > "$WORK_DIR/backlog"
+"$grep_bin" -B80 hit "$WORK_DIR/backlog" > "$WORK_DIR/backlog.out"
+tail -n 81 "$WORK_DIR/backlog" > "$WORK_DIR/backlog.expected"
+assert_files_equal "$WORK_DIR/backlog.expected" "$WORK_DIR/backlog.out" "grep -B truncated or misordered ring entries"
+
+printf '%s:2\n%s:0\n' "$WORK_DIR/input.txt" "$WORK_DIR/count.txt" > "$WORK_DIR/count.expected"
+for workers in 1 4; do
+    NEWOS_GREP_WORKERS=$workers "$grep_bin" -c alpha "$WORK_DIR/input.txt" "$WORK_DIR/count.txt" > "$WORK_DIR/count.out"
+    assert_files_equal "$WORK_DIR/count.expected" "$WORK_DIR/count.out" "grep -c changed file order or omitted zero counts"
+    status=0
+    NEWOS_GREP_WORKERS=$workers "$grep_bin" -c alpha "$WORK_DIR/input.txt" "$WORK_DIR/missing" \
+        > "$WORK_DIR/partial.out" 2> "$WORK_DIR/partial.err" || status=$?
+    assert_text_equals "$status" 2 "grep must distinguish file errors from no matches"
+    assert_file_contains "$WORK_DIR/partial.err" 'cannot open' "grep did not diagnose an open error"
+    if grep -q 'read error' "$WORK_DIR/partial.err"; then fail "grep also reported a spurious read error"; fi
+done
+"$grep_bin" -q alpha "$WORK_DIR/input.txt" "$WORK_DIR/missing" 2> "$WORK_DIR/quiet.err"
+[ ! -s "$WORK_DIR/quiet.err" ] || fail "grep -q opened a later file after finding a match"
+status=0
+"$grep_bin" -q absent "$WORK_DIR/input.txt" || status=$?
+assert_text_equals "$status" 1 "grep should return 1 for no match"
+for invalid in '[' '(' 'a{3,2}' '[z-a]' '[[:bad:]]'; do
+    status=0
+    "$grep_bin" -E "$invalid" < /dev/null 2> "$WORK_DIR/regex.err" || status=$?
+    assert_text_equals "$status" 2 "grep should reject invalid regex before reading input"
+    assert_file_contains "$WORK_DIR/regex.err" 'invalid regular expression' "missing grep regex diagnostic"
+done
+status=0
+"$grep_bin" alpha < "$WORK_DIR/input.txt" 1<&0 2> "$WORK_DIR/write.err" || status=$?
+assert_text_equals "$status" 2 "grep should return 2 on output failure"
+assert_file_contains "$WORK_DIR/write.err" 'write error' "grep mislabeled an output failure"
+
+printf 'abc\nabcd\n' | "$grep_bin" -Eo '(a(b|bc)|ab)d' > "$WORK_DIR/nested.out"
+printf 'abcd\n' > "$WORK_DIR/nested.expected"
+assert_files_equal "$WORK_DIR/nested.expected" "$WORK_DIR/nested.out" "grep lost the enclosing expression after a nested group"
+printf 'foo foo\nmiss\n' | "$grep_bin" -Fn -e 'foo
+other' > "$WORK_DIR/newline.out"
+assert_file_contains "$WORK_DIR/newline.out" '^1:foo foo$' "grep did not separate newline-delimited patterns"
+
+mkdir "$WORK_DIR/many"
+i=0
+while [ "$i" -lt 70 ]; do
+    printf 'match\n' > "$WORK_DIR/many/$i"
+    i=$((i + 1))
+done
+"$grep_bin" -rl match "$WORK_DIR/many" > "$WORK_DIR/many.out"
+assert_text_equals "$(wc -l < "$WORK_DIR/many.out" | tr -d ' ')" 70 "recursive grep lost entries while growing its directory list"

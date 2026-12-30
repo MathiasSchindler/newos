@@ -676,7 +676,7 @@ int platform_collect_light_entries(
 
                 if (count >= entry_capacity) {
                     linux_syscall1(LINUX_SYS_CLOSE, fd);
-                    return -1;
+                    return PLATFORM_ENTRIES_FULL;
                 }
                 entry = &entries_out[count];
                 rt_memset(entry, 0, sizeof(*entry));

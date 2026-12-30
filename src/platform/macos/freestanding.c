@@ -1579,7 +1579,7 @@ int platform_collect_light_entries(
         }
         if (count >= entry_capacity) {
             closedir(directory);
-            return -1;
+            return PLATFORM_ENTRIES_FULL;
         }
         out = &entries_out[count];
         memset(out, 0, sizeof(*out));

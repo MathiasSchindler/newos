@@ -673,6 +673,8 @@ int platform_collect_entries(
     size_t *count_out,
     int *path_is_directory
 );
+/* Caller may retry with a larger array on this result. */
+#define PLATFORM_ENTRIES_FULL (-2)
 int platform_collect_light_entries(
     const char *path,
     int include_hidden,

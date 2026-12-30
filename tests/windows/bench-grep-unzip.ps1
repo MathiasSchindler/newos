@@ -143,7 +143,7 @@ pathlib.Path(sys.argv[2]).write_bytes(data)
         throw 'case-insensitive grep count failed'
     }
     $case = Invoke-Case $grep ('-c needle "' + $paths[0] + '" "' + (Join-Path $scratch 'missing') + '"') 'NEWOS_GREP_WORKERS'
-    if ($case.ExitCode -ne 1 -or $case.Output -notmatch ':16\s*$' -or $case.Error -notmatch 'cannot open') {
+    if ($case.ExitCode -ne 2 -or $case.Output -notmatch ':16\s*$' -or $case.Error -notmatch 'cannot open') {
         throw 'grep missing-file behavior changed'
     }
     $extracted = Join-Path $scratch 'extracted'

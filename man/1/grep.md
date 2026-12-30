@@ -8,6 +8,7 @@ grep - search text for matching lines
 
 ```
 grep [OPTIONS] PATTERN [FILE ...]
+grep [OPTIONS] -e PATTERN [-e PATTERN ...] [FILE ...]
 ```
 
 ## DESCRIPTION
@@ -15,6 +16,15 @@ grep [OPTIONS] PATTERN [FILE ...]
 `grep` searches each FILE (or standard input) for lines matching PATTERN and
 prints matching lines to standard output. PATTERN is a POSIX basic regular
 expression by default; use `-E` for extended syntax.
+
+With `-e`, all remaining operands are files. Multiple patterns, including
+patterns separated by newlines, select a line if **any** pattern matches.
+`-v` inverts the combined result. A matching line contributes only once to
+`-c`. Use `-e` or `--` when a pattern starts with a dash.
+
+Lines can span input buffers. A final unterminated line is processed normally.
+Overlapping or adjacent context ranges are merged, and `--` separates
+disjoint groups. Before-context storage grows as lines are encountered.
 
 ## CURRENT CAPABILITIES
 
@@ -43,23 +53,36 @@ expression by default; use `-E` for extended syntax.
 - `-v` — invert match; print non-matching lines
 - `-r`, `-R` — recurse into directories
 - `-c` — print a count of matching lines per file
-- `-q` — quiet; suppress output, report match via exit code only
-- `-l` — print only the names of files with at least one match
+- `-q` — suppress normal output and stop at the first selected line
+- `-l` — print the name of each matching file once and stop reading that file
 - `-F` — treat PATTERN as a fixed string, not a regex
 - `-E` — use extended regular expressions (ERE)
-- `-o` — print only the matched portion of each line
-- `-w` — match whole words only
+- `-o` — print nonempty, nonoverlapping matches, one per line. Empty matches
+  can select a line but do not generate blank fragments.
+- `-w` — use the project's Unicode word boundaries, including combining marks
+  and apostrophes within words
 - `-A N` — print N lines of context after each match
 - `-B N` — print N lines of context before each match
 - `-C N` — print N lines of context before and after each match
 - `-e PATTERN` — specify an additional pattern
 - `--color[=WHEN]` — highlight matches and prefixes using `auto`, `always`, or `never`
 
+## EXIT STATUS
+
+- `0` — a line was selected.
+- `1` — no line was selected and no error occurred.
+- `2` — invalid arguments or pattern, an input/output error, or a resource
+  limit. With `-q`, a selected line takes precedence over earlier file errors.
+
 ## LIMITATIONS
 
 - No support for Perl-compatible regular expressions (PCRE).
 - No `-P` flag.
-- Patterns are limited to 64 KiB, nesting is limited to 64 groups, and each search has a bounded matcher work budget to prevent pathological backtracking.
+- This is a text search tool. A NUL byte in the input is reported as an error.
+- Patterns are limited to 64 KiB, including the normalized form of a BRE.
+  Nesting is limited to 64 groups. Each regex search has a bounded work
+  budget and at most 192 active backtracking frames. Repetition of individual
+  characters is iterative.
 - Context separators are `--` (standard) but no `--group-separator` option.
 
 Color output follows the shared project behavior documented in `output-style`.
@@ -69,6 +92,7 @@ Color output follows the shared project behavior documented in `output-style`.
 ```
 grep "error" log.txt
 grep -i "warning" *.log
+grep -e warning -e error log.txt
 grep -rn "TODO" src/
 grep -v "^#" config.txt
 grep -E "^[0-9]+" data.txt

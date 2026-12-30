@@ -860,7 +860,7 @@ int platform_collect_light_entries(
         if (count >= entry_capacity) {
             closedir(dir);
             errno = ENOSPC;
-            return -1;
+            return PLATFORM_ENTRIES_FULL;
         }
         entry = &entries_out[count];
         memset(entry, 0, sizeof(*entry));

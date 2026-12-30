@@ -3,13 +3,17 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define GREP_ENTRY_CAPACITY 1024
-#define GREP_LINE_CAPACITY 8192
-#define GREP_PATH_CAPACITY 1024
-#define GREP_CONTEXT_CAPACITY 64
 #define GREP_DEFAULT_MAX_WORKERS 4U
+#define GREP_USAGE "[-EinvrcqloFw] [-A NUM] [-B NUM] [-C NUM] [--color[=WHEN]] [-e PATTERN]... [PATTERN] [file ...]"
 
 typedef struct {
+    ToolByteBuffer text;
+    ToolByteBuffer normalized;
+    ToolRegexPattern search;
+} GrepPattern;
+
+typedef struct {
+    ToolArray patterns;
     int show_line_no;
     int ignore_case;
     int invert_match;
@@ -23,858 +27,531 @@ typedef struct {
     int whole_word;
     unsigned long long before_context;
     unsigned long long after_context;
-    int color_mode;
+    int color;
 } GrepOptions;
 
 typedef struct {
-    const char *path;
+    ToolOutputBuffer buffer;
+    int printed_group;
+} GrepOutput;
+
+typedef struct {
+    const GrepOptions *options;
+    GrepOutput *output;
+    const char *label;
+    int show_label;
+    unsigned long long line_no;
     unsigned long long count;
-    int matched;
+    unsigned long long after;
+    unsigned long long last_printed;
+    ToolArray before;
+    size_t first;
+    size_t pending;
+} GrepStream;
+
+typedef struct {
+    size_t start;
+    size_t end;
+} GrepMatch;
+
+enum {
+    GREP_STOP = 1,
+    GREP_SERIAL = 3,
+    GREP_WRITE = -1,
+    GREP_READ = -2,
+    GREP_OPEN = -3,
+    GREP_MEMORY = -4,
+    GREP_LIMIT = -5,
+    GREP_BINARY = -6
+};
+
+static void report_error(int error, const char *path) {
+    switch (error) {
+        case GREP_WRITE: tool_write_error("grep", "write error", 0); break;
+        case GREP_OPEN: tool_write_error("grep", "cannot open ", path); break;
+        case GREP_READ: tool_write_error("grep", "read error on ", path); break;
+        case GREP_MEMORY: tool_write_error("grep", "out of memory", 0); break;
+        case GREP_LIMIT: tool_write_error("grep", "regex match limit exceeded on ", path); break;
+        case GREP_BINARY: tool_write_error("grep", "NUL byte in text input: ", path); break;
+    }
+}
+
+static int add_patterns(GrepOptions *options, const char *text) {
+    for (;;) {
+        size_t length = 0U;
+        GrepPattern *pattern = tool_array_append(&options->patterns);
+        while (text[length] && text[length] != '\n') ++length;
+        if (length > 65536U) {
+            tool_write_error("grep", "pattern exceeds 64 KiB", 0);
+            return -1;
+        }
+        if (!pattern || tool_byte_buffer_append_text(&pattern->text, text, length) != 0) {
+            report_error(GREP_MEMORY, 0);
+            return -1;
+        }
+        if (!text[length]) return 0;
+        text += length + 1U;
+    }
+}
+
+static int prepare_patterns(GrepOptions *options) {
+    for (size_t i = 0; i < options->patterns.count; ++i) {
+        GrepPattern *pattern = tool_array_get(&options->patterns, i);
+        const char *text = (const char *)pattern->text.data;
+        if (options->fixed_strings) {
+            pattern->search.pattern = text;
+            pattern->search.length = pattern->text.size;
+            pattern->search.ignore_case = options->ignore_case;
+            pattern->search.literal = 1;
+        } else if (tool_regex_prepare_ex(&pattern->search, text, options->ignore_case,
+                                         options->extended_regex, &pattern->normalized) != 0) {
+            tool_write_error("grep", "invalid regular expression: ", text);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static size_t next_character(const char *line, size_t pos) {
+    ++pos;
+    while (tool_utf8_is_continuation_byte((unsigned char)line[pos])) ++pos;
+    return pos;
+}
+
+static int find_next_match(const GrepOptions *options, const char *line, size_t length,
+                           size_t pos, GrepMatch *match) {
+    const GrepPattern *patterns = (const GrepPattern *)options->patterns.data;
+    int found = 0;
+    for (size_t i = 0; i < options->patterns.count; ++i) {
+        size_t start, end, from = pos;
+        for (;;) {
+            int result = tool_regex_search_prepared(&patterns[i].search, line, from, &start, &end);
+            if (result < 0) return GREP_LIMIT;
+            if (!result || (found && start > match->start)) break;
+            if (!options->whole_word || (rt_unicode_is_word_boundary(line, length, start) &&
+                                         rt_unicode_is_word_boundary(line, length, end))) {
+                if (!found || start < match->start || end > match->end) {
+                    match->start = start;
+                    match->end = end;
+                }
+                found = 1;
+                if (!options->only_matching && !options->color) return 1;
+                break;
+            }
+            if (start == length) break;
+            from = next_character(line, start);
+        }
+    }
+    return found;
+}
+
+static int print_count(ToolOutputBuffer *out, const char *label, unsigned long long count) {
+    if (label && (tool_output_buffer_write_cstr(out, label) != 0 ||
+                  tool_output_buffer_write_char(out, ':') != 0)) return GREP_WRITE;
+    if (tool_output_buffer_write_uint(out, count) != 0) return GREP_WRITE;
+    return tool_output_buffer_write_char(out, '\n');
+}
+
+static int style(GrepStream *stream, int code) {
+    if (!stream->options->color) return 0;
+    return tool_output_buffer_write_cstr(&stream->output->buffer, tool_style_sequence(code));
+}
+
+static int prefix(GrepStream *stream, unsigned long long number, char separator) {
+    ToolOutputBuffer *out = &stream->output->buffer;
+    if (stream->show_label && (style(stream, TOOL_STYLE_BOLD_MAGENTA) != 0 ||
+        tool_output_buffer_write_cstr(out, stream->label) != 0 || style(stream, TOOL_STYLE_PLAIN) != 0 ||
+        tool_output_buffer_write_char(out, separator) != 0)) return GREP_WRITE;
+    if (stream->options->show_line_no && (style(stream, TOOL_STYLE_BOLD_GREEN) != 0 ||
+        tool_output_buffer_write_uint(out, number) != 0 || style(stream, TOOL_STYLE_PLAIN) != 0 ||
+        tool_output_buffer_write_char(out, separator) != 0)) return GREP_WRITE;
+    return 0;
+}
+
+static int print_line(GrepStream *stream, const char *line, size_t length, unsigned long long number,
+                      char separator) {
+    ToolOutputBuffer *out = &stream->output->buffer;
+    if (prefix(stream, number, separator) != 0 || tool_output_buffer_write(out, line, length) != 0) return GREP_WRITE;
+    return tool_output_buffer_write_char(out, '\n');
+}
+
+static int print_matches(GrepStream *stream, const char *line, size_t length, GrepMatch match) {
+    ToolOutputBuffer *out = &stream->output->buffer;
+    const GrepOptions *options = stream->options;
+    size_t rendered = 0U;
+
+    if (!options->only_matching && prefix(stream, stream->line_no, ':') != 0) return GREP_WRITE;
+    for (;;) {
+        size_t next = match.end;
+        if (match.end > match.start) {
+            if (options->only_matching) {
+                if (prefix(stream, stream->line_no, ':') != 0) return GREP_WRITE;
+            } else if (tool_output_buffer_write(out, line + rendered, match.start - rendered) != 0) {
+                return GREP_WRITE;
+            }
+            if (style(stream, TOOL_STYLE_BOLD_RED) != 0 ||
+                tool_output_buffer_write(out, line + match.start, match.end - match.start) != 0 ||
+                style(stream, TOOL_STYLE_PLAIN) != 0) return GREP_WRITE;
+            if (options->only_matching && tool_output_buffer_write_char(out, '\n') != 0) return GREP_WRITE;
+            rendered = match.end;
+        } else {
+            if (next == length) break;
+            next = next_character(line, next);
+        }
+        if (next == length) break;
+        int found = find_next_match(options, line, length, next, &match);
+        if (found < 0) return found;
+        if (!found) break;
+    }
+    if (options->only_matching) return 0;
+    if (tool_output_buffer_write(out, line + rendered, length - rendered) != 0) return GREP_WRITE;
+    return tool_output_buffer_write_char(out, '\n');
+}
+
+/* Keep only unprinted lines, and reuse their storage when the ring wraps. */
+static int remember_line(GrepStream *stream, const char *line, size_t length) {
+    ToolByteBuffer *slot;
+    if (stream->pending < stream->options->before_context) {
+        slot = stream->pending == stream->before.count ? tool_array_append(&stream->before)
+                                                     : tool_array_get(&stream->before, stream->pending);
+        if (!slot) return GREP_MEMORY;
+        ++stream->pending;
+    } else {
+        slot = tool_array_get(&stream->before, stream->first);
+        if (++stream->first == stream->pending) stream->first = 0U;
+    }
+    slot->size = 0U;
+    return tool_byte_buffer_append(slot, line, length) == 0 ? 0 : GREP_MEMORY;
+}
+
+static int print_before(GrepStream *stream) {
+    unsigned long long number = stream->line_no - stream->pending;
+    if (stream->output->printed_group && (!stream->last_printed || number > stream->last_printed + 1ULL) &&
+        tool_output_buffer_write_cstr(&stream->output->buffer, "--\n") != 0) return GREP_WRITE;
+    stream->output->printed_group = 1;
+    for (size_t i = 0; i < stream->pending; ++i) {
+        const ToolByteBuffer *slot = tool_array_get_const(&stream->before, stream->first);
+        if (print_line(stream, (const char *)slot->data, slot->size, number++, '-') != 0) return GREP_WRITE;
+        if (++stream->first == stream->pending) stream->first = 0U;
+    }
+    stream->first = stream->pending = 0U;
+    return 0;
+}
+
+static int handle_line(GrepStream *stream, const char *line, size_t length) {
+    const GrepOptions *options = stream->options;
+    GrepMatch match = {0};
+    int found = find_next_match(options, line, length, 0U, &match);
+    if (found < 0) return found;
+    ++stream->line_no;
+    if (found != options->invert_match) {
+        ++stream->count;
+        if (options->quiet) return GREP_STOP;
+        if (options->list_files) {
+            ToolOutputBuffer *out = &stream->output->buffer;
+            if (tool_output_buffer_write_cstr(out, stream->label) != 0 ||
+                tool_output_buffer_write_char(out, '\n') != 0) return GREP_WRITE;
+            return GREP_STOP;
+        }
+        if (options->count_only) return 0;
+        if (options->before_context || options->after_context) {
+            if (print_before(stream) != 0) return GREP_WRITE;
+            stream->after = options->after_context;
+            stream->last_printed = stream->line_no;
+        }
+        if (found && (options->only_matching || options->color)) return print_matches(stream, line, length, match);
+        return print_line(stream, line, length, stream->line_no, ':');
+    }
+    if (stream->after) {
+        --stream->after;
+        stream->last_printed = stream->line_no;
+        return print_line(stream, line, length, stream->line_no, '-');
+    }
+    if (options->before_context) return remember_line(stream, line, length);
+    return 0;
+}
+
+static int grep_stream(int fd, GrepStream *stream) {
+    char chunk[65536];
+    ToolByteBuffer carry = {0};
+    int result = 0;
+    long bytes;
+    tool_array_init(&stream->before, sizeof(ToolByteBuffer));
+    while ((bytes = platform_read(fd, chunk, sizeof(chunk))) > 0) {
+        size_t begin = 0U;
+        for (size_t i = 0; i < (size_t)bytes; ++i) {
+            if (!chunk[i]) {
+                result = GREP_BINARY;
+                goto done;
+            }
+            if (chunk[i] != '\n') continue;
+            chunk[i] = '\0';
+            if (carry.size) {
+                if (tool_byte_buffer_append_text(&carry, chunk + begin, i - begin) != 0) {
+                    result = GREP_MEMORY;
+                    goto done;
+                }
+                result = handle_line(stream, (const char *)carry.data, carry.size);
+                carry.size = 0U;
+            } else {
+                result = handle_line(stream, chunk + begin, i - begin);
+            }
+            if (result != 0) goto done;
+            begin = i + 1U;
+        }
+        if (begin < (size_t)bytes && tool_byte_buffer_append_text(&carry, chunk + begin, (size_t)bytes - begin) != 0) {
+            result = GREP_MEMORY;
+            goto done;
+        }
+    }
+    if (bytes < 0) result = GREP_READ;
+    else if (carry.size) result = handle_line(stream, (const char *)carry.data, carry.size);
+done:
+    for (size_t i = 0; i < stream->before.count; ++i) tool_byte_buffer_free(tool_array_get(&stream->before, i));
+    tool_array_free(&stream->before);
+    tool_byte_buffer_free(&carry);
+    return result == GREP_STOP ? 0 : result;
+}
+
+static int grep_file(const char *path, const GrepOptions *options, GrepOutput *output, int show_label,
+                     unsigned long long *count) {
+    GrepStream stream = {0};
+    int fd, should_close, result;
+    if (tool_open_input(path, &fd, &should_close) != 0) return GREP_OPEN;
+    stream.options = options;
+    stream.output = output;
+    stream.label = rt_strcmp(path, "-") == 0 ? "(standard input)" : path;
+    stream.show_label = show_label;
+    result = grep_stream(fd, &stream);
+    tool_close_input(fd, should_close);
+    *count = stream.count;
+    if (!result && output && options->count_only) {
+        return print_count(&output->buffer, show_label ? stream.label : 0, stream.count);
+    }
+    return result;
+}
+
+static int grep_path(const char *path, const GrepOptions *options, GrepOutput *output,
+                     int show_label, int *matched) {
+    int directory = 0;
+    if (rt_strcmp(path, "-") != 0 && platform_path_is_directory(path, &directory) == 0 && directory) {
+        PlatformLightDirEntry *entries;
+        size_t count = 0U, capacity = 64U;
+        int error = 0;
+        if (!options->recursive) {
+            tool_write_error("grep", "is a directory: ", path);
+            return GREP_READ;
+        }
+        for (;;) {
+            entries = rt_malloc_array(capacity, sizeof(*entries));
+            if (!entries) {
+                report_error(GREP_MEMORY, path);
+                return GREP_MEMORY;
+            }
+            int result = platform_collect_light_entries(path, 1, entries, capacity, &count, &directory);
+            if (result == 0 && directory) break;
+            rt_free(entries);
+            if (result != PLATFORM_ENTRIES_FULL || capacity > (size_t)-1 / 2U) {
+                tool_write_error("grep", "cannot list directory: ", path);
+                return GREP_READ;
+            }
+            capacity *= 2U;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            char child[1024];
+            const char *name = entries[i].name;
+            if (rt_strcmp(name, ".") == 0 || rt_strcmp(name, "..") == 0) continue;
+            if (tool_join_path(path, name, child, sizeof(child)) != 0) {
+                tool_write_error("grep", "path too long under ", path);
+                error = GREP_READ;
+                continue;
+            }
+            int result = grep_path(child, options, output, 1, matched);
+            if (result) error = result;
+            if (result == GREP_WRITE || (options->quiet && *matched)) break;
+        }
+        rt_free(entries);
+        return error;
+    }
+    unsigned long long count = 0ULL;
+    int error = grep_file(path, options, output, show_label, &count);
+    if (error) report_error(error, path);
+    if (count) *matched = 1;
+    return error;
+}
+
+typedef struct {
+    unsigned long long count;
     int error;
 } GrepCountResult;
 
 typedef struct {
-    const char *pattern;
     const GrepOptions *options;
+    char **paths;
     GrepCountResult *results;
 } GrepCountBatch;
 
-static int find_next_match(const GrepOptions *options,
-                           const char *pattern,
-                           const char *text,
-                           size_t search_start,
-                           size_t *start_out,
-                           size_t *end_out);
-
-static void print_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-EinvrcqloFw] [-A NUM] [-B NUM] [-C NUM] [--color[=WHEN]] PATTERN [file ...]");
-}
-
-static int print_count(const char *label, int show_label, unsigned long long count) {
-    if (show_label) {
-        if (rt_write_cstr(1, label) != 0 || rt_write_char(1, ':') != 0) {
-            return -1;
-        }
-    }
-
-    if (rt_write_uint(1, count) != 0 || rt_write_char(1, '\n') != 0) {
-        return -1;
-    }
-
-    return 0;
-}
-
-#define grep_use_color(options) tool_should_use_color_fd(1, (options)->color_mode)
-
-static int grep_can_use_simple_output(const GrepOptions *options, int show_label) {
-    return !show_label &&
-           !options->show_line_no &&
-           !options->invert_match &&
-           !options->count_only &&
-           !options->quiet &&
-           !options->list_files &&
-           !options->only_matching &&
-           options->before_context == 0ULL &&
-           options->after_context == 0ULL &&
-           !grep_use_color(options);
-}
-
-static int write_plain_segment(const char *text, size_t length) {
-    return length == 0U ? 0 : rt_write_all(1, text, length);
-}
-
-static int write_highlighted_segment(const GrepOptions *options, const char *text, size_t length) {
-    if (length == 0U) {
-        return 0;
-    }
-    if (grep_use_color(options)) {
-        tool_style_begin(1, options->color_mode, TOOL_STYLE_BOLD_RED);
-    }
-    if (rt_write_all(1, text, length) != 0) {
-        if (grep_use_color(options)) {
-            tool_style_end(1, options->color_mode);
-        }
-        return -1;
-    }
-    if (grep_use_color(options)) {
-        tool_style_end(1, options->color_mode);
-    }
-    return 0;
-}
-
-static int write_match_highlighted_line(const char *pattern, const GrepOptions *options, const char *line) {
-    size_t search_start = 0;
-    size_t rendered = 0;
-
-    while (1) {
-        size_t start = 0;
-        size_t end = 0;
-
-        if (!find_next_match(options, pattern, line, search_start, &start, &end)) {
-            break;
-        }
-
-        if (start > rendered && write_plain_segment(line + rendered, start - rendered) != 0) {
-            return -1;
-        }
-        if (write_highlighted_segment(options, line + start, end - start) != 0) {
-            return -1;
-        }
-
-        rendered = end;
-        if (end == start) {
-            if (line[end] == '\0') {
-                break;
-            }
-            search_start = end + 1U;
-        } else {
-            search_start = end;
-        }
-    }
-
-    return rt_write_line(1, line + rendered);
-}
-
-
-static int find_next_match(const GrepOptions *options,
-                           const char *pattern,
-                           const char *text,
-                           size_t search_start,
-                           size_t *start_out,
-                           size_t *end_out) {
-    return tool_text_find_next_match_ex(pattern,
-                                        text,
-                                        options->ignore_case,
-                                        options->fixed_strings,
-                                        options->whole_word,
-                                        options->extended_regex,
-                                        search_start,
-                                        start_out,
-                                        end_out);
-}
-
-static int print_prefix(const char *label,
-                        int show_label,
-                        unsigned long long line_no,
-                        int show_line_no,
-                        const GrepOptions *options,
-                        char separator) {
-    if (show_label) {
-        if (grep_use_color(options)) {
-            tool_style_begin(1, options->color_mode, TOOL_STYLE_BOLD_MAGENTA);
-        }
-        if (rt_write_cstr(1, label) != 0) {
-            return -1;
-        }
-        if (grep_use_color(options)) {
-            tool_style_end(1, options->color_mode);
-        }
-        if (rt_write_char(1, separator) != 0) {
-            return -1;
-        }
-    }
-
-    if (show_line_no) {
-        if (grep_use_color(options)) {
-            tool_style_begin(1, options->color_mode, TOOL_STYLE_BOLD_GREEN);
-        }
-        if (rt_write_uint(1, line_no) != 0) {
-            return -1;
-        }
-        if (grep_use_color(options)) {
-            tool_style_end(1, options->color_mode);
-        }
-        if (rt_write_char(1, separator) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
-static int print_match_line(const char *label,
-                            int show_label,
-                            unsigned long long line_no,
-                            int show_line_no,
-                            const char *pattern,
-                            const GrepOptions *options,
-                            const char *line) {
-    if (print_prefix(label, show_label, line_no, show_line_no, options, ':') != 0) {
-        return -1;
-    }
-    if (!grep_use_color(options) || options->invert_match) {
-        return rt_write_line(1, line);
-    }
-    return write_match_highlighted_line(pattern, options, line);
-}
-
-static int print_context_line(const char *label,
-                              int show_label,
-                              unsigned long long line_no,
-                              int show_line_no,
-                              const GrepOptions *options,
-                              const char *line) {
-    if (print_prefix(label, show_label, line_no, show_line_no, options, '-') != 0) {
-        return -1;
-    }
-    return rt_write_line(1, line);
-}
-
-static int print_match_fragment(const char *label,
-                                int show_label,
-                                unsigned long long line_no,
-                                int show_line_no,
-                                const GrepOptions *options,
-                                const char *line,
-                                size_t start,
-                                size_t end) {
-    if (print_prefix(label, show_label, line_no, show_line_no, options, ':') != 0) {
-        return -1;
-    }
-    if (end > start) {
-        if (write_highlighted_segment(options, line + start, end - start) != 0) {
-            return -1;
-        }
-    }
-    if (rt_write_char(1, '\n') != 0) {
-        return -1;
-    }
-    return 0;
-}
-
-static int emit_only_matches(const char *pattern,
-                             const GrepOptions *options,
-                             const char *label,
-                             int show_label,
-                             unsigned long long line_no,
-                             const char *line) {
-    size_t search_start = 0;
-    int printed = 0;
-
-    while (1) {
-        size_t start = 0;
-        size_t end = 0;
-
-        if (!find_next_match(options, pattern, line, search_start, &start, &end)) {
-            break;
-        }
-
-        if (start == end) {
-            if (!printed && print_match_fragment(label, show_label, line_no, options->show_line_no, options, line, start, end) != 0) {
-                return -1;
-            }
-            printed = 1;
-            if (line[start] == '\0') {
-                break;
-            }
-            search_start = start + 1;
-            continue;
-        }
-
-        if (print_match_fragment(label, show_label, line_no, options->show_line_no, options, line, start, end) != 0) {
-            return -1;
-        }
-        printed = 1;
-        search_start = end;
-    }
-
-    return 0;
-}
-
-static int maybe_print_group_separator(unsigned long long next_line_no,
-                                       int show_groups,
-                                       unsigned long long *last_printed_line_no,
-                                       int *printed_any_output) {
-    if (show_groups && *printed_any_output && *last_printed_line_no + 1 < next_line_no) {
-        if (rt_write_line(1, "--") != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static void remember_context_line(char lines[][GREP_LINE_CAPACITY],
-                                  unsigned long long line_numbers[],
-                                  size_t *count,
-                                  size_t capacity,
-                                  const char *line,
-                                  unsigned long long line_no) {
-    size_t i;
-
-    if (capacity == 0) {
-        return;
-    }
-
-    if (*count >= capacity) {
-        for (i = 1; i < *count; ++i) {
-            rt_copy_string(lines[i - 1], GREP_LINE_CAPACITY, lines[i]);
-            line_numbers[i - 1] = line_numbers[i];
-        }
-        *count = capacity - 1;
-    }
-
-    rt_copy_string(lines[*count], GREP_LINE_CAPACITY, line);
-    line_numbers[*count] = line_no;
-    *count += 1;
-}
-
-static int grep_handle_line(const char *pattern,
-                            const GrepOptions *options,
-                            const char *label,
-                            int show_label,
-                            char before_lines[][GREP_LINE_CAPACITY],
-                            unsigned long long before_line_numbers[],
-                            size_t *before_count,
-                            size_t before_capacity,
-                            unsigned long long line_no,
-                            const char *line,
-                            unsigned long long *match_count,
-                            int *matched,
-                            int *listed,
-                            unsigned long long *after_remaining,
-                            unsigned long long *last_printed_line_no,
-                            int *printed_any_output,
-                            int *matched_out) {
-    int line_matches;
-    size_t match_start = 0;
-    size_t match_end = 0;
-    int suppress_normal_output = options->count_only || options->quiet || options->list_files;
-    int show_groups = options->before_context > 0 || options->after_context > 0;
-
-    line_matches = find_next_match(options, pattern, line, 0, &match_start, &match_end);
-    if (options->invert_match) {
-        line_matches = !line_matches;
-    }
-
-    if (line_matches) {
-        size_t i;
-
-        *matched = 1;
-        *match_count += 1ULL;
-
-        if (options->quiet) {
-            if (matched_out != 0) {
-                *matched_out = *matched;
-            }
-            return 1;
-        }
-
-        if (options->list_files) {
-            if (!*listed) {
-                if (rt_write_line(1, label) != 0) {
-                    return -1;
-                }
-                *listed = 1;
-            }
-        } else if (!options->count_only) {
-            for (i = 0; i < *before_count; ++i) {
-                if (before_line_numbers[i] <= *last_printed_line_no) {
-                    continue;
-                }
-                if (maybe_print_group_separator(before_line_numbers[i], show_groups, last_printed_line_no, printed_any_output) != 0) {
-                    return -1;
-                }
-                if (print_context_line(label, show_label, before_line_numbers[i], options->show_line_no, options, before_lines[i]) != 0) {
-                    return -1;
-                }
-                *printed_any_output = 1;
-                *last_printed_line_no = before_line_numbers[i];
-            }
-
-            if (maybe_print_group_separator(line_no, show_groups, last_printed_line_no, printed_any_output) != 0) {
-                return -1;
-            }
-            if (options->only_matching && !options->invert_match) {
-                if (emit_only_matches(pattern, options, label, show_label, line_no, line) != 0) {
-                    return -1;
-                }
-            } else if (print_match_line(label, show_label, line_no, options->show_line_no, pattern, options, line) != 0) {
-                return -1;
-            }
-            *printed_any_output = 1;
-            *last_printed_line_no = line_no;
-        }
-
-        *after_remaining = options->after_context;
-    } else if (!suppress_normal_output && *after_remaining > 0) {
-        if (maybe_print_group_separator(line_no, show_groups, last_printed_line_no, printed_any_output) != 0) {
-            return -1;
-        }
-        if (print_context_line(label, show_label, line_no, options->show_line_no, options, line) != 0) {
-            return -1;
-        }
-        *printed_any_output = 1;
-        *last_printed_line_no = line_no;
-        *after_remaining -= 1;
-    }
-
-    remember_context_line(before_lines, before_line_numbers, before_count, before_capacity, line, line_no);
-    return 0;
-}
-
-static int grep_stream(int fd,
-                       const char *pattern,
-                       const GrepOptions *options,
-                       const char *label,
-                       int show_label,
-                       int *matched_out,
-                       unsigned long long *count_out) {
-    char chunk[16384];
-    char line[GREP_LINE_CAPACITY];
-    ToolOutputBuffer simple_output;
-    char (*before_lines)[GREP_LINE_CAPACITY] = 0;
-    unsigned long long before_line_numbers[GREP_CONTEXT_CAPACITY];
-    size_t line_len = 0;
-    size_t before_count = 0;
-    size_t before_capacity = 0;
-    unsigned long long line_no = 1;
-    unsigned long long match_count = 0;
-    unsigned long long after_remaining = 0;
-    unsigned long long last_printed_line_no = 0;
-    int matched = 0;
-    int listed = 0;
-    int printed_any_output = 0;
-    long bytes_read;
-
-    if (grep_can_use_simple_output(options, show_label)) {
-        tool_output_buffer_init(&simple_output, 1);
-        while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-            long i;
-
-            for (i = 0; i < bytes_read; ++i) {
-                char ch = chunk[i];
-
-                if (ch == '\n') {
-                    size_t start = 0U;
-                    size_t end = 0U;
-
-                    line[line_len] = '\0';
-                    if (find_next_match(options, pattern, line, 0U, &start, &end)) {
-                        matched = 1;
-                        if (tool_output_buffer_write_cstr(&simple_output, line) != 0 ||
-                            tool_output_buffer_write_char(&simple_output, '\n') != 0) {
-                            return -1;
-                        }
-                    }
-                    line_len = 0U;
-                } else if (line_len + 1U < sizeof(line)) {
-                    line[line_len++] = ch;
-                }
-            }
-        }
-        if (bytes_read < 0) return -1;
-        if (line_len > 0U) {
-            size_t start = 0U;
-            size_t end = 0U;
-
-            line[line_len] = '\0';
-            if (find_next_match(options, pattern, line, 0U, &start, &end)) {
-                matched = 1;
-                if (tool_output_buffer_write_cstr(&simple_output, line) != 0 ||
-                    tool_output_buffer_write_char(&simple_output, '\n') != 0) {
-                    return -1;
-                }
-            }
-        }
-        if (tool_output_buffer_flush(&simple_output) != 0) return -1;
-        if (matched_out != 0) *matched_out = matched;
-        return 0;
-    }
-
-    if (options->count_only || options->list_files || options->quiet) {
-        before_capacity = 0U;
-    } else if (options->before_context > GREP_CONTEXT_CAPACITY) {
-        before_capacity = GREP_CONTEXT_CAPACITY;
-    } else {
-        before_capacity = (size_t)options->before_context;
-    }
-    if (before_capacity != 0U) {
-        before_lines = (char (*)[GREP_LINE_CAPACITY])rt_malloc(before_capacity * GREP_LINE_CAPACITY);
-        if (before_lines == 0) return -1;
-    }
-
-    while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        long i;
-
-        for (i = 0; i < bytes_read; ++i) {
-            char ch = chunk[i];
-
-            if (ch == '\n') {
-                line[line_len] = '\0';
-                {
-                    int line_result = grep_handle_line(pattern,
-                                                       options,
-                                                       label,
-                                                       show_label,
-                                                       before_lines,
-                                                       before_line_numbers,
-                                                       &before_count,
-                                                       before_capacity,
-                                                       line_no,
-                                                       line,
-                                                       &match_count,
-                                                       &matched,
-                                                       &listed,
-                                                       &after_remaining,
-                                                       &last_printed_line_no,
-                                                       &printed_any_output,
-                                                       matched_out);
-                    if (line_result != 0) {
-                        rt_free(before_lines);
-                        return line_result > 0 ? 0 : -1;
-                    }
-                }
-
-                line_len = 0;
-                line_no += 1;
-            } else if (line_len + 1 < sizeof(line)) {
-                line[line_len++] = ch;
-            }
-        }
-    }
-
-    if (bytes_read < 0) {
-        rt_free(before_lines);
-        return -1;
-    }
-
-    if (line_len > 0) {
-        line[line_len] = '\0';
-        {
-            int line_result = grep_handle_line(pattern,
-                                               options,
-                                               label,
-                                               show_label,
-                                               before_lines,
-                                               before_line_numbers,
-                                               &before_count,
-                                               before_capacity,
-                                               line_no,
-                                               line,
-                                               &match_count,
-                                               &matched,
-                                               &listed,
-                                               &after_remaining,
-                                               &last_printed_line_no,
-                                               &printed_any_output,
-                                               matched_out);
-            if (line_result != 0) {
-                rt_free(before_lines);
-                return line_result > 0 ? 0 : -1;
-            }
-        }
-    }
-
-    if (options->count_only && !options->quiet && !options->list_files && count_out == 0) {
-        if (print_count(label, show_label, match_count) != 0) {
-            rt_free(before_lines);
-            return -1;
-        }
-    }
-
-    if (matched_out != 0) {
-        *matched_out = matched;
-    }
-    if (count_out != 0) *count_out = match_count;
-
-    rt_free(before_lines);
-    return 0;
-}
-
-static int grep_path(const char *path,
-                     const char *pattern,
-                     const GrepOptions *options,
-                     int show_label,
-                     int *matched_out) {
-    int is_directory = 0;
-
-    if (platform_path_is_directory(path, &is_directory) == 0 && is_directory) {
-        size_t count = 0;
-        size_t i;
-        PlatformDirEntry entries[GREP_ENTRY_CAPACITY];
-        int path_is_directory = 0;
-        int matched = 0;
-        int result = 0;
-
-        if (!options->recursive) {
-            rt_write_cstr(2, "grep: ");
-            rt_write_cstr(2, path);
-            rt_write_line(2, ": is a directory");
-            return -1;
-        }
-
-        if (platform_collect_entries(path, 1, entries, GREP_ENTRY_CAPACITY, &count, &path_is_directory) != 0 ||
-            !path_is_directory) {
-            return -1;
-        }
-
-        for (i = 0; i < count; ++i) {
-            char child_path[GREP_PATH_CAPACITY];
-            int child_matched = 0;
-
-            if (rt_strcmp(entries[i].name, ".") == 0 || rt_strcmp(entries[i].name, "..") == 0) {
-                continue;
-            }
-
-            if (tool_join_path(path, entries[i].name, child_path, sizeof(child_path)) != 0 ||
-                grep_path(child_path, pattern, options, 1, &child_matched) != 0) {
-                result = -1;
-                break;
-            }
-
-            if (child_matched) {
-                matched = 1;
-            }
-        }
-
-        platform_free_entries(entries, count);
-
-        if (matched_out != 0) {
-            *matched_out = matched;
-        }
-
-        return result;
-    }
-
-    {
-        int fd;
-        int should_close;
-        int matched = 0;
-
-        if (tool_open_input(path, &fd, &should_close) != 0) {
-            rt_write_cstr(2, "grep: cannot open ");
-            rt_write_line(2, path);
-            return -1;
-        }
-
-        if (grep_stream(fd, pattern, options, path, show_label || options->recursive, &matched, 0) != 0) {
-            tool_close_input(fd, should_close);
-            return -1;
-        }
-
-        tool_close_input(fd, should_close);
-
-        if (matched_out != 0) {
-            *matched_out = matched;
-        }
-    }
-
-    return 0;
-}
-
-static int grep_count_file_range(size_t start, size_t end, unsigned int worker_index, void *user_data) {
-    GrepCountBatch *batch = (GrepCountBatch *)user_data;
-    size_t index;
-
+static int count_range(size_t start, size_t end, unsigned int worker_index, void *user_data) {
+    GrepCountBatch *batch = user_data;
     (void)worker_index;
-    for (index = start; index < end; ++index) {
-        GrepCountResult *result = batch->results + index;
-        int fd;
-        int should_close;
-
-        if (tool_open_input(result->path, &fd, &should_close) != 0) {
-            result->error = 1;
-            continue;
-        }
-        if (grep_stream(fd, batch->pattern, batch->options, result->path, 1, &result->matched, &result->count) != 0) {
-            result->error = 2;
-        }
-        tool_close_input(fd, should_close);
+    for (size_t i = start; i < end; ++i) {
+        GrepCountResult *result = &batch->results[i];
+        result->error = grep_file(batch->paths[i], batch->options, 0, 1, &result->count);
     }
     return 0;
 }
 
-static int grep_count_files_parallel(const char *pattern, const GrepOptions *options, int file_count, char **paths) {
-    GrepCountResult *results = (GrepCountResult *)rt_malloc_array((size_t)file_count, sizeof(*results));
-    GrepCountBatch batch;
+static int count_files(const GrepOptions *options, GrepOutput *output, size_t count, char **paths) {
+    unsigned int workers = tool_worker_count_from_env("NEWOS_GREP_WORKERS", GREP_DEFAULT_MAX_WORKERS);
+    GrepCountBatch batch = {options, paths, 0};
     RtTaskPool pool;
-    int index;
-    int any_match = 0;
-    int exit_code = 0;
-    int dispatch_result;
-
-    if (results == 0) return -1;
-    rt_memset(results, 0, (size_t)file_count * sizeof(*results));
-    for (index = 0; index < file_count; ++index) results[index].path = paths[index];
-    batch.pattern = pattern;
-    batch.options = options;
-    batch.results = results;
-    rt_memset(&pool, 0, sizeof(pool));
-    if (rt_task_pool_init(&pool, tool_worker_count_from_env("NEWOS_GREP_WORKERS", GREP_DEFAULT_MAX_WORKERS)) != 0) {
-        rt_free(results);
-        return -1;
+    int status = 1;
+    if (workers == 1U) return GREP_SERIAL;
+    for (size_t i = 0; i < count; ++i) {
+        int directory;
+        if (rt_strcmp(paths[i], "-") == 0 ||
+            (platform_path_is_directory(paths[i], &directory) == 0 && directory)) return GREP_SERIAL;
     }
-    dispatch_result = rt_parallel_for(&pool, (size_t)file_count, 1U, grep_count_file_range, &batch);
+    batch.results = rt_malloc_array(count, sizeof(*batch.results));
+    if (!batch.results) return GREP_SERIAL;
+    if (workers > count) workers = (unsigned int)count;
+    if (rt_task_pool_init(&pool, workers) != 0) {
+        rt_free(batch.results);
+        return GREP_SERIAL;
+    }
+    int result = rt_parallel_for(&pool, count, 1U, count_range, &batch);
     rt_task_pool_destroy(&pool);
-    if (dispatch_result != 0) {
-        rt_free(results);
-        return -1;
+    if (result != 0) {
+        rt_free(batch.results);
+        tool_write_error("grep", "parallel count failed", 0);
+        return 2;
     }
-    for (index = 0; index < file_count; ++index) {
-        if (results[index].error == 1) {
-            rt_write_cstr(2, "grep: cannot open ");
-            rt_write_line(2, results[index].path);
-        } else if (results[index].error == 0 && print_count(results[index].path, 1, results[index].count) != 0) {
-            results[index].error = 2;
-        }
-        if (results[index].error != 0) {
-            rt_write_cstr(2, "grep: read error on ");
-            rt_write_line(2, results[index].path);
-            exit_code = 1;
-        } else if (results[index].matched) {
-            any_match = 1;
+    for (size_t i = 0; i < count; ++i) {
+        GrepCountResult item = batch.results[i];
+        if (item.error) {
+            report_error(item.error, paths[i]);
+            status = 2;
+        } else if (print_count(&output->buffer, paths[i], item.count) != 0) {
+            report_error(GREP_WRITE, 0);
+            status = GREP_WRITE;
+            break;
+        } else if (item.count && status == 1) {
+            status = 0;
         }
     }
-    rt_free(results);
-    return exit_code != 0 ? 1 : any_match ? 0 : 1;
+    rt_free(batch.results);
+    return status;
 }
 
-int main(int argc, char **argv) {
-    GrepOptions options;
+static int search(const GrepOptions *options, GrepOutput *output, int count, char **paths) {
+    int matched = 0, error = 0;
+    if (count > 1 && options->count_only && !options->recursive) {
+        int status = count_files(options, output, (size_t)count, paths);
+        if (status != GREP_SERIAL) return status;
+    }
+    for (int i = 0; i < count || i == 0; ++i) {
+        const char *path = count ? paths[i] : "-";
+        int result = grep_path(path, options, output, count > 1 || (count && options->recursive), &matched);
+        if (options->quiet && matched) return 0;
+        if (result) error = 1;
+        if (result == GREP_WRITE) return GREP_WRITE;
+    }
+    return error ? 2 : !matched;
+}
+
+static int run_grep(int argc, char **argv, GrepOptions *options) {
     ToolOptState s;
+    GrepOutput output;
+    int color_mode = TOOL_COLOR_AUTO;
     int r;
-    int file_count;
-    int i;
-    int exit_code = 0;
-    int any_match = 0;
-
-    rt_memset(&options, 0, sizeof(options));
-    options.color_mode = TOOL_COLOR_AUTO;
-
-    tool_opt_init(&s, argc, argv, tool_base_name(argv[0]),
-                  "[-EinvrcqloFw] [-A NUM] [-B NUM] [-C NUM] [--color[=WHEN]] PATTERN [file ...]");
+    tool_opt_init(&s, argc, argv, tool_base_name(argv[0]), GREP_USAGE);
     while ((r = tool_opt_next(&s)) == TOOL_OPT_FLAG) {
-        if (s.flag[0] == '-' && s.flag[1] == '-') {
-            if (rt_strcmp(s.flag, "--color") == 0 || rt_strcmp(s.flag, "--colour") == 0) {
-                options.color_mode = TOOL_COLOR_AUTO;
-                tool_set_global_color_mode(options.color_mode);
-                continue;
-            }
-            if (rt_strncmp(s.flag, "--color=", 8U) == 0 || rt_strncmp(s.flag, "--colour=", 9U) == 0) {
-                const char *value = (rt_strncmp(s.flag, "--color=", 8U) == 0) ? (s.flag + 8) : (s.flag + 9);
-                if (tool_parse_color_mode(value, &options.color_mode) != 0) {
-                    print_usage(argv[0]);
-                    return 1;
-                }
-                tool_set_global_color_mode(options.color_mode);
-                continue;
-            }
-            print_usage(argv[0]);
-            return 1;
-        }
-
-        /* Combined short-option cluster: walk each character in the flag body */
         const char *flag = s.flag + 1;
-
-        while (*flag != '\0') {
-            if (*flag == 'n') {
-                options.show_line_no = 1;
-            } else if (*flag == 'i') {
-                options.ignore_case = 1;
-            } else if (*flag == 'v') {
-                options.invert_match = 1;
-            } else if (*flag == 'r' || *flag == 'R') {
-                options.recursive = 1;
-            } else if (*flag == 'c') {
-                options.count_only = 1;
-            } else if (*flag == 'q') {
-                options.quiet = 1;
-            } else if (*flag == 'l') {
-                options.list_files = 1;
-            } else if (*flag == 'F') {
-                options.fixed_strings = 1;
-            } else if (*flag == 'E') {
-                options.fixed_strings = 0;
-                options.extended_regex = 1;
-            } else if (*flag == 'o') {
-                options.only_matching = 1;
-            } else if (*flag == 'w') {
-                options.whole_word = 1;
-            } else if (*flag == 'A' || *flag == 'B' || *flag == 'C') {
-                unsigned long long value = 0;
-                const char *value_text = flag + 1;
-
-                if (*value_text == '\0') {
-                    /* value is the next separate argument */
-                    if (s.argi >= argc || rt_parse_uint(argv[s.argi], &value) != 0) {
-                        print_usage(argv[0]);
-                        return 1;
+        if (*flag == '-') {
+            if (rt_strcmp(s.flag, "--color") == 0 || rt_strcmp(s.flag, "--colour") == 0) {
+                color_mode = TOOL_COLOR_AUTO;
+            } else if (rt_strncmp(s.flag, "--color=", 8U) == 0 || rt_strncmp(s.flag, "--colour=", 9U) == 0) {
+                const char *value = rt_strncmp(s.flag, "--color=", 8U) == 0 ? s.flag + 8 : s.flag + 9;
+                if (tool_parse_color_mode(value, &color_mode) != 0) goto usage;
+            } else goto usage;
+            tool_set_global_color_mode(color_mode);
+            continue;
+        }
+        while (*flag) {
+            char option = *flag++;
+            switch (option) {
+                case 'n': options->show_line_no = 1; break;
+                case 'i': options->ignore_case = 1; break;
+                case 'v': options->invert_match = 1; break;
+                case 'r': case 'R': options->recursive = 1; break;
+                case 'c': options->count_only = 1; break;
+                case 'q': options->quiet = 1; break;
+                case 'l': options->list_files = 1; break;
+                case 'F': options->fixed_strings = 1; break;
+                case 'E': options->fixed_strings = 0; options->extended_regex = 1; break;
+                case 'o': options->only_matching = 1; break;
+                case 'w': options->whole_word = 1; break;
+                case 'e': case 'A': case 'B': case 'C': {
+                    const char *value = flag;
+                    unsigned long long number;
+                    if (*flag) flag += rt_strlen(flag);
+                    else {
+                        if (tool_opt_require_value(&s) != 0) return 2;
+                        value = s.value;
                     }
-                    s.argi += 1;
-                } else if (rt_parse_uint(value_text, &value) != 0) {
-                    print_usage(argv[0]);
-                    return 1;
+                    if (option == 'e') {
+                        if (add_patterns(options, value) != 0) return 2;
+                    } else {
+                        if (tool_parse_uint_arg(value, &number, "grep", "context") != 0) return 2;
+                        if (option != 'A') options->before_context = number;
+                        if (option != 'B') options->after_context = number;
+                    }
+                    break;
                 }
-
-                if (*flag == 'A') {
-                    options.after_context = value;
-                } else if (*flag == 'B') {
-                    options.before_context = value;
-                } else {
-                    options.before_context = value;
-                    options.after_context = value;
-                }
-                break;
-            } else {
-                print_usage(argv[0]);
-                return 1;
+                default: goto usage;
             }
-            flag += 1;
         }
     }
     if (r == TOOL_OPT_HELP) {
-        print_usage(argv[0]);
+        tool_write_usage(argv[0], GREP_USAGE);
         return 0;
     }
-
-    if (argc <= s.argi) {
-        print_usage(argv[0]);
-        return 1;
+    if (!options->patterns.count) {
+        if (s.argi == argc) goto usage;
+        if (add_patterns(options, argv[s.argi++]) != 0) return 2;
     }
-
-    if (options.quiet) {
-        options.count_only = 0;
-        options.list_files = 0;
+    if (prepare_patterns(options) != 0) return 2;
+    if (options->quiet) options->list_files = 0;
+    if (options->quiet || options->list_files) options->count_only = 0;
+    if (options->count_only || options->list_files || options->quiet) {
+        options->before_context = options->after_context = 0ULL;
+        options->only_matching = 0;
+    } else {
+        options->color = tool_should_use_color_fd(1, color_mode);
     }
-
-    file_count = argc - s.argi - 1;
-    if (file_count <= 0) {
-        int matched = 0;
-        return grep_stream(0, argv[s.argi], &options, "", 0, &matched, 0) == 0 ? (matched ? 0 : 1) : 1;
+    tool_output_buffer_init(&output.buffer, 1);
+    output.printed_group = 0;
+    r = search(options, &output, argc - s.argi, argv + s.argi);
+    if (r == GREP_WRITE) return 2;
+    if (tool_output_buffer_flush(&output.buffer) != 0) {
+        report_error(GREP_WRITE, 0);
+        return 2;
     }
+    return r;
+usage:
+    tool_write_usage(argv[0], GREP_USAGE);
+    return 2;
+}
 
-    if (file_count > 1 && options.count_only && !options.quiet && !options.list_files && !options.recursive) {
-        int eligible = 1;
-
-        for (i = s.argi + 1; i < argc; ++i) {
-            int is_directory = 0;
-            if (rt_strcmp(argv[i], "-") == 0 ||
-                (platform_path_is_directory(argv[i], &is_directory) == 0 && is_directory)) {
-                eligible = 0;
-                break;
-            }
-        }
-        if (eligible) {
-            int result = grep_count_files_parallel(argv[s.argi], &options, file_count, argv + s.argi + 1);
-            if (result >= 0) return result;
-        }
+int main(int argc, char **argv) {
+    GrepOptions options = {0};
+    tool_array_init(&options.patterns, sizeof(GrepPattern));
+    int status = run_grep(argc, argv, &options);
+    for (size_t i = 0; i < options.patterns.count; ++i) {
+        GrepPattern *pattern = tool_array_get(&options.patterns, i);
+        tool_byte_buffer_free(&pattern->text);
+        tool_byte_buffer_free(&pattern->normalized);
     }
-
-    for (i = s.argi + 1; i < argc; ++i) {
-        int matched = 0;
-
-        if (grep_path(argv[i], argv[s.argi], &options, file_count > 1, &matched) != 0) {
-            rt_write_cstr(2, "grep: read error on ");
-            rt_write_line(2, argv[i]);
-            exit_code = 1;
-        } else if (matched) {
-            any_match = 1;
-        }
-    }
-
-    if (exit_code != 0) {
-        return exit_code;
-    }
-
-    return any_match ? 0 : 1;
+    tool_array_free(&options.patterns);
+    return status;
 }

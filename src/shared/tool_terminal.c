@@ -15,23 +15,25 @@ static int env_value_is_nonzero(const char *value) {
     return value != 0 && value[0] != '\0' && !(value[0] == '0' && value[1] == '\0');
 }
 
-static int tool_write_style_code(int fd, int style) {
-    volatile int selected = style;
-    if (selected == TOOL_STYLE_BOLD) return rt_write_cstr(fd, "1") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_RED) return rt_write_cstr(fd, "31") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_GREEN) return rt_write_cstr(fd, "32") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_YELLOW) return rt_write_cstr(fd, "33") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BLUE) return rt_write_cstr(fd, "34") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_MAGENTA) return rt_write_cstr(fd, "35") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_CYAN) return rt_write_cstr(fd, "36") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_RED) return rt_write_cstr(fd, "1;31") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_GREEN) return rt_write_cstr(fd, "1;32") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_YELLOW) return rt_write_cstr(fd, "1;33") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_BLUE) return rt_write_cstr(fd, "1;34") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_MAGENTA) return rt_write_cstr(fd, "1;35") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_CYAN) return rt_write_cstr(fd, "1;36") == 0 ? 1 : -1;
-    if (selected == TOOL_STYLE_BOLD_WHITE) return rt_write_cstr(fd, "1;97") == 0 ? 1 : -1;
-    return 0;
+const char *tool_style_sequence(int style) {
+    static const char sequences[][8] = {
+        [TOOL_STYLE_PLAIN] = "\033[0m",
+        [TOOL_STYLE_BOLD] = "\033[1m",
+        [TOOL_STYLE_RED] = "\033[31m",
+        [TOOL_STYLE_GREEN] = "\033[32m",
+        [TOOL_STYLE_YELLOW] = "\033[33m",
+        [TOOL_STYLE_BLUE] = "\033[34m",
+        [TOOL_STYLE_MAGENTA] = "\033[35m",
+        [TOOL_STYLE_CYAN] = "\033[36m",
+        [TOOL_STYLE_BOLD_RED] = "\033[1;31m",
+        [TOOL_STYLE_BOLD_GREEN] = "\033[1;32m",
+        [TOOL_STYLE_BOLD_YELLOW] = "\033[1;33m",
+        [TOOL_STYLE_BOLD_BLUE] = "\033[1;34m",
+        [TOOL_STYLE_BOLD_MAGENTA] = "\033[1;35m",
+        [TOOL_STYLE_BOLD_CYAN] = "\033[1;36m",
+        [TOOL_STYLE_BOLD_WHITE] = "\033[1;97m"
+    };
+    return (unsigned int)style < sizeof(sequences) / sizeof(sequences[0]) ? sequences[style] : "";
 }
 
 int tool_parse_color_mode(const char *text, int *mode_out) {
@@ -100,24 +102,14 @@ int tool_should_use_color_fd(int fd, int mode) {
 }
 
 void tool_style_begin(int fd, int mode, int style) {
-    int wrote_code;
-
-    if (!tool_should_use_color_fd(fd, mode) || style == TOOL_STYLE_PLAIN) {
-        return;
-    }
-
-    if (rt_write_cstr(fd, "\033[") != 0) {
-        return;
-    }
-    wrote_code = tool_write_style_code(fd, style);
-    if (wrote_code == 1) {
-        rt_write_char(fd, 'm');
+    if (tool_should_use_color_fd(fd, mode) && style != TOOL_STYLE_PLAIN) {
+        rt_write_cstr(fd, tool_style_sequence(style));
     }
 }
 
 void tool_style_end(int fd, int mode) {
     if (tool_should_use_color_fd(fd, mode)) {
-        rt_write_cstr(fd, "\033[0m");
+        rt_write_cstr(fd, tool_style_sequence(TOOL_STYLE_PLAIN));
     }
 }
 

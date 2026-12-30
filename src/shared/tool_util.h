@@ -149,6 +149,7 @@ int tool_parse_color_mode(const char *text, int *mode_out);
 void tool_set_global_color_mode(int mode);
 int tool_get_global_color_mode(void);
 int tool_should_use_color_fd(int fd, int mode);
+const char *tool_style_sequence(int style);
 void tool_style_begin(int fd, int mode, int style);
 void tool_style_end(int fd, int mode);
 void tool_write_styled(int fd, int mode, int style, const char *text);
@@ -326,10 +327,13 @@ typedef struct {
     size_t length;
     int literal;
     int simple_dot;
+    int ignore_case;
 } ToolRegexPattern;
 
 /* The pattern bytes must remain unchanged for the lifetime of the prepared search. */
 int tool_regex_prepare(ToolRegexPattern *prepared, const char *pattern);
+/* Keep normalized storage alive for the prepared BRE. */
+int tool_regex_prepare_ex(ToolRegexPattern *prepared, const char *pattern, int ignore_case, int extended, ToolByteBuffer *normalized);
 /* Returns 1 for a match, 0 for no match, or -1 on error or work limit exhaustion. */
 int tool_regex_search_prepared(const ToolRegexPattern *prepared, const char *text, size_t search_start, size_t *start_out, size_t *end_out);
 int tool_regex_search(const char *pattern, const char *text, int ignore_case, size_t search_start, size_t *start_out, size_t *end_out);
