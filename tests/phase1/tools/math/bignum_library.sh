@@ -256,6 +256,34 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    bn_from_string(&a, "-123456789123456789");
+    if (bn_scale(&a, 12, &a) != 0 || bn_to_string(&a, buffer, sizeof(buffer)) != 0 ||
+        rt_strcmp(buffer, "-123456789123456789000000000000") != 0 ||
+        bn_scale(&a, -13, &a) != 0 || bn_to_string(&a, buffer, sizeof(buffer)) != 0 ||
+        rt_strcmp(buffer, "-12345678912345678") != 0) {
+        rt_write_line(2, "FAIL: in-place decimal shifts across digit boundaries");
+        return 1;
+    }
+
+    bn_from_int(&a, -17);
+    bn_from_int(&b, -5);
+    if (bn_divide(&a, &b, &result, &remainder) != 0 ||
+        bn_to_string(&result, buffer, sizeof(buffer)) != 0 || rt_strcmp(buffer, "3") != 0 ||
+        bn_to_string(&remainder, buffer, sizeof(buffer)) != 0 || rt_strcmp(buffer, "-2") != 0) {
+        rt_write_line(2, "FAIL: signed one-digit division");
+        return 1;
+    }
+
+    bn_from_uint(&a, 1);
+    bn_from_uint(&b, 2);
+    if (bn_shift_left_digits(&a, BN_MAX_DIGITS - 1U, &a) != 0 ||
+        bn_multiply(&a, &b, &a) != 0 || a.length != BN_MAX_DIGITS ||
+        a.digits[BN_MAX_DIGITS - 1U] != 2U || a.digits[0] != 0U ||
+        bn_multiply(&a, &a, &result) == 0) {
+        rt_write_line(2, "FAIL: exact capacity product or overflow detection");
+        return 1;
+    }
+
     bn_from_string(&a, "42");
     bn_negate(&a);
     if (!a.is_negative) {

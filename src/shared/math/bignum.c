@@ -6,6 +6,13 @@ void bn_zero(Bignum *bn) {
     bn->is_negative = 0;
 }
 
+static void bn_copy(Bignum *dest, const Bignum *src) {
+    if (dest == src) return;
+    dest->length = src->length;
+    dest->is_negative = src->is_negative;
+    memcpy(dest->digits, src->digits, src->length * sizeof(*src->digits));
+}
+
 void bn_from_uint(Bignum *bn, unsigned long long value) {
     bn_zero(bn);
     if (value == 0) {
@@ -129,12 +136,10 @@ int bn_to_string(const Bignum *bn, char *buffer, size_t buffer_size) {
                 return -1;
             }
             for (int j = BN_DIGIT_DECIMALS - 1; j >= 0; j--) {
-                unsigned int divisor = 1;
-                for (int k = 0; k < j; k++) {
-                    divisor *= 10;
-                }
-                buffer[pos++] = '0' + (char)((digit / divisor) % 10);
+                buffer[pos + j] = (char)('0' + digit % 10U);
+                digit /= 10U;
             }
+            pos += BN_DIGIT_DECIMALS;
         }
     }
     
@@ -166,7 +171,7 @@ void bn_abs(Bignum *bn) {
 }
 
 void bn_abs_copy(const Bignum *bn, Bignum *result) {
-    *result = *bn;
+    bn_copy(result, bn);
     result->is_negative = 0;
 }
 
@@ -266,8 +271,7 @@ int bn_to_ll(const Bignum *bn, long long *value_out) {
         return -1;
     }
 
-    magnitude = *bn;
-    magnitude.is_negative = 0;
+    bn_abs_copy(bn, &magnitude);
     if (bn_to_ull(&magnitude, &value) != 0) {
         return -1;
     }
@@ -382,7 +386,8 @@ int bn_add(const Bignum *a, const Bignum *b, Bignum *result) {
 }
 
 int bn_subtract(const Bignum *a, const Bignum *b, Bignum *result) {
-    Bignum b_neg = *b;
+    Bignum b_neg;
+    bn_copy(&b_neg, b);
     bn_negate(&b_neg);
     return bn_add(a, &b_neg, result);
 }
@@ -423,14 +428,11 @@ int bn_shift_left_digits(const Bignum *bn, unsigned int positions, Bignum *resul
         return 0;
     }
     
-    if (bn->length + positions > BN_MAX_DIGITS) {
+    if (positions > BN_MAX_DIGITS - bn->length) {
         return -1;
     }
-    
-    bn_zero(result);
-    for (unsigned int i = 0; i < bn->length; i++) {
-        result->digits[i + positions] = bn->digits[i];
-    }
+    memmove(result->digits + positions, bn->digits, bn->length * sizeof(*bn->digits));
+    memset(result->digits, 0, positions * sizeof(*bn->digits));
     result->length = bn->length + positions;
     result->is_negative = bn->is_negative;
     
@@ -439,68 +441,39 @@ int bn_shift_left_digits(const Bignum *bn, unsigned int positions, Bignum *resul
 
 int bn_multiply(const Bignum *a, const Bignum *b, Bignum *result) {
     Bignum out;
-    Bignum left = *a;
-    Bignum right = *b;
     unsigned int result_length;
-    
-    if (bn_is_zero(&left) || bn_is_zero(&right)) {
+
+    if (bn_is_zero(a) || bn_is_zero(b)) {
         bn_zero(result);
         return 0;
     }
 
-    if (left.length + right.length > BN_MAX_DIGITS) {
-        return -1;
-    }
-
-    bn_zero(&out);
-    result_length = left.length + right.length;
-    for (unsigned int i = 0; i < result_length; ++i) {
-        out.digits[i] = 0U;
-    }
+    result_length = a->length + b->length;
+    if (result_length > BN_MAX_DIGITS + 1U) return -1;
+    if (result_length > BN_MAX_DIGITS) result_length = BN_MAX_DIGITS;
+    memset(out.digits, 0, result_length * sizeof(*out.digits));
     out.length = result_length;
 
-    for (unsigned int i = 0; i < left.length; ++i) {
+    for (unsigned int i = 0; i < a->length; ++i) {
         unsigned long long carry = 0ULL;
 
-        for (unsigned int j = 0; j < right.length; ++j) {
+        for (unsigned int j = 0; j < b->length; ++j) {
             unsigned int index = i + j;
-            unsigned long long product = (unsigned long long)left.digits[i] * (unsigned long long)right.digits[j] + (unsigned long long)out.digits[index] + carry;
+            unsigned long long product = (unsigned long long)a->digits[i] * b->digits[j] + out.digits[index] + carry;
 
             out.digits[index] = (unsigned int)(product % BN_DIGIT_BASE);
             carry = product / BN_DIGIT_BASE;
         }
         if (carry != 0ULL) {
-            unsigned int index = i + right.length;
-            unsigned long long sum;
-
-            if (index >= BN_MAX_DIGITS) {
-                return -1;
-            }
-            sum = (unsigned long long)out.digits[index] + carry;
-            out.digits[index] = (unsigned int)(sum % BN_DIGIT_BASE);
-            carry = sum / BN_DIGIT_BASE;
-            while (carry != 0ULL) {
-                index += 1U;
-                if (index >= BN_MAX_DIGITS) {
-                    return -1;
-                }
-                sum = (unsigned long long)out.digits[index] + carry;
-                out.digits[index] = (unsigned int)(sum % BN_DIGIT_BASE);
-                carry = sum / BN_DIGIT_BASE;
-                if (index + 1U > out.length) out.length = index + 1U;
-            }
+            unsigned int index = i + b->length;
+            if (index >= BN_MAX_DIGITS) return -1;
+            out.digits[index] = (unsigned int)carry;
         }
     }
 
-    out.is_negative = (left.is_negative != right.is_negative);
+    out.is_negative = (a->is_negative != b->is_negative);
     bn_normalize(&out);
-    if (out.length > BN_MAX_DIGITS) {
-        return -1;
-    }
-    for (unsigned int i = out.length; i < result_length && i < BN_MAX_DIGITS; ++i) {
-        out.digits[i] = 0U;
-    }
-    *result = out;
+    bn_copy(result, &out);
     return 0;
 }
 
@@ -510,27 +483,14 @@ int bn_divide_digit(const Bignum *bn, unsigned int digit,
         return -1;
     }
     
-    bn_zero(quotient);
-    
     unsigned long long rem = 0;
     for (unsigned int i = bn->length; i > 0; i--) {
         rem = rem * BN_DIGIT_BASE + bn->digits[i - 1];
-        unsigned long long q = rem / digit;
-        rem = rem % digit;
-        
-        if (q > 0 || quotient->length > 0) {
-            quotient->digits[quotient->length++] = (unsigned int)q;
-        }
+        quotient->digits[i - 1U] = (unsigned int)(rem / digit);
+        rem %= digit;
     }
     
-    if (quotient->length > 0) {
-        for (unsigned int i = 0; i < quotient->length / 2; i++) {
-            unsigned int temp = quotient->digits[i];
-            quotient->digits[i] = quotient->digits[quotient->length - 1 - i];
-            quotient->digits[quotient->length - 1 - i] = temp;
-        }
-    }
-    
+    quotient->length = bn->length;
     quotient->is_negative = bn->is_negative;
     bn_normalize(quotient);
     
@@ -553,10 +513,20 @@ int bn_divide(const Bignum *dividend, const Bignum *divisor,
         return 0;
     }
     
+    if (divisor->length == 1U) {
+        unsigned int rem;
+        int negative = dividend->is_negative;
+        int quotient_negative = negative != divisor->is_negative;
+        if (bn_divide_digit(dividend, divisor->digits[0], quotient, &rem) != 0) return -1;
+        quotient->is_negative = quotient_negative && !bn_is_zero(quotient);
+        bn_from_uint(remainder, rem);
+        remainder->is_negative = negative && rem != 0U;
+        return 0;
+    }
     int cmp = bn_compare_abs(dividend, divisor);
     if (cmp < 0) {
         bn_zero(quotient);
-        *remainder = *dividend;
+        bn_copy(remainder, dividend);
         return 0;
     }
     
@@ -567,21 +537,17 @@ int bn_divide(const Bignum *dividend, const Bignum *divisor,
         return 0;
     }
     
-    Bignum current_dividend = *dividend;
-    current_dividend.is_negative = 0;
-    
-    Bignum div = *divisor;
-    div.is_negative = 0;
+    Bignum current_dividend, div;
+    bn_abs_copy(dividend, &current_dividend);
+    bn_abs_copy(divisor, &div);
     
     bn_zero(quotient);
     bn_zero(remainder);
     
     for (int i = (int)current_dividend.length - 1; i >= 0; i--) {
-        Bignum temp_remainder;
-        if (bn_shift_left_digits(remainder, 1, &temp_remainder) != 0) {
+        if (bn_shift_left_digits(remainder, 1, remainder) != 0) {
             return -1;
         }
-        *remainder = temp_remainder;
         
         if (remainder->length == 0) {
             remainder->length = 1;
@@ -601,7 +567,8 @@ int bn_divide(const Bignum *dividend, const Bignum *divisor,
                 int cmp;
 
                 if (bn_multiply_digit(&div, mid, &product) != 0) {
-                    return -1;
+                    high = mid - 1U;
+                    continue;
                 }
 
                 cmp = bn_compare_abs(&product, remainder);
@@ -629,21 +596,12 @@ int bn_divide(const Bignum *dividend, const Bignum *divisor,
             if (bn_subtract_unsigned(remainder, &product, &sub_result) != 0) {
                 return -1;
             }
-            *remainder = sub_result;
+            bn_copy(remainder, &sub_result);
         }
         
-        if (bn_shift_left_digits(quotient, 1, &temp_remainder) != 0) {
-            return -1;
-        }
-        *quotient = temp_remainder;
-        
-        if (quotient->length == 0) {
-            quotient->length = 1;
-        }
-        quotient->digits[0] = count;
-        bn_normalize(quotient);
+        quotient->digits[i] = count;
     }
-    
+    quotient->length = current_dividend.length;
     quotient->is_negative = (dividend->is_negative != divisor->is_negative);
     remainder->is_negative = dividend->is_negative;
     
@@ -665,26 +623,23 @@ int bn_power(const Bignum *base, unsigned long long exponent, Bignum *result) {
         return 0;
     }
     
-    Bignum current_power = *base;
+    Bignum current_power;
+    bn_copy(&current_power, base);
     bn_from_uint(result, 1);
     
     while (exponent > 0) {
         if (exponent & 1) {
-            Bignum temp;
-            if (bn_multiply(result, &current_power, &temp) != 0) {
+            if (bn_multiply(result, &current_power, result) != 0) {
                 return -1;
             }
-            *result = temp;
         }
         
         exponent >>= 1;
         
         if (exponent > 0) {
-            Bignum temp;
-            if (bn_multiply(&current_power, &current_power, &temp) != 0) {
+            if (bn_multiply(&current_power, &current_power, &current_power) != 0) {
                 return -1;
             }
-            current_power = temp;
         }
     }
     
@@ -692,34 +647,23 @@ int bn_power(const Bignum *base, unsigned long long exponent, Bignum *result) {
 }
 
 int bn_scale(const Bignum *bn, int scale_power_of_10, Bignum *result) {
-    if (scale_power_of_10 == 0) {
-        *result = *bn;
-        return 0;
-    }
-    
+    unsigned int places = scale_power_of_10 < 0 ? 0U - (unsigned int)scale_power_of_10 : (unsigned int)scale_power_of_10;
+    unsigned int groups = places / BN_DIGIT_DECIMALS;
+    unsigned int factor = 1U;
+    for (unsigned int i = 0; i < places % BN_DIGIT_DECIMALS; ++i) factor *= 10U;
+
     if (scale_power_of_10 < 0) {
-        int abs_scale = -scale_power_of_10;
-        Bignum divisor;
-        Bignum ten;
-        bn_from_uint(&ten, 10);
-        
-        if (bn_power(&ten, (unsigned long long)abs_scale, &divisor) != 0) {
-            return -1;
+        if (groups >= bn->length) {
+            bn_zero(result);
+            return 0;
         }
-        
-        Bignum remainder;
-        return bn_divide(bn, &divisor, result, &remainder);
-    } else {
-        Bignum multiplier;
-        Bignum ten;
-        bn_from_uint(&ten, 10);
-        
-        if (bn_power(&ten, (unsigned long long)scale_power_of_10, &multiplier) != 0) {
-            return -1;
-        }
-        
-        return bn_multiply(bn, &multiplier, result);
+        result->length = bn->length - groups;
+        result->is_negative = bn->is_negative;
+        memmove(result->digits, bn->digits + groups, result->length * sizeof(*bn->digits));
+        return factor == 1U ? 0 : bn_divide_digit(result, factor, result, 0);
     }
+    if (bn_shift_left_digits(bn, groups, result) != 0) return -1;
+    return factor == 1U ? 0 : bn_multiply_digit(result, factor, result);
 }
 
 int bn_sqrt_floor(const Bignum *bn, Bignum *result) {
@@ -765,7 +709,7 @@ int bn_sqrt_floor(const Bignum *bn, Bignum *result) {
         if (bn_compare(&next, &guess) >= 0) {
             break;
         }
-        guess = next;
+        bn_copy(&guess, &next);
     }
 
     for (;;) {
@@ -778,7 +722,7 @@ int bn_sqrt_floor(const Bignum *bn, Bignum *result) {
         if (bn_subtract(&guess, &one, &next_guess) != 0) {
             return -1;
         }
-        guess = next_guess;
+        bn_copy(&guess, &next_guess);
     }
 
     for (;;) {
@@ -794,10 +738,10 @@ int bn_sqrt_floor(const Bignum *bn, Bignum *result) {
         if (bn_compare(&square, bn) > 0) {
             break;
         }
-        guess = next_guess;
+        bn_copy(&guess, &next_guess);
     }
 
-    *result = guess;
+    bn_copy(result, &guess);
     bn_normalize(result);
     return 0;
 }
@@ -816,11 +760,11 @@ int bn_gcd(const Bignum *a, const Bignum *b, Bignum *result) {
             return -1;
         }
         bn_abs(&remainder);
-        left = right;
-        right = remainder;
+        bn_copy(&left, &right);
+        bn_copy(&right, &remainder);
     }
 
-    *result = left;
+    bn_copy(result, &left);
     return 0;
 }
 
@@ -857,12 +801,9 @@ int bn_factorial(unsigned int value, Bignum *result) {
     bn_from_uint(result, 1U);
     i = 2U;
     while (i <= value) {
-        Bignum product;
-
-        if (bn_multiply_digit(result, i, &product) != 0) {
+        if (bn_multiply_digit(result, i, result) != 0) {
             return -1;
         }
-        *result = product;
         if (i == value) {
             break;
         }

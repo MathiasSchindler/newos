@@ -7,7 +7,7 @@ bc - line-oriented calculator with decimal arithmetic and variables
 ## SYNOPSIS
 
 ```
-bc [-l] [--json] [expression]
+bc [-l] [--json] [--] [expression]
 ```
 
 ## DESCRIPTION
@@ -20,7 +20,33 @@ conversion, and simple control flow.
 
 Input is line-oriented. Separate expressions with newlines or semicolons; each
 non-assignment result is written on its own line. In stdin mode, `#`, `//`,
-and `/* ... */` comments are ignored.
+and `/* ... */` comments are ignored. The calculator reads the program through
+EOF before evaluating it. Program storage grows with the input.
+
+## DECIMAL ARITHMETIC
+
+`scale` sets the number of fractional decimal places for division and negative
+powers. Results are truncated toward zero, not rounded. For example, `1.9/2`
+is `0` at the default scale, and `scale=3; -1/8` prints `-0.125`. Decimal
+output includes a leading zero when needed and preserves trailing zeros.
+
+- Addition and subtraction keep the larger operand scale. Multiplication uses
+  the smaller of the sum of operand scales and the largest of `scale` and
+  the two operand scales.
+- `a % b` is `a - q*b`, with `q` the quotient truncated at the current scale.
+  The remainder keeps the larger of `scale(a)` and `scale + scale(b)`.
+- Positive powers truncate only after exponentiation. `sqrt(x)` uses the
+  larger of `scale` and `scale(x)`.
+- `length(x)` counts digits of the stored decimal magnitude, including
+  trailing fractional zeros but not the sign, decimal point or leading zeros.
+- `^` and assignment associate right to left. Assignment binds more tightly
+  than comparisons, so use `x=(a<b)` to store a comparison result.
+
+For nondecimal input, use uppercase digits `A` through `F`. A single digit
+retains its value regardless of `ibase`, so `ibase=A` restores decimal input.
+Fractional input keeps as many decimal places as there were fractional input
+digits. Fractional output uses enough digits in `obase` to represent that
+precision, truncating if the conversion is inexact.
 
 ## CURRENT CAPABILITIES
 
@@ -54,12 +80,21 @@ and `/* ... */` comments are ignored.
   constants `pi` and `e` to 72 fractional digits, and makes the traditional
   math-library names convenient to use
 - `--json` writes each printed result as a newline-delimited JSON event
+- `--` ends option parsing, for example `bc -l -- '-pi'`. Negative numeric
+  literals and negated parenthesized expressions do not require `--`.
 
 ## LIMITATIONS
 
-- arithmetic is backed by the shared signed big-number primitives in `src/shared/bignum.{c,h}`, so integer precision is large but still bounded by the fixed-capacity implementation (73728 decimal digits by default)
-- decimal precision is controlled by `scale` and currently capped at 256 fractional digits
-- math-library functions are implemented with decimal series and range reduction, so very large trigonometric arguments may be slower or less reduced than small and moderate arguments
+- The shared arithmetic in `src/shared/math/bignum.{c,h}` supports up to
+  73,728 decimal digits by default. Intermediate results, including exact
+  powers before truncation, must also fit.
+- `scale` and the fractional part of a literal are limited to 256 decimal
+  places. Derived results such as remainders can have more fractional places.
+- Math-library functions use finite decimal series and range reduction.
+  Angles too large for the available reduction precision are rejected.
+- The parser limits nesting to 128 levels, identifiers to 31 bytes, and the
+  variable table to 128 entries including predefined variables. Each loop
+  may execute its body at most 10,000 times.
 - Bessel function order is currently limited to -64 through 64
 - no `define`, `auto`, arrays, or string values
 

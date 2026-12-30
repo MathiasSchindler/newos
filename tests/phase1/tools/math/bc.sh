@@ -113,3 +113,63 @@ if "${TEST_BIN_DIR}/bc" 'while(1){}' > "$WORK_DIR/loop.out" 2> "$WORK_DIR/loop.e
     fail "bc did not reject a runaway loop"
 fi
 assert_file_contains "$WORK_DIR/loop.err" 'loop iteration limit exceeded' "bc did not report the loop guard"
+
+bc_bin="$TEST_BIN_DIR/bc"
+assert_text_equals "$("$bc_bin" '-.125')" '-0.125' "bc treated a negative literal as an option"
+"$bc_bin" '1.9/2; 1.2^3; length(12.340); length(.00120); length(0.000); sqrt(2.25); scale(sqrt(0.00))
+scale=3; -1/8; -.050; 1.234^3; 0.002^-2; 1.0^100000; -1.000%7; scale(1%3.0); 1%0.003' > "$WORK_DIR/decimal.out"
+cat > "$WORK_DIR/decimal.expected" <<'EOF'
+0
+1.7
+5
+3
+3
+1.50
+2
+-0.125
+-0.050
+1.879
+250000.000
+1.000
+-0.006
+4
+0.000001
+EOF
+assert_files_equal "$WORK_DIR/decimal.expected" "$WORK_DIR/decimal.out" "bc decimal sign, scale, or truncation changed"
+
+"$bc_bin" 'ibase=2;1101.11;ibase=A;obase=16;255.50;-.125;obase=2;0.25' > "$WORK_DIR/bases.out"
+printf '13.75\nFF.80\n-0.200\n0.0100000\n' > "$WORK_DIR/bases.expected"
+assert_files_equal "$WORK_DIR/bases.expected" "$WORK_DIR/bases.out" "bc lost fractional digits when converting bases"
+"$bc_bin" 'obase=2;2^80000' > "$WORK_DIR/binary.out"
+printf '1%080000d\n' 0 > "$WORK_DIR/binary.expected"
+assert_files_equal "$WORK_DIR/binary.expected" "$WORK_DIR/binary.out" "bc truncated output longer than its decimal capacity"
+
+"$bc_bin" 'n=999999999999999; n+(n=2); last; n
+for(i=0;i<3;i=i+1) if(i==1) continue; i
+while(0) if(1) 7; 5
+i=0; while(i<10000) i=i+1; i
+x=3<5; x; 2^3^2' > "$WORK_DIR/control.out"
+printf '1000000000000001\n1000000000000001\n2\n3\n5\n10000\n1\n3\n512\n' > "$WORK_DIR/control.expected"
+assert_files_equal "$WORK_DIR/control.expected" "$WORK_DIR/control.out" "bc lost variable values, loop position, or precedence"
+
+"$bc_bin" -l 'scale=10; s(1000); c(-1000); e(100)' > "$WORK_DIR/math.out"
+printf '0.8268795405\n0.5623790762\n26881171418161354484126255515800135873611118.7737419224\n' > "$WORK_DIR/math.expected"
+assert_files_equal "$WORK_DIR/math.expected" "$WORK_DIR/math.out" "bc failed range reduction or exponential precision"
+
+printf '/*%020000d*/\nscale=2; -1/4\n' 0 | "$bc_bin" --json > "$WORK_DIR/large-json.out"
+assert_file_contains "$WORK_DIR/large-json.out" '"text":"-0.25","scale":2,"obase":10' "bc long input or JSON scale regressed"
+for invalid in '1.2.3' '3 4' '1/0' '2^1.2' 'j(-9223372036854775808,1)' 'j(1.5,1)'; do
+    if "$bc_bin" "$invalid" > /dev/null 2> "$WORK_DIR/error"; then
+        fail "bc accepted invalid expression: $invalid"
+    fi
+    assert_file_contains "$WORK_DIR/error" '^bc:' "bc failed without a diagnostic"
+done
+if printf '0.%0257d\n' 1 | "$bc_bin" > /dev/null 2> "$WORK_DIR/error"; then
+    fail "bc silently mis-scaled an over-precision literal"
+fi
+for mode in '' '--json'; do
+    if "$bc_bin" $mode '1+2' 1< /dev/null 2> "$WORK_DIR/error"; then
+        fail "bc ignored an output failure"
+    fi
+    assert_file_contains "$WORK_DIR/error" 'failed to write output' "bc did not diagnose a failed write"
+done

@@ -3,23 +3,28 @@
 #include "tool_util.h"
 #include "math/bignum.h"
 
-#define BC_INPUT_CAPACITY 16384
 #define BC_MAX_SCALE 256
 #define BC_MAX_VARS 128
 #define BC_NAME_CAPACITY 32
-#define BC_OUTPUT_CAPACITY (BN_MAX_DECIMAL_DIGITS + BC_MAX_SCALE + 16)
-#define BC_NUMERIC_TEXT_CAPACITY (BC_INPUT_CAPACITY + 1)
 #define BC_MAX_PARSE_DEPTH 128
 #define BC_MAX_LOOP_ITERATIONS 10000ULL
 
+/* One base-10^9 digit fits inline. Larger magnitudes are immutable for the
+   duration of an expression; variables own their saved digits separately. */
 typedef struct {
-    Bignum mantissa;
+    union {
+        unsigned int digit;
+        const unsigned int *digits;
+    };
+    unsigned int length : 31;
+    unsigned int negative : 1;
     int scale;
 } BcValue;
 
 typedef struct {
     char name[BC_NAME_CAPACITY];
     BcValue value;
+    ToolByteBuffer storage;
 } BcVar;
 
 typedef struct {
@@ -28,6 +33,9 @@ typedef struct {
     int scale_setting;
     int ibase_setting;
     int obase_setting;
+    RtArena temporaries;
+    ToolByteBuffer text;
+    ToolOutputBuffer output;
 } BcEnv;
 
 typedef enum {
@@ -74,7 +82,8 @@ typedef enum {
 
 typedef struct {
     BcTokenType type;
-    BcValue number;
+    size_t start;
+    size_t length;
     char text[BC_NAME_CAPACITY];
 } BcToken;
 
@@ -91,25 +100,10 @@ typedef struct {
     unsigned int loop_depth;
 } BcParser;
 
-static BcValue bc_make_value_bn(const Bignum *mantissa, int scale) {
-    BcValue value;
-
-    if (scale < 0) {
-        scale = 0;
-    }
-    if (scale > BC_MAX_SCALE) {
-        scale = BC_MAX_SCALE;
-    }
-
-    value.mantissa = *mantissa;
-    value.scale = scale;
-    return value;
-}
-
-static BcValue bc_make_int(long long value) {
-    BcValue result;
-    bn_from_int(&result.mantissa, value);
-    result.scale = 0;
+static BcValue bc_make_int(unsigned int value) {
+    BcValue result = {0};
+    result.digit = value;
+    result.length = value != 0U;
     return result;
 }
 
@@ -118,6 +112,40 @@ static void bc_set_error(BcParser *parser, const char *message) {
         parser->error = 1;
         parser->message = message;
     }
+}
+
+static BcValue bc_error(BcParser *parser, const char *message) {
+    bc_set_error(parser, message);
+    return bc_make_int(0);
+}
+
+static BcValue bc_make_value_bn(BcParser *parser, const Bignum *bn, int scale) {
+    BcValue value = bc_make_int(0);
+    if (bn->length > 1U) {
+        size_t size = bn->length * sizeof(*bn->digits);
+        unsigned int *digits = rt_arena_alloc(&parser->env->temporaries, size);
+        if (!digits) return bc_error(parser, "out of memory");
+        memcpy(digits, bn->digits, size);
+        value.digits = digits;
+    } else if (bn->length) {
+        value.digit = bn->digits[0];
+    }
+    value.length = bn->length;
+    value.negative = bn->is_negative && bn->length;
+    value.scale = scale;
+    return value;
+}
+
+static void bc_unpack(BcValue value, Bignum *bn) {
+    bn->length = value.length;
+    bn->is_negative = value.negative;
+    if (value.length > 1U) memcpy(bn->digits, value.digits, value.length * sizeof(*bn->digits));
+    else if (value.length) bn->digits[0] = value.digit;
+}
+
+static BcValue bc_negate(BcValue value) {
+    if (value.length) value.negative = !value.negative;
+    return value;
 }
 
 static int bc_enter_nesting(BcParser *parser) {
@@ -136,48 +164,20 @@ static void bc_leave_nesting(BcParser *parser) {
 }
 
 static int bc_value_truth(BcValue value) {
-    return !bn_is_zero(&value.mantissa);
+    return value.length != 0U;
 }
 
 static BcValue bc_rescale(BcParser *parser, BcValue value, int target_scale) {
-    int delta;
     Bignum result;
-
-    if (parser->error) {
-        return bc_make_int(0);
-    }
-
-    if (target_scale < 0) {
-        target_scale = 0;
-    }
-    if (target_scale > BC_MAX_SCALE) {
-        target_scale = BC_MAX_SCALE;
-    }
-
-    if (value.scale == target_scale) {
-        return value;
-    }
-
-    if (bn_is_zero(&value.mantissa)) {
+    if (value.scale == target_scale || !value.length) {
         value.scale = target_scale;
         return value;
     }
-
-    delta = target_scale - value.scale;
-    
-    if (delta > 0) {
-        if (bn_scale(&value.mantissa, delta, &result) != 0) {
-            bc_set_error(parser, "numeric overflow");
-            return bc_make_int(0);
-        }
-    } else {
-        if (bn_scale(&value.mantissa, delta, &result) != 0) {
-            bc_set_error(parser, "numeric overflow");
-            return bc_make_int(0);
-        }
+    bc_unpack(value, &result);
+    if (bn_scale(&result, target_scale - value.scale, &result) != 0) {
+        return bc_error(parser, "numeric overflow");
     }
-    
-    return bc_make_value_bn(&result, target_scale);
+    return bc_make_value_bn(parser, &result, target_scale);
 }
 
 static int bc_get_scale_setting(BcEnv *env) {
@@ -188,48 +188,27 @@ static int bc_get_ibase_setting(BcEnv *env) {
     return env->ibase_setting;
 }
 
-static int bc_get_obase_setting(BcEnv *env) {
-    return env->obase_setting;
-}
-
 static BcValue bc_add_values(BcParser *parser, BcValue left, BcValue right) {
     int scale = left.scale > right.scale ? left.scale : right.scale;
-    BcValue a = bc_rescale(parser, left, scale);
-    BcValue b = bc_rescale(parser, right, scale);
-    Bignum result;
-
-    if (parser->error) {
-        return bc_make_int(0);
-    }
-    if (bn_add(&a.mantissa, &b.mantissa, &result) != 0) {
-        bc_set_error(parser, "numeric overflow");
-        return bc_make_int(0);
-    }
-    return bc_make_value_bn(&result, scale);
+    Bignum a, b, result;
+    bc_unpack(bc_rescale(parser, left, scale), &a);
+    bc_unpack(bc_rescale(parser, right, scale), &b);
+    if (bn_add(&a, &b, &result) != 0) return bc_error(parser, "numeric overflow");
+    return bc_make_value_bn(parser, &result, scale);
 }
 
 static BcValue bc_sub_values(BcParser *parser, BcValue left, BcValue right) {
-    int scale = left.scale > right.scale ? left.scale : right.scale;
-    BcValue a = bc_rescale(parser, left, scale);
-    BcValue b = bc_rescale(parser, right, scale);
-    Bignum result;
-
-    if (parser->error) {
-        return bc_make_int(0);
-    }
-    if (bn_subtract(&a.mantissa, &b.mantissa, &result) != 0) {
-        bc_set_error(parser, "numeric overflow");
-        return bc_make_int(0);
-    }
-    return bc_make_value_bn(&result, scale);
+    return bc_add_values(parser, left, bc_negate(right));
 }
 
 static BcValue bc_mul_values(BcParser *parser, BcValue left, BcValue right) {
-    Bignum result;
+    Bignum a, b, result;
     int scale = left.scale + right.scale;
     int target_scale = bc_get_scale_setting(parser->env);
 
-    if (bn_multiply(&left.mantissa, &right.mantissa, &result) != 0) {
+    bc_unpack(left, &a);
+    bc_unpack(right, &b);
+    if (bn_multiply(&a, &b, &result) != 0) {
         bc_set_error(parser, "numeric overflow");
         return bc_make_int(0);
     }
@@ -240,116 +219,59 @@ static BcValue bc_mul_values(BcParser *parser, BcValue left, BcValue right) {
     if (right.scale > target_scale) {
         target_scale = right.scale;
     }
-    if (target_scale > BC_MAX_SCALE) {
-        target_scale = BC_MAX_SCALE;
-    }
-
     if (scale > target_scale) {
-        Bignum scaled;
-        if (bn_scale(&result, -(scale - target_scale), &scaled) != 0) {
+        if (bn_scale(&result, -(scale - target_scale), &result) != 0) {
             bc_set_error(parser, "numeric overflow");
             return bc_make_int(0);
         }
-        result = scaled;
         scale = target_scale;
     }
 
-    return bc_make_value_bn(&result, scale);
+    return bc_make_value_bn(parser, &result, scale);
 }
 
-static BcValue bc_div_values_with_scale(BcParser *parser, BcValue left, BcValue right, int requested_scale) {
-    int scale;
-    Bignum numerator;
-    Bignum result;
-    Bignum remainder;
+static BcValue bc_divmod(BcParser *parser, BcValue left, BcValue right, int scale, int modulo) {
+    Bignum a, b, quotient, remainder;
+    int shift = scale + right.scale - left.scale;
+    if (!right.length) return bc_error(parser, "division by zero");
+    bc_unpack(left, &a);
+    bc_unpack(right, &b);
+    /* Align at max(scale(a), scale(b) + scale) to preserve the remainder. */
+    if ((shift > 0 && bn_scale(&a, shift, &a) != 0) ||
+        (shift < 0 && bn_scale(&b, -shift, &b) != 0)) {
+        return bc_error(parser, "numeric overflow");
+    }
+    if (bn_divide(&a, &b, &quotient, &remainder) != 0) return bc_error(parser, "division error");
+    if (!modulo) return bc_make_value_bn(parser, &quotient, scale);
+    int remainder_scale = shift > 0 ? scale + right.scale : left.scale;
+    if (remainder_scale > BN_MAX_DECIMAL_DIGITS) return bc_error(parser, "numeric overflow");
+    return bc_make_value_bn(parser, &remainder, remainder_scale);
+}
 
-    if (bn_is_zero(&right.mantissa)) {
-        bc_set_error(parser, "division by zero");
-        return bc_make_int(0);
-    }
-
-    scale = requested_scale;
-    if (scale < 0) {
-        scale = bc_get_scale_setting(parser->env);
-    }
-    if (left.scale > scale) {
-        scale = left.scale;
-    }
-    if (right.scale > scale) {
-        scale = right.scale;
-    }
-    if (scale > BC_MAX_SCALE) {
-        scale = BC_MAX_SCALE;
-    }
-
-    numerator = left.mantissa;
-    if (scale + right.scale >= left.scale) {
-        int shift = scale + right.scale - left.scale;
-        Bignum shifted;
-        if (bn_scale(&numerator, shift, &shifted) != 0) {
-            bc_set_error(parser, "numeric overflow");
-            return bc_make_int(0);
-        }
-        numerator = shifted;
-    } else {
-        bc_set_error(parser, "division scale error");
-        return bc_make_int(0);
-    }
-
-    if (bn_divide(&numerator, &right.mantissa, &result, &remainder) != 0) {
-        bc_set_error(parser, "division error");
-        return bc_make_int(0);
-    }
-    
-    return bc_make_value_bn(&result, scale);
+static BcValue bc_div_values_with_scale(BcParser *parser, BcValue left, BcValue right, int scale) {
+    return bc_divmod(parser, left, right, scale, 0);
 }
 
 static BcValue bc_div_values(BcParser *parser, BcValue left, BcValue right) {
-    return bc_div_values_with_scale(parser, left, right, -1);
+    return bc_divmod(parser, left, right, parser->env->scale_setting, 0);
 }
 
 static BcValue bc_mod_values(BcParser *parser, BcValue left, BcValue right) {
-    int scale = left.scale > right.scale ? left.scale : right.scale;
-    BcValue a = bc_rescale(parser, left, scale);
-    BcValue b = bc_rescale(parser, right, scale);
-    Bignum remainder;
-
-    if (parser->error) {
-        return bc_make_int(0);
-    }
-    if (bn_is_zero(&b.mantissa)) {
-        bc_set_error(parser, "division by zero");
-        return bc_make_int(0);
-    }
-
-    if (bn_mod(&a.mantissa, &b.mantissa, &remainder) != 0) {
-        bc_set_error(parser, "modulo error");
-        return bc_make_int(0);
-    }
-
-    return bc_make_value_bn(&remainder, scale);
+    return bc_divmod(parser, left, right, parser->env->scale_setting, 1);
 }
 
 static int bc_compare_values(BcParser *parser, BcValue left, BcValue right) {
     int scale = left.scale > right.scale ? left.scale : right.scale;
-    BcValue a = bc_rescale(parser, left, scale);
-    BcValue b = bc_rescale(parser, right, scale);
-
-    if (parser->error) {
-        return 0;
-    }
-    
-    return bn_compare(&a.mantissa, &b.mantissa);
+    Bignum a, b;
+    bc_unpack(bc_rescale(parser, left, scale), &a);
+    bc_unpack(bc_rescale(parser, right, scale), &b);
+    return bn_compare(&a, &b);
 }
 
 static int bc_value_to_integer(BcParser *parser, BcValue value, long long *out) {
-    BcValue integer_value = bc_rescale(parser, value, 0);
-
-    if (parser->error) {
-        return -1;
-    }
-
-    if (bn_to_ll(&integer_value.mantissa, out) != 0) {
+    Bignum integer;
+    bc_unpack(bc_rescale(parser, value, 0), &integer);
+    if (parser->error || bn_to_ll(&integer, out) != 0) {
         bc_set_error(parser, "conversion error");
         return -1;
     }
@@ -358,87 +280,48 @@ static int bc_value_to_integer(BcParser *parser, BcValue value, long long *out) 
 }
 
 static int bc_value_to_exact_integer(BcParser *parser, BcValue value, Bignum *out) {
-    Bignum integer_part;
-
-    if (value.scale > 0) {
-        Bignum scaled_back;
-
-        if (bn_scale(&value.mantissa, -value.scale, &integer_part) != 0) {
-            bc_set_error(parser, "integer conversion error");
-            return -1;
-        }
-        if (bn_scale(&integer_part, value.scale, &scaled_back) != 0) {
-            bc_set_error(parser, "integer conversion error");
-            return -1;
-        }
-        if (bn_compare(&value.mantissa, &scaled_back) != 0) {
-            bc_set_error(parser, "non-integer argument");
-            return -1;
-        }
-    } else {
-        integer_part = value.mantissa;
+    BcValue integer = bc_rescale(parser, value, 0);
+    if (value.scale && bc_compare_values(parser, value, integer) != 0) {
+        bc_set_error(parser, "non-integer argument");
     }
-
-    *out = integer_part;
+    if (parser->error) return -1;
+    bc_unpack(integer, out);
     return 0;
 }
 
 static BcValue bc_pow_values(BcParser *parser, BcValue base, BcValue exponent) {
-    long long exp = 0;
-    unsigned long long power;
-    BcValue result = bc_make_int(1);
-    BcValue factor = base;
-    int negative = 0;
-    Bignum exp_int;
-
-    if (exponent.scale > 0) {
-        exp_int = exponent.mantissa;
-        if (bn_scale(&exp_int, -exponent.scale, &exp_int) != 0) {
-            bc_set_error(parser, "exponent scale error");
-            return bc_make_int(0);
-        }
-        
-        Bignum original_exp = exponent.mantissa;
-        Bignum scaled_back;
-        if (bn_scale(&exp_int, exponent.scale, &scaled_back) != 0) {
-            bc_set_error(parser, "exponent verification error");
-            return bc_make_int(0);
-        }
-        
-        if (bn_compare(&original_exp, &scaled_back) != 0) {
-            bc_set_error(parser, "non-integer exponent");
-            return bc_make_int(0);
-        }
+    Bignum integer, factor, result;
+    long long exp;
+    int target = parser->env->scale_setting;
+    if (bc_value_to_exact_integer(parser, exponent, &integer) != 0) return bc_make_int(0);
+    if (bn_to_ll(&integer, &exp) != 0) return bc_error(parser, "exponent out of range");
+    if (!exp) return bc_make_int(1);
+    if (!base.length) {
+        if (exp < 0) return bc_error(parser, "division by zero");
+        return bc_rescale(parser, base, target);
     }
-    
-    if (bc_value_to_integer(parser, exponent, &exp) != 0) {
-        return bc_make_int(0);
+    unsigned long long power = exp < 0 ? 0ULL - (unsigned long long)exp : (unsigned long long)exp;
+    bc_unpack(base, &factor);
+    if (base.scale > target) target = base.scale;
+    if (!base.scale) {
+        target = 0;
+    } else if (power <= (unsigned int)target / (unsigned int)base.scale) {
+        target = (int)power * base.scale;
     }
-    if (parser->error) {
-        return bc_make_int(0);
+    /* Trailing decimal zeros affect output scale, not the power's magnitude. */
+    while (base.scale && factor.digits[0] % 10U == 0U) {
+        if (bn_divide_digit(&factor, 10U, &factor, 0) != 0) return bc_error(parser, "numeric overflow");
+        --base.scale;
     }
-
-    if (exp < 0) {
-        negative = 1;
-        power = (unsigned long long)(-(exp + 1)) + 1ULL;
-    } else {
-        power = (unsigned long long)exp;
+    if (base.scale && power > BN_MAX_DECIMAL_DIGITS / (unsigned int)base.scale) {
+        return bc_error(parser, "numeric overflow");
     }
-
-    while (power > 0 && !parser->error) {
-        if ((power & 1ULL) != 0ULL) {
-            result = bc_mul_values(parser, result, factor);
-        }
-        power >>= 1U;
-        if (power != 0) {
-            factor = bc_mul_values(parser, factor, factor);
-        }
-    }
-
-    if (negative && !parser->error) {
-        result = bc_div_values(parser, bc_make_int(1), result);
-    }
-    return result;
+    int scale = (int)(power * (unsigned int)base.scale);
+    if (bn_power(&factor, power, &result) != 0) return bc_error(parser, "numeric overflow");
+    /* Truncate once, after exponentiation, never between squarings. */
+    BcValue exact = bc_make_value_bn(parser, &result, scale);
+    if (exp < 0) return bc_div_values(parser, bc_make_int(1), exact);
+    return bc_rescale(parser, exact, target);
 }
 
 static BcValue bc_sqrt_value_with_scale(BcParser *parser, BcValue value, int requested_scale) {
@@ -447,32 +330,19 @@ static BcValue bc_sqrt_value_with_scale(BcParser *parser, BcValue value, int req
     Bignum scaled_value;
     Bignum root;
 
-    if (value.mantissa.is_negative) {
+    if (value.negative) {
         bc_set_error(parser, "square root of negative value");
         return bc_make_int(0);
     }
 
-    if (bn_is_zero(&value.mantissa)) {
-        return bc_make_int(0);
-    }
-
     target_scale = requested_scale;
-    if (target_scale < 0) {
-        target_scale = bc_get_scale_setting(parser->env);
-    }
-    if ((value.scale + 1) / 2 > target_scale) {
-        target_scale = (value.scale + 1) / 2;
-    }
-    if (target_scale > BC_MAX_SCALE) {
-        target_scale = BC_MAX_SCALE;
-    }
+    if (target_scale < 0) target_scale = bc_get_scale_setting(parser->env);
+    if (value.scale > target_scale) target_scale = value.scale;
 
     exponent = (target_scale * 2) - value.scale;
-    if (exponent < 0) {
-        exponent = 0;
-    }
 
-    if (bn_scale(&value.mantissa, exponent, &scaled_value) != 0) {
+    bc_unpack(value, &scaled_value);
+    if (bn_scale(&scaled_value, exponent, &scaled_value) != 0) {
         bc_set_error(parser, "numeric overflow");
         return bc_make_int(0);
     }
@@ -481,7 +351,7 @@ static BcValue bc_sqrt_value_with_scale(BcParser *parser, BcValue value, int req
         return bc_make_int(0);
     }
 
-    return bc_make_value_bn(&root, target_scale);
+    return bc_make_value_bn(parser, &root, target_scale);
 }
 
 static BcValue bc_sqrt_value(BcParser *parser, BcValue value) {
@@ -489,24 +359,12 @@ static BcValue bc_sqrt_value(BcParser *parser, BcValue value) {
 }
 
 static BcValue bc_length_value(BcValue value) {
-    Bignum integer_part;
+    Bignum mantissa;
     size_t digits;
-
-    if (value.scale > 0) {
-        if (bn_scale(&value.mantissa, -value.scale, &integer_part) != 0) {
-            return bc_make_int(1);
-        }
-    } else {
-        integer_part = value.mantissa;
-    }
-
-    bn_abs(&integer_part);
-
-    if (bn_decimal_digit_count(&integer_part, &digits) != 0 || digits > 9223372036854775807ULL) {
-        return bc_make_int(1);
-    }
-
-    return bc_make_int((long long)digits);
+    if (!value.length && value.scale) return bc_make_int((unsigned int)value.scale);
+    bc_unpack(value, &mantissa);
+    bn_decimal_digit_count(&mantissa, &digits);
+    return bc_make_int((unsigned int)digits);
 }
 
 static BcValue bc_scale_value(BcValue value) {
@@ -515,68 +373,24 @@ static BcValue bc_scale_value(BcValue value) {
 
 static int bc_math_work_scale(BcParser *parser, BcValue value) {
     int scale = bc_get_scale_setting(parser->env);
-
-    if (value.scale > scale) {
-        scale = value.scale;
-    }
-    scale += 12;
-    if (scale > BC_MAX_SCALE) {
-        scale = BC_MAX_SCALE;
-    }
-    return scale;
+    if (value.scale > scale && value.scale <= BC_MAX_SCALE) scale = value.scale;
+    return scale + 12;
 }
 
-static int bc_decimal_constant(BcParser *parser, const char *text, BcValue *out) {
-    char digits[BC_MAX_SCALE + 32];
-    size_t used = 0;
-    int scale = 0;
-    int saw_dot = 0;
-    int negative = 0;
-    size_t i = 0;
+static const char BC_PI[] =
+    "3141592653589793238462643383279502884197169399375105820974944592307816406"
+    "28620899862803482534211706798214808651328230664709384460955058223172535940812848"
+    "11174502841027019385211055596446229489549303819644288109756659334461284756482337"
+    "86783165271201909145648566923460348610454326648213393607260249141273724587006606";
 
-    if (text[0] == '-') {
-        negative = 1;
-        i = 1;
-    }
-    for (; text[i] != '\0'; ++i) {
-        if (text[i] == '.') {
-            saw_dot = 1;
-            continue;
-        }
-        if (text[i] < '0' || text[i] > '9' || used + 1U >= sizeof(digits)) {
-            bc_set_error(parser, "invalid math constant");
-            return -1;
-        }
-        digits[used++] = text[i];
-        if (saw_dot) {
-            scale += 1;
-        }
-    }
-    digits[used] = '\0';
-    if (bn_from_string(&out->mantissa, digits) != 0) {
-        bc_set_error(parser, "invalid math constant");
-        return -1;
-    }
-    out->mantissa.is_negative = negative;
-    out->scale = scale;
-    return 0;
-}
-
-static BcValue bc_math_pi(BcParser *parser) {
-    BcValue value = bc_make_int(0);
-    (void)bc_decimal_constant(parser, "3.141592653589793238462643383279502884197169399375105820974944592307816406", &value);
-    return value;
-}
-
-static BcValue bc_math_rescale(BcParser *parser, BcValue value, int target_scale) {
-    if (target_scale > BC_MAX_SCALE) {
-        target_scale = BC_MAX_SCALE;
-    }
-    return bc_rescale(parser, value, target_scale);
+static BcValue bc_constant(BcParser *parser, const char *digits) {
+    Bignum bn;
+    if (bn_from_string(&bn, digits) != 0) return bc_error(parser, "invalid math constant");
+    return bc_make_value_bn(parser, &bn, (int)rt_strlen(digits) - 1);
 }
 
 static BcValue bc_math_abs(BcValue value) {
-    bn_abs(&value.mantissa);
+    value.negative = 0;
     return value;
 }
 
@@ -593,7 +407,7 @@ static BcValue bc_math_gcd(BcParser *parser, BcValue left, BcValue right) {
         bc_set_error(parser, "gcd error");
         return bc_make_int(0);
     }
-    return bc_make_value_bn(&result, 0);
+    return bc_make_value_bn(parser, &result, 0);
 }
 
 static BcValue bc_math_lcm(BcParser *parser, BcValue left, BcValue right) {
@@ -609,7 +423,7 @@ static BcValue bc_math_lcm(BcParser *parser, BcValue left, BcValue right) {
         bc_set_error(parser, "lcm error");
         return bc_make_int(0);
     }
-    return bc_make_value_bn(&result, 0);
+    return bc_make_value_bn(parser, &result, 0);
 }
 
 static BcValue bc_math_factorial(BcParser *parser, BcValue value) {
@@ -632,13 +446,13 @@ static BcValue bc_math_factorial(BcParser *parser, BcValue value) {
         bc_set_error(parser, "numeric overflow");
         return bc_make_int(0);
     }
-    return bc_make_value_bn(&result, 0);
+    return bc_make_value_bn(parser, &result, 0);
 }
 
 static BcValue bc_math_exp(BcParser *parser, BcValue value) {
     int target_scale = bc_get_scale_setting(parser->env);
     int work_scale = bc_math_work_scale(parser, value);
-    int negative = value.mantissa.is_negative;
+    int negative = value.negative;
     int halvings = 0;
     BcValue one = bc_make_int(1);
     BcValue two = bc_make_int(2);
@@ -647,34 +461,39 @@ static BcValue bc_math_exp(BcParser *parser, BcValue value) {
     BcValue term;
     int n;
 
-    y.mantissa.is_negative = 0;
-    while (bc_compare_values(parser, y, one) > 0 && !parser->error && halvings < 16) {
+    y.negative = 0;
+    /* Squaring amplifies absolute error by the size of the result. */
+    long long whole;
+    if (bc_value_to_integer(parser, y, &whole) != 0) return bc_make_int(0);
+    if (negative && whole > 3LL * (target_scale + 1)) return bc_rescale(parser, bc_make_int(0), target_scale);
+    if (whole > 2LL * BN_MAX_DECIMAL_DIGITS) return bc_error(parser, "exponential argument out of range");
+    if (!negative) work_scale += (int)(whole * 435 / 1000) + 1;
+    while (bc_compare_values(parser, y, one) > 0 && !parser->error) {
         y = bc_div_values_with_scale(parser, y, two, work_scale);
         halvings += 1;
     }
 
     sum = bc_make_int(1);
     term = bc_make_int(1);
-    for (n = 1; n <= 160 && !parser->error; ++n) {
+    for (n = 1; n <= work_scale + 32 && !parser->error; ++n) {
         BcValue divisor = bc_make_int(n);
         term = bc_mul_values(parser, term, y);
         term = bc_div_values_with_scale(parser, term, divisor, work_scale);
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
+        if (!term.length) {
             break;
         }
         sum = bc_add_values(parser, sum, term);
     }
 
+    if (n > work_scale + 32) return bc_error(parser, "exponential series did not converge");
     while (halvings > 0 && !parser->error) {
         sum = bc_mul_values(parser, sum, sum);
-        sum = bc_math_rescale(parser, sum, work_scale);
         halvings -= 1;
     }
     if (negative && !parser->error) {
         sum = bc_div_values_with_scale(parser, one, sum, work_scale);
     }
-    return bc_math_rescale(parser, sum, target_scale);
+    return bc_rescale(parser, sum, target_scale);
 }
 
 static BcValue bc_math_log(BcParser *parser, BcValue value) {
@@ -694,14 +513,14 @@ static BcValue bc_math_log(BcParser *parser, BcValue value) {
     int multiplier = 1;
     int n;
 
-    if (value.mantissa.is_negative || bn_is_zero(&value.mantissa)) {
+    if (value.negative || !value.length) {
         bc_set_error(parser, "logarithm of non-positive value");
         return bc_make_int(0);
     }
 
     lower = bc_div_values_with_scale(parser, three, bc_make_int(4), work_scale);
     upper = bc_div_values_with_scale(parser, three, two, work_scale);
-    while (!parser->error && multiplier < 256 &&
+    while (!parser->error && multiplier < 1048576 &&
            (bc_compare_values(parser, value, lower) < 0 || bc_compare_values(parser, value, upper) > 0)) {
         value = bc_sqrt_value_with_scale(parser, value, work_scale);
         multiplier *= 2;
@@ -711,16 +530,14 @@ static BcValue bc_math_log(BcParser *parser, BcValue value) {
     denominator = bc_add_values(parser, value, one);
     y = bc_div_values_with_scale(parser, numerator, denominator, work_scale);
     y_squared = bc_mul_values(parser, y, y);
-    y_squared = bc_math_rescale(parser, y_squared, work_scale);
     term = y;
     sum = y;
 
-    for (n = 3; n <= 399 && !parser->error; n += 2) {
+    for (n = 3; n <= 2 * work_scale + 1 && !parser->error; n += 2) {
         BcValue divisor = bc_make_int(n);
         BcValue addend;
         term = bc_mul_values(parser, term, y_squared);
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
+        if (!term.length) {
             break;
         }
         addend = bc_div_values_with_scale(parser, term, divisor, work_scale);
@@ -731,79 +548,59 @@ static BcValue bc_math_log(BcParser *parser, BcValue value) {
     if (multiplier != 1) {
         sum = bc_mul_values(parser, sum, bc_make_int(multiplier));
     }
-    return bc_math_rescale(parser, sum, target_scale);
+    return bc_rescale(parser, sum, target_scale);
 }
 
 static BcValue bc_math_reduce_angle(BcParser *parser, BcValue value, int work_scale) {
-    BcValue pi = bc_math_rescale(parser, bc_math_pi(parser), work_scale);
+    BcValue pi = bc_constant(parser, BC_PI);
     BcValue two_pi = bc_mul_values(parser, pi, bc_make_int(2));
-    int count = 0;
-
-    while (bc_compare_values(parser, value, pi) > 0 && !parser->error && count < 128) {
+    if (value.length * BN_DIGIT_DECIMALS > (unsigned int)(value.scale + pi.scale - parser->env->scale_setting - 8)) {
+        return bc_error(parser, "angle too large for requested precision");
+    }
+    value = bc_divmod(parser, value, two_pi, 0, 1);
+    if (bc_compare_values(parser, value, pi) > 0) {
         value = bc_sub_values(parser, value, two_pi);
-        count += 1;
-    }
-    count = 0;
-    pi.mantissa.is_negative = 1;
-    while (bc_compare_values(parser, value, pi) < 0 && !parser->error && count < 128) {
+    } else if (bc_compare_values(parser, value, bc_negate(pi)) < 0) {
         value = bc_add_values(parser, value, two_pi);
-        count += 1;
     }
-    return bc_math_rescale(parser, value, work_scale);
+    return bc_rescale(parser, value, work_scale);
 }
 
-static BcValue bc_math_sin(BcParser *parser, BcValue value) {
+static BcValue bc_math_trig(BcParser *parser, BcValue value, int cosine) {
     int target_scale = bc_get_scale_setting(parser->env);
-    int work_scale = bc_math_work_scale(parser, value);
+    int work_scale = target_scale + 8;
     BcValue x = bc_math_reduce_angle(parser, value, work_scale);
+    BcValue half_pi = bc_div_values_with_scale(parser, bc_constant(parser, BC_PI), bc_make_int(2), work_scale);
+    int negative = !cosine && x.negative;
+    x = bc_math_abs(x);
+    /* Evaluate near extrema using the complementary angle. */
+    if (bc_compare_values(parser, x, half_pi) > 0) {
+        x = bc_sub_values(parser, bc_add_values(parser, half_pi, half_pi), x);
+        if (cosine) negative = 1;
+    }
+    if (bc_compare_values(parser, bc_add_values(parser, x, x), half_pi) > 0) {
+        x = bc_sub_values(parser, half_pi, x);
+        cosine = !cosine;
+    }
     BcValue x_squared = bc_mul_values(parser, x, x);
-    BcValue term = x;
-    BcValue sum = x;
+    BcValue term = cosine ? bc_make_int(1) : x;
+    BcValue sum = term;
     int n;
 
-    x_squared = bc_math_rescale(parser, x_squared, work_scale);
-    for (n = 3; n <= 159 && !parser->error; n += 2) {
-        BcValue divisor = bc_make_int((long long)(n - 1) * (long long)n);
+    for (n = cosine ? 2 : 3; n <= 256 && !parser->error; n += 2) {
+        BcValue divisor = bc_make_int((unsigned int)((n - 1) * n));
         term = bc_mul_values(parser, term, x_squared);
-        term = bc_div_values_with_scale(parser, term, divisor, work_scale);
-        term.mantissa.is_negative = !term.mantissa.is_negative;
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
-            break;
-        }
+        term = bc_negate(bc_div_values_with_scale(parser, term, divisor, work_scale));
+        if (!term.length) break;
         sum = bc_add_values(parser, sum, term);
     }
-    return bc_math_rescale(parser, sum, target_scale);
-}
-
-static BcValue bc_math_cos(BcParser *parser, BcValue value) {
-    int target_scale = bc_get_scale_setting(parser->env);
-    int work_scale = bc_math_work_scale(parser, value);
-    BcValue x = bc_math_reduce_angle(parser, value, work_scale);
-    BcValue x_squared = bc_mul_values(parser, x, x);
-    BcValue term = bc_make_int(1);
-    BcValue sum = bc_make_int(1);
-    int n;
-
-    x_squared = bc_math_rescale(parser, x_squared, work_scale);
-    for (n = 2; n <= 160 && !parser->error; n += 2) {
-        BcValue divisor = bc_make_int((long long)(n - 1) * (long long)n);
-        term = bc_mul_values(parser, term, x_squared);
-        term = bc_div_values_with_scale(parser, term, divisor, work_scale);
-        term.mantissa.is_negative = !term.mantissa.is_negative;
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
-            break;
-        }
-        sum = bc_add_values(parser, sum, term);
-    }
-    return bc_math_rescale(parser, sum, target_scale);
+    return bc_rescale(parser, negative ? bc_negate(sum) : sum, target_scale);
 }
 
 static BcValue bc_math_atan(BcParser *parser, BcValue value) {
     int target_scale = bc_get_scale_setting(parser->env);
     int work_scale = bc_math_work_scale(parser, value);
-    int negative = value.mantissa.is_negative;
+    int negative = value.negative;
     int inverted = 0;
     int reduced = 0;
     BcValue one = bc_make_int(1);
@@ -817,39 +614,35 @@ static BcValue bc_math_atan(BcParser *parser, BcValue value) {
         x = bc_div_values_with_scale(parser, one, x, work_scale);
         inverted = 1;
     }
-    x = bc_math_rescale(parser, x, work_scale);
+    x = bc_rescale(parser, x, work_scale);
     if (bc_compare_values(parser, x, bc_div_values_with_scale(parser, one, bc_make_int(2), work_scale)) > 0 && !parser->error) {
         BcValue x_squared = bc_mul_values(parser, x, x);
         BcValue radical;
         BcValue denominator;
 
-        x_squared = bc_math_rescale(parser, x_squared, work_scale);
         radical = bc_sqrt_value_with_scale(parser, bc_add_values(parser, one, x_squared), work_scale);
         denominator = bc_add_values(parser, one, radical);
         x = bc_div_values_with_scale(parser, x, denominator, work_scale);
-        x = bc_math_rescale(parser, x, work_scale);
         reduced = 1;
     }
     x_squared = bc_mul_values(parser, x, x);
-    x_squared = bc_math_rescale(parser, x_squared, work_scale);
     term = x;
     sum = x;
 
-    for (n = 3; n <= 399 && !parser->error; n += 2) {
+    for (n = 3; n <= 4 * work_scale && !parser->error; n += 2) {
         BcValue divisor = bc_make_int(n);
         BcValue addend;
         term = bc_mul_values(parser, term, x_squared);
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
+        if (!term.length) {
             break;
         }
         addend = bc_div_values_with_scale(parser, term, divisor, work_scale);
-        addend.mantissa.is_negative = ((n / 2) % 2) != 0;
+        if ((n / 2) % 2) addend = bc_negate(addend);
         sum = bc_add_values(parser, sum, addend);
     }
 
     if (inverted && !parser->error) {
-        BcValue pi_over_two = bc_div_values_with_scale(parser, bc_math_pi(parser), bc_make_int(2), work_scale);
+        BcValue pi_over_two = bc_div_values_with_scale(parser, bc_constant(parser, BC_PI), bc_make_int(2), work_scale);
         if (reduced) {
             sum = bc_mul_values(parser, sum, bc_make_int(2));
         }
@@ -858,9 +651,9 @@ static BcValue bc_math_atan(BcParser *parser, BcValue value) {
         sum = bc_mul_values(parser, sum, bc_make_int(2));
     }
     if (negative) {
-        bn_negate(&sum.mantissa);
+        sum = bc_negate(sum);
     }
-    return bc_math_rescale(parser, sum, target_scale);
+    return bc_rescale(parser, sum, target_scale);
 }
 
 static BcValue bc_math_bessel(BcParser *parser, BcValue order_value, BcValue value) {
@@ -875,43 +668,38 @@ static BcValue bc_math_bessel(BcParser *parser, BcValue order_value, BcValue val
     BcValue term = bc_make_int(1);
     BcValue sum;
 
-    if (bc_value_to_integer(parser, order_value, &order_ll) != 0) {
-        return bc_make_int(0);
-    }
+    Bignum order_integer;
+    if (bc_value_to_exact_integer(parser, order_value, &order_integer) != 0) return bc_make_int(0);
+    if (bn_to_ll(&order_integer, &order_ll) != 0) return bc_error(parser, "bessel order out of range");
+    if (order_ll < -64 || order_ll > 64) return bc_error(parser, "bessel order out of range");
     if (order_ll < 0) {
         negative_order = 1;
         order_ll = -order_ll;
-    }
-    if (order_ll > 64) {
-        bc_set_error(parser, "bessel order out of range");
-        return bc_make_int(0);
     }
     order = (int)order_ll;
 
     for (k = 1; k <= order && !parser->error; ++k) {
         term = bc_mul_values(parser, term, half);
         term = bc_div_values_with_scale(parser, term, bc_make_int(k), work_scale);
-        term = bc_math_rescale(parser, term, work_scale);
     }
     sum = term;
     factor = bc_mul_values(parser, half, half);
-    factor.mantissa.is_negative = 1;
-    factor = bc_math_rescale(parser, factor, work_scale);
+    factor = bc_negate(factor);
 
-    for (k = 1; k <= 160 && !parser->error; ++k) {
-        BcValue divisor = bc_make_int((long long)k * (long long)(order + k));
+    for (k = 1; k <= 256 && !parser->error; ++k) {
+        BcValue divisor = bc_make_int((unsigned int)(k * (order + k)));
         term = bc_mul_values(parser, term, factor);
         term = bc_div_values_with_scale(parser, term, divisor, work_scale);
-        term = bc_math_rescale(parser, term, work_scale);
-        if (bn_is_zero(&term.mantissa)) {
+        if (!term.length) {
             break;
         }
         sum = bc_add_values(parser, sum, term);
     }
+    if (k > 256) return bc_error(parser, "bessel series did not converge");
     if (negative_order && (order % 2) != 0) {
-        bn_negate(&sum.mantissa);
+        sum = bc_negate(sum);
     }
-    return bc_math_rescale(parser, sum, target_scale);
+    return bc_rescale(parser, sum, target_scale);
 }
 
 
@@ -936,13 +724,20 @@ static size_t bc_find_var_index(BcEnv *env, const char *name) {
     return env->var_count;
 }
 
-static BcValue bc_get_var(BcEnv *env, const char *name) {
+static BcValue bc_get_var(BcParser *parser, const char *name) {
+    BcEnv *env = parser->env;
     size_t index = bc_find_var_index(env, name);
-
-    if (index < env->var_count) {
-        return env->vars[index].value;
+    if (index == env->var_count) return bc_make_int(0);
+    BcValue value = env->vars[index].value;
+    if (value.length > 1U) {
+        /* An assignment later in the same expression may overwrite this variable. */
+        size_t bytes = value.length * sizeof(*value.digits);
+        unsigned int *digits = rt_arena_alloc(&env->temporaries, bytes);
+        if (!digits) return bc_error(parser, "out of memory");
+        memcpy(digits, value.digits, bytes);
+        value.digits = digits;
     }
-    return bc_make_int(0);
+    return value;
 }
 
 static void bc_store_var(BcParser *parser, const char *name, BcValue value) {
@@ -988,34 +783,29 @@ static void bc_store_var(BcParser *parser, const char *name, BcValue value) {
         parser->env->var_count += 1;
     }
 
-    parser->env->vars[index].value = value;
+    BcVar *variable = &parser->env->vars[index];
+    if (value.length > 1U) {
+        variable->storage.size = 0U;
+        if (tool_byte_buffer_append(&variable->storage, value.digits, value.length * sizeof(*value.digits)) != 0) {
+            bc_set_error(parser, "out of memory");
+            return;
+        }
+        value.digits = (const unsigned int *)variable->storage.data;
+    }
+    variable->value = value;
 }
 
-static void bc_env_init(BcEnv *env, int math_mode) {
-    env->var_count = 0;
-    env->scale_setting = math_mode ? 32 : 0;
-    env->ibase_setting = 10;
-    env->obase_setting = 10;
-
-    rt_copy_string(env->vars[0].name, sizeof(env->vars[0].name), "scale");
-    env->vars[0].value = bc_make_int(env->scale_setting);
-    rt_copy_string(env->vars[1].name, sizeof(env->vars[1].name), "ibase");
-    env->vars[1].value = bc_make_int(10);
-    rt_copy_string(env->vars[2].name, sizeof(env->vars[2].name), "obase");
-    env->vars[2].value = bc_make_int(10);
-    rt_copy_string(env->vars[3].name, sizeof(env->vars[3].name), "last");
-    env->vars[3].value = bc_make_int(0);
-    env->var_count = 4;
-
+static void bc_env_init(BcParser *parser, int math_mode) {
+    BcEnv *env = parser->env;
+    rt_arena_init(&env->temporaries, 0U);
+    tool_output_buffer_init(&env->output, 1);
+    bc_store_var(parser, "scale", bc_make_int(math_mode ? 32 : 0));
+    bc_store_var(parser, "ibase", bc_make_int(10));
+    bc_store_var(parser, "obase", bc_make_int(10));
+    bc_store_var(parser, "last", bc_make_int(0));
     if (math_mode) {
-        Bignum pi_mantissa, e_mantissa;
-        rt_copy_string(env->vars[4].name, sizeof(env->vars[4].name), "pi");
-        bn_from_string(&pi_mantissa, "3141592653589793238462643383279502884197169399375105820974944592307816406");
-        env->vars[4].value = bc_make_value_bn(&pi_mantissa, 72);
-        rt_copy_string(env->vars[5].name, sizeof(env->vars[5].name), "e");
-        bn_from_string(&e_mantissa, "2718281828459045235360287471352662497757247093699959574966967627724076630");
-        env->vars[5].value = bc_make_value_bn(&e_mantissa, 72);
-        env->var_count = 6;
+        bc_store_var(parser, "pi", bc_rescale(parser, bc_constant(parser, BC_PI), 72));
+        bc_store_var(parser, "e", bc_constant(parser, "2718281828459045235360287471352662497757247093699959574966967627724076630"));
     }
 }
 
@@ -1061,8 +851,15 @@ static void bc_skip_ignored(BcParser *parser) {
 }
 
 static void bc_read_token(BcParser *parser) {
+    static const unsigned char punctuation[] = {
+        ['\n'] = BC_TOKEN_NEWLINE, [';'] = BC_TOKEN_SEMICOLON,
+        ['('] = BC_TOKEN_LPAREN, [')'] = BC_TOKEN_RPAREN,
+        ['{'] = BC_TOKEN_LBRACE, ['}'] = BC_TOKEN_RBRACE,
+        [','] = BC_TOKEN_COMMA, ['+'] = BC_TOKEN_PLUS, ['-'] = BC_TOKEN_MINUS,
+        ['*'] = BC_TOKEN_STAR, ['/'] = BC_TOKEN_SLASH, ['%'] = BC_TOKEN_PERCENT,
+        ['^'] = BC_TOKEN_CARET
+    };
     char ch;
-    int base;
 
     if (parser->has_token || parser->error) {
         return;
@@ -1074,82 +871,21 @@ static void bc_read_token(BcParser *parser) {
     }
 
     ch = parser->text[parser->pos];
-    base = bc_get_ibase_setting(parser->env);
+    parser->token.start = parser->pos;
     parser->token.text[0] = '\0';
 
     if (ch == '\0') {
         parser->token.type = BC_TOKEN_EOF;
-    } else if (ch == '\n') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_NEWLINE;
-    } else if (ch == ';') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_SEMICOLON;
-    } else if (ch == '(') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_LPAREN;
-    } else if (ch == ')') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_RPAREN;
-    } else if (ch == '{') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_LBRACE;
-    } else if (ch == '}') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_RBRACE;
-    } else if (ch == ',') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_COMMA;
-    } else if (ch == '+') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_PLUS;
-    } else if (ch == '-') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_MINUS;
-    } else if (ch == '*') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_STAR;
-    } else if (ch == '/') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_SLASH;
-    } else if (ch == '%') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_PERCENT;
-    } else if (ch == '^') {
-        parser->pos += 1;
-        parser->token.type = BC_TOKEN_CARET;
-    } else if (ch == '!') {
-        parser->pos += 1;
-        if (parser->text[parser->pos] == '=') {
-            parser->pos += 1;
-            parser->token.type = BC_TOKEN_NE;
-        } else {
-            parser->token.type = BC_TOKEN_NOT;
-        }
-    } else if (ch == '=') {
-        parser->pos += 1;
-        if (parser->text[parser->pos] == '=') {
-            parser->pos += 1;
-            parser->token.type = BC_TOKEN_EQ;
-        } else {
-            parser->token.type = BC_TOKEN_ASSIGN;
-        }
-    } else if (ch == '<') {
-        parser->pos += 1;
-        if (parser->text[parser->pos] == '=') {
-            parser->pos += 1;
-            parser->token.type = BC_TOKEN_LE;
-        } else {
-            parser->token.type = BC_TOKEN_LT;
-        }
-    } else if (ch == '>') {
-        parser->pos += 1;
-        if (parser->text[parser->pos] == '=') {
-            parser->pos += 1;
-            parser->token.type = BC_TOKEN_GE;
-        } else {
-            parser->token.type = BC_TOKEN_GT;
-        }
+    } else if ((unsigned char)ch < sizeof(punctuation) && punctuation[(unsigned char)ch]) {
+        ++parser->pos;
+        parser->token.type = (BcTokenType)punctuation[(unsigned char)ch];
+    } else if (ch == '!' || ch == '=' || ch == '<' || ch == '>') {
+        int equals = parser->text[parser->pos + 1U] == '=';
+        parser->pos += equals ? 2U : 1U;
+        if (ch == '!') parser->token.type = equals ? BC_TOKEN_NE : BC_TOKEN_NOT;
+        if (ch == '=') parser->token.type = equals ? BC_TOKEN_EQ : BC_TOKEN_ASSIGN;
+        if (ch == '<') parser->token.type = equals ? BC_TOKEN_LE : BC_TOKEN_LT;
+        if (ch == '>') parser->token.type = equals ? BC_TOKEN_GE : BC_TOKEN_GT;
     } else if (ch == '&' && parser->text[parser->pos + 1] == '&') {
         parser->pos += 2;
         parser->token.type = BC_TOKEN_AND;
@@ -1157,92 +893,20 @@ static void bc_read_token(BcParser *parser) {
         parser->pos += 2;
         parser->token.type = BC_TOKEN_OR;
     } else if ((ch >= '0' && ch <= '9') ||
-               (base > 10 && ch >= 'A' && ch <= 'F') ||
-               (ch == '.' && parser->text[parser->pos + 1] >= '0' && parser->text[parser->pos + 1] <= '9')) {
-        char num_buffer[BC_NUMERIC_TEXT_CAPACITY];
-        size_t num_len = 0;
-        int scale = 0;
-        int saw_digit = 0;
+               (ch >= 'A' && ch <= 'F') || ch == '.') {
         int saw_dot = 0;
-
-        parser->token.number = bc_make_int(0);
-
-        if (ch == '.' && base != 10) {
-            bc_set_error(parser, "fractional input requires ibase=10");
-            return;
-        }
-
-        while (1) {
+        for (;;) {
             ch = parser->text[parser->pos];
             if (ch == '.' && !saw_dot) {
-                if (base != 10) {
-                    bc_set_error(parser, "fractional input requires ibase=10");
-                    return;
-                }
                 saw_dot = 1;
-                parser->pos += 1;
-                continue;
+            } else if (!(ch >= '0' && ch <= '9') && !(ch >= 'A' && ch <= 'F') &&
+                       !(parser->env->ibase_setting > 10 && ch >= 'a' && ch <= 'f')) {
+                break;
             }
-
-            if (base == 10) {
-                if (ch < '0' || ch > '9') {
-                    break;
-                }
-                saw_digit = 1;
-                if (num_len + 1U >= sizeof(num_buffer)) {
-                    bc_set_error(parser, "numeric literal too long");
-                    return;
-                }
-                num_buffer[num_len++] = ch;
-                if (saw_dot) {
-                    if (scale < BC_MAX_SCALE) {
-                        scale += 1;
-                    }
-                }
-                parser->pos += 1;
-            } else {
-                int digit = tool_hex_value(ch);
-
-                if (digit < 0 || digit >= base) {
-                    break;
-                }
-                saw_digit = 1;
-                
-                Bignum temp;
-                Bignum digit_bn;
-                Bignum multiplier;
-                
-                temp = parser->token.number.mantissa;
-                bn_from_uint(&multiplier, (unsigned int)base);
-                bn_from_uint(&digit_bn, (unsigned int)digit);
-                
-                if (bn_multiply(&temp, &multiplier, &temp) != 0) {
-                    bc_set_error(parser, "numeric overflow");
-                    return;
-                }
-                if (bn_add(&temp, &digit_bn, &parser->token.number.mantissa) != 0) {
-                    bc_set_error(parser, "numeric overflow");
-                    return;
-                }
-                
-                parser->pos += 1;
-            }
+            ++parser->pos;
         }
-
-        if (!saw_digit) {
-            bc_set_error(parser, "syntax error");
-            return;
-        }
-        
-        if (base == 10) {
-            num_buffer[num_len] = '\0';
-            if (bn_from_string(&parser->token.number.mantissa, num_buffer) != 0) {
-                bc_set_error(parser, "invalid number");
-                return;
-            }
-        }
-        
-        parser->token.number.scale = scale;
+        parser->token.length = parser->pos - parser->token.start;
+        if (parser->token.length == (size_t)saw_dot) bc_set_error(parser, "invalid number");
         parser->token.type = BC_TOKEN_NUMBER;
     } else if (tool_ascii_is_identifier_start(ch)) {
         size_t used = 0;
@@ -1283,14 +947,12 @@ static void bc_read_token(BcParser *parser) {
 
 static BcToken *bc_peek_token(BcParser *parser) {
     bc_read_token(parser);
+    if (parser->error) parser->token.type = BC_TOKEN_EOF;
     return &parser->token;
 }
 
 static BcToken bc_take_token(BcParser *parser) {
-    BcToken token;
-
-    bc_read_token(parser);
-    token = parser->token;
+    BcToken token = *bc_peek_token(parser);
     parser->has_token = 0;
     return token;
 }
@@ -1326,9 +988,64 @@ static void bc_skip_statement_separators(BcParser *parser) {
 static BcValue bc_parse_expression(BcParser *parser, int evaluate, int *assigned_out);
 static void bc_parse_statement(BcParser *parser, int execute);
 
-static BcValue bc_parse_primary(BcParser *parser, int evaluate) {
-    BcToken token = bc_take_token(parser);
+static BcValue bc_number(BcParser *parser, const BcToken *token) {
+    const char *text = parser->text + token->start;
+    size_t length = token->length;
+    unsigned int base = (unsigned int)bc_get_ibase_setting(parser->env);
+    int scale = 0, fractional = 0;
+    Bignum number;
+    if (length == 1U) return bc_make_int((unsigned int)tool_hex_value(text[0]));
+    if (length > BN_MAX_DECIMAL_DIGITS + 1U) return bc_error(parser, "numeric literal too long");
 
+    ToolByteBuffer *digits = &parser->env->text;
+    if (tool_byte_buffer_reserve(digits, length + 1U) != 0) return bc_error(parser, "out of memory");
+    size_t used = 0U;
+    unsigned int small = 0U;
+    for (size_t i = 0; i < length; ++i) {
+        if (text[i] == '.') {
+            fractional = 1;
+            continue;
+        }
+        int digit = tool_hex_value(text[i]);
+        if (digit < 0 || (unsigned int)digit >= base) return bc_error(parser, "digit out of range for ibase");
+        if (fractional && ++scale > BC_MAX_SCALE) return bc_error(parser, "literal scale out of range");
+        digits->data[used++] = (unsigned char)text[i];
+        if (base == 10U && used <= BN_DIGIT_DECIMALS) small = small * 10U + (unsigned int)digit;
+    }
+    if (base == 10U) {
+        if (used <= BN_DIGIT_DECIMALS) {
+            BcValue value = bc_make_int(small);
+            value.scale = scale;
+            return value;
+        }
+        digits->data[used] = '\0';
+        if (bn_from_string(&number, (const char *)digits->data) != 0) return bc_error(parser, "numeric overflow");
+    } else {
+        bn_zero(&number);
+        for (size_t i = 0; i < used; ++i) {
+            unsigned long long carry = (unsigned int)tool_hex_value((char)digits->data[i]);
+            for (unsigned int j = 0; j < number.length; ++j) {
+                carry += (unsigned long long)number.digits[j] * base;
+                number.digits[j] = (unsigned int)(carry % BN_DIGIT_BASE);
+                carry /= BN_DIGIT_BASE;
+            }
+            if (carry) {
+                if (number.length == BN_MAX_DIGITS) return bc_error(parser, "numeric overflow");
+                number.digits[number.length++] = (unsigned int)carry;
+            }
+        }
+        if (scale) {
+            Bignum radix, divisor;
+            bn_from_uint(&radix, base);
+            if (bn_power(&radix, (unsigned int)scale, &divisor) != 0) return bc_error(parser, "numeric overflow");
+            return bc_div_values_with_scale(parser, bc_make_value_bn(parser, &number, 0),
+                                            bc_make_value_bn(parser, &divisor, 0), scale);
+        }
+    }
+    return bc_make_value_bn(parser, &number, scale);
+}
+
+static BcValue bc_parse_primary(BcParser *parser, BcToken token, int evaluate) {
     if (parser->error) {
         return bc_make_int(0);
     }
@@ -1337,7 +1054,7 @@ static BcValue bc_parse_primary(BcParser *parser, int evaluate) {
         if (!evaluate) {
             return bc_make_int(0);
         }
-        return token.number;
+        return bc_number(parser, &token);
     }
 
     if (token.type == BC_TOKEN_IDENT) {
@@ -1410,10 +1127,10 @@ static BcValue bc_parse_primary(BcParser *parser, int evaluate) {
                 return bc_sqrt_value(parser, arg);
             }
             if (rt_strcmp(token.text, "s") == 0 || rt_strcmp(token.text, "sin") == 0) {
-                return bc_math_sin(parser, arg);
+                return bc_math_trig(parser, arg, 0);
             }
             if (rt_strcmp(token.text, "c") == 0 || rt_strcmp(token.text, "cos") == 0) {
-                return bc_math_cos(parser, arg);
+                return bc_math_trig(parser, arg, 1);
             }
             if (rt_strcmp(token.text, "a") == 0 || rt_strcmp(token.text, "atan") == 0) {
                 return bc_math_atan(parser, arg);
@@ -1443,7 +1160,7 @@ static BcValue bc_parse_primary(BcParser *parser, int evaluate) {
         if (!evaluate) {
             return bc_make_int(0);
         }
-        return bc_get_var(parser->env, token.text);
+        return bc_get_var(parser, token.text);
     }
 
     if (token.type == BC_TOKEN_LPAREN) {
@@ -1459,420 +1176,201 @@ static BcValue bc_parse_primary(BcParser *parser, int evaluate) {
     return bc_make_int(0);
 }
 
-static BcValue bc_parse_unary(BcParser *parser, int evaluate) {
+static int bc_precedence(BcTokenType type) {
+    switch (type) {
+        case BC_TOKEN_OR: return 1;
+        case BC_TOKEN_AND: return 2;
+        case BC_TOKEN_EQ: case BC_TOKEN_NE: case BC_TOKEN_LT:
+        case BC_TOKEN_LE: case BC_TOKEN_GT: case BC_TOKEN_GE: return 3;
+        case BC_TOKEN_ASSIGN: return 4;
+        case BC_TOKEN_PLUS: case BC_TOKEN_MINUS: return 5;
+        case BC_TOKEN_STAR: case BC_TOKEN_SLASH: case BC_TOKEN_PERCENT: return 6;
+        case BC_TOKEN_CARET: return 7;
+        default: return 0;
+    }
+}
+
+static BcValue bc_binary(BcParser *parser, BcTokenType type, BcValue left, BcValue right) {
+    switch (type) {
+        case BC_TOKEN_PLUS: return bc_add_values(parser, left, right);
+        case BC_TOKEN_MINUS: return bc_sub_values(parser, left, right);
+        case BC_TOKEN_STAR: return bc_mul_values(parser, left, right);
+        case BC_TOKEN_SLASH: return bc_div_values(parser, left, right);
+        case BC_TOKEN_PERCENT: return bc_mod_values(parser, left, right);
+        case BC_TOKEN_CARET: return bc_pow_values(parser, left, right);
+        case BC_TOKEN_AND: return bc_make_int(bc_value_truth(left) && bc_value_truth(right));
+        case BC_TOKEN_OR: return bc_make_int(bc_value_truth(left) || bc_value_truth(right));
+        default: break;
+    }
+    int cmp = bc_compare_values(parser, left, right);
+    switch (type) {
+        case BC_TOKEN_EQ: return bc_make_int(cmp == 0);
+        case BC_TOKEN_NE: return bc_make_int(cmp != 0);
+        case BC_TOKEN_LT: return bc_make_int(cmp < 0);
+        case BC_TOKEN_LE: return bc_make_int(cmp <= 0);
+        case BC_TOKEN_GT: return bc_make_int(cmp > 0);
+        case BC_TOKEN_GE: return bc_make_int(cmp >= 0);
+        default: return bc_error(parser, "invalid operator");
+    }
+}
+
+static BcValue bc_parse_binary(BcParser *parser, int evaluate, int minimum, int *assigned_out) {
     BcValue value;
-    BcTokenType type = bc_peek_token(parser)->type;
-
-    if (bc_enter_nesting(parser) != 0) {
-        return bc_make_int(0);
+    int assigned = 0;
+    if (bc_enter_nesting(parser) != 0) return bc_make_int(0);
+    BcToken token = bc_take_token(parser);
+    if (token.type == BC_TOKEN_PLUS || token.type == BC_TOKEN_MINUS || token.type == BC_TOKEN_NOT) {
+        value = bc_parse_binary(parser, evaluate, bc_precedence(BC_TOKEN_CARET) + 1, 0);
+        if (token.type == BC_TOKEN_MINUS) value = bc_negate(value);
+        if (token.type == BC_TOKEN_NOT) value = bc_make_int(!bc_value_truth(value));
+    } else if (token.type == BC_TOKEN_IDENT && minimum <= bc_precedence(BC_TOKEN_ASSIGN) &&
+               bc_match(parser, BC_TOKEN_ASSIGN)) {
+        value = bc_parse_binary(parser, evaluate, bc_precedence(BC_TOKEN_ASSIGN), 0);
+        if (evaluate && !parser->error) bc_store_var(parser, token.text, value);
+        assigned = 1;
+    } else {
+        value = bc_parse_primary(parser, token, evaluate);
     }
 
-    if (type == BC_TOKEN_PLUS) {
-        parser->has_token = 0;
-        value = bc_parse_unary(parser, evaluate);
-        bc_leave_nesting(parser);
-        return value;
-    }
-    if (type == BC_TOKEN_MINUS) {
-        parser->has_token = 0;
-        value = bc_parse_unary(parser, evaluate);
-        if (evaluate && !parser->error) {
-            bn_negate(&value.mantissa);
+    while (!parser->error) {
+        BcTokenType type = bc_peek_token(parser)->type;
+        int precedence = bc_precedence(type);
+        if (precedence < minimum) break;
+        if (type == BC_TOKEN_ASSIGN) {
+            bc_set_error(parser, "invalid assignment");
+            break;
         }
-        bc_leave_nesting(parser);
-        return value;
-    }
-    if (type == BC_TOKEN_NOT) {
         parser->has_token = 0;
-        value = bc_parse_unary(parser, evaluate);
-        if (!evaluate) {
-            bc_leave_nesting(parser);
-            return bc_make_int(0);
-        }
-        value = bc_make_int(!bc_value_truth(value));
-        bc_leave_nesting(parser);
-        return value;
+        BcValue right = bc_parse_binary(parser, evaluate, precedence + (type != BC_TOKEN_CARET), 0);
+        if (evaluate && !parser->error) value = bc_binary(parser, type, value, right);
+        assigned = 0;
     }
-
-    value = bc_parse_primary(parser, evaluate);
+    if (assigned_out) *assigned_out = assigned;
     bc_leave_nesting(parser);
-    return value;
-}
-
-static BcValue bc_parse_power(BcParser *parser, int evaluate) {
-    BcValue value;
-
-    if (bc_enter_nesting(parser) != 0) {
-        return bc_make_int(0);
-    }
-
-    value = bc_parse_unary(parser, evaluate);
-
-    if (bc_match(parser, BC_TOKEN_CARET)) {
-        BcValue exponent = bc_parse_power(parser, evaluate);
-
-        if (!evaluate) {
-            bc_leave_nesting(parser);
-            return bc_make_int(0);
-        }
-        value = bc_pow_values(parser, value, exponent);
-        bc_leave_nesting(parser);
-        return value;
-    }
-
-    bc_leave_nesting(parser);
-    return value;
-}
-
-static BcValue bc_parse_term(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_power(parser, evaluate);
-
-    while (!parser->error) {
-        BcTokenType type = bc_peek_token(parser)->type;
-        BcValue right;
-
-        if (type != BC_TOKEN_STAR && type != BC_TOKEN_SLASH && type != BC_TOKEN_PERCENT) {
-            break;
-        }
-        parser->has_token = 0;
-        right = bc_parse_power(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else if (type == BC_TOKEN_STAR) {
-            value = bc_mul_values(parser, value, right);
-        } else if (type == BC_TOKEN_SLASH) {
-            value = bc_div_values(parser, value, right);
-        } else {
-            value = bc_mod_values(parser, value, right);
-        }
-    }
-
-    return value;
-}
-
-static BcValue bc_parse_additive(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_term(parser, evaluate);
-
-    while (!parser->error) {
-        BcTokenType type = bc_peek_token(parser)->type;
-        BcValue right;
-
-        if (type != BC_TOKEN_PLUS && type != BC_TOKEN_MINUS) {
-            break;
-        }
-        parser->has_token = 0;
-        right = bc_parse_term(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else if (type == BC_TOKEN_PLUS) {
-            value = bc_add_values(parser, value, right);
-        } else {
-            value = bc_sub_values(parser, value, right);
-        }
-    }
-
-    return value;
-}
-
-static BcValue bc_parse_comparison(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_additive(parser, evaluate);
-
-    while (!parser->error) {
-        BcTokenType type = bc_peek_token(parser)->type;
-        BcValue right;
-        int compare_result = 0;
-
-        if (type != BC_TOKEN_LT && type != BC_TOKEN_LE && type != BC_TOKEN_GT && type != BC_TOKEN_GE) {
-            break;
-        }
-        parser->has_token = 0;
-        right = bc_parse_additive(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else {
-            compare_result = bc_compare_values(parser, value, right);
-            if (type == BC_TOKEN_LT) {
-                value = bc_make_int(compare_result < 0);
-            } else if (type == BC_TOKEN_LE) {
-                value = bc_make_int(compare_result <= 0);
-            } else if (type == BC_TOKEN_GT) {
-                value = bc_make_int(compare_result > 0);
-            } else {
-                value = bc_make_int(compare_result >= 0);
-            }
-        }
-    }
-
-    return value;
-}
-
-static BcValue bc_parse_equality(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_comparison(parser, evaluate);
-
-    while (!parser->error) {
-        BcTokenType type = bc_peek_token(parser)->type;
-        BcValue right;
-        int compare_result = 0;
-
-        if (type != BC_TOKEN_EQ && type != BC_TOKEN_NE) {
-            break;
-        }
-        parser->has_token = 0;
-        right = bc_parse_comparison(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else {
-            compare_result = bc_compare_values(parser, value, right);
-            if (type == BC_TOKEN_EQ) {
-                value = bc_make_int(compare_result == 0);
-            } else {
-                value = bc_make_int(compare_result != 0);
-            }
-        }
-    }
-
-    return value;
-}
-
-static BcValue bc_parse_logical_and(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_equality(parser, evaluate);
-
-    while (!parser->error && bc_peek_token(parser)->type == BC_TOKEN_AND) {
-        BcValue right;
-
-        parser->has_token = 0;
-        right = bc_parse_equality(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else {
-            value = bc_make_int(bc_value_truth(value) && bc_value_truth(right));
-        }
-    }
-
-    return value;
-}
-
-static BcValue bc_parse_logical_or(BcParser *parser, int evaluate) {
-    BcValue value = bc_parse_logical_and(parser, evaluate);
-
-    while (!parser->error && bc_peek_token(parser)->type == BC_TOKEN_OR) {
-        BcValue right;
-
-        parser->has_token = 0;
-        right = bc_parse_logical_and(parser, evaluate);
-        if (!evaluate) {
-            value = bc_make_int(0);
-        } else {
-            value = bc_make_int(bc_value_truth(value) || bc_value_truth(right));
-        }
-    }
-
     return value;
 }
 
 static BcValue bc_parse_expression(BcParser *parser, int evaluate, int *assigned_out) {
-    BcParser snapshot;
-    BcValue value = bc_make_int(0);
-
-    if (bc_enter_nesting(parser) != 0) {
-        return value;
-    }
-    snapshot = *parser;
-
-    if (assigned_out != 0) {
-        *assigned_out = 0;
-    }
-
-    if (bc_peek_token(parser)->type == BC_TOKEN_IDENT) {
-        BcToken ident = bc_take_token(parser);
-
-        if (bc_match(parser, BC_TOKEN_ASSIGN)) {
-            BcValue value = bc_parse_expression(parser, evaluate, 0);
-
-            if (evaluate && !parser->error) {
-                bc_store_var(parser, ident.text, value);
-            }
-            if (assigned_out != 0) {
-                *assigned_out = 1;
-            }
-            bc_leave_nesting(parser);
-            return value;
-        }
-    }
-
-    *parser = snapshot;
-    value = bc_parse_logical_or(parser, evaluate);
-    bc_leave_nesting(parser);
-    return value;
+    return bc_parse_binary(parser, evaluate, 1, assigned_out);
 }
 
-static void bc_format_decimal(BcValue value, char *buffer, size_t buffer_size) {
-    char full_number[BC_OUTPUT_CAPACITY];
-    Bignum integer_part;
-    Bignum frac_part;
-    Bignum divisor;
-    size_t len = 0;
-    size_t int_len;
-    int i;
-
-    if (buffer_size == 0) {
-        return;
-    }
-
-    if (value.scale == 0) {
-        if (bn_to_string(&value.mantissa, buffer, buffer_size) == 0) {
-            return;
-        }
-        buffer[0] = '0';
-        buffer[1] = '\0';
-        return;
-    }
-
-    if (bn_scale(&value.mantissa, -value.scale, &integer_part) != 0) {
-        buffer[0] = '0';
-        buffer[1] = '\0';
-        return;
-    }
-
-    if (bn_to_string(&integer_part, full_number, sizeof(full_number)) != 0) {
-        buffer[0] = '0';
-        buffer[1] = '\0';
-        return;
-    }
-    
-    int_len = rt_strlen(full_number);
-    if (int_len + 1 > buffer_size) {
-        int_len = buffer_size - 1;
-    }
-    
-    for (i = 0; i < (int)int_len; i++) {
-        buffer[len++] = full_number[i];
-    }
-    
-    if (value.scale > 0 && len + 1 < buffer_size) {
-        Bignum ten;
-        bn_from_uint(&ten, 10);
-        
-        if (bn_power(&ten, value.scale, &divisor) != 0) {
-            buffer[len] = '\0';
-            return;
-        }
-        
-        Bignum temp;
-        if (bn_multiply(&integer_part, &divisor, &temp) != 0) {
-            buffer[len] = '\0';
-            return;
-        }
-        
-        if (bn_subtract(&value.mantissa, &temp, &frac_part) != 0) {
-            buffer[len] = '\0';
-            return;
-        }
-        
-        frac_part.is_negative = 0;
-        
-        char frac_buffer[BC_MAX_SCALE + 10];
-        if (bn_to_string(&frac_part, frac_buffer, sizeof(frac_buffer)) != 0) {
-            buffer[len] = '\0';
-            return;
-        }
-        
-        buffer[len++] = '.';
-        
-        size_t frac_len = rt_strlen(frac_buffer);
-        int padding = value.scale - (int)frac_len;
-        
-        for (i = 0; i < padding && len + 1 < buffer_size; i++) {
-            buffer[len++] = '0';
-        }
-        
-        for (i = 0; i < (int)frac_len && len + 1 < buffer_size; i++) {
-            buffer[len++] = frac_buffer[i];
-        }
-    }
-
-    buffer[len] = '\0';
+/* Nested subexpressions share temporaries. Only statement boundaries and
+   loop clauses are allowed to discard the preceding expression's values. */
+static BcValue bc_evaluate(BcParser *parser, int execute, int *assigned) {
+    rt_arena_reset(&parser->env->temporaries);
+    return bc_parse_expression(parser, execute, assigned);
 }
 
-static void bc_format_based(BcParser *parser, BcValue value, char *buffer, size_t buffer_size) {
-    char reverse_digits[BC_OUTPUT_CAPACITY];
-    int base = bc_get_obase_setting(parser->env);
-    size_t rev_len = 0;
-    size_t len = 0;
-    Bignum integer_part;
-    Bignum temp;
-
-    if (buffer_size == 0) {
-        return;
-    }
-
-    if (base == 10) {
-        bc_format_decimal(value, buffer, buffer_size);
-        return;
-    }
-
-    if (value.scale > 0) {
-        if (bn_scale(&value.mantissa, -value.scale, &integer_part) != 0) {
-            buffer[0] = '0';
-            buffer[1] = '\0';
-            return;
+static int bc_format_decimal(BcValue value, ToolByteBuffer *text) {
+    Bignum number;
+    size_t scale = (size_t)value.scale;
+    size_t capacity = value.length * BN_DIGIT_DECIMALS + scale + 4U;
+    if (tool_byte_buffer_reserve(text, capacity) != 0) return -1;
+    bc_unpack(value, &number);
+    if (bn_to_string(&number, (char *)text->data, capacity) != 0) return -1;
+    unsigned char *digits = text->data + value.negative;
+    size_t length = rt_strlen((const char *)digits);
+    if (scale) {
+        if (length <= scale) {
+            size_t padding = scale - length;
+            memmove(digits + padding + 2U, digits, length + 1U);
+            digits[0] = '0';
+            digits[1] = '.';
+            memset(digits + 2U, '0', padding);
+            length = scale + 2U;
+        } else {
+            size_t point = length - scale;
+            memmove(digits + point + 1U, digits + point, scale + 1U);
+            digits[point] = '.';
+            ++length;
         }
-    } else {
-        integer_part = value.mantissa;
     }
+    text->size = length + (size_t)value.negative;
+    return 0;
+}
 
-    if (integer_part.is_negative && len + 1 < buffer_size) {
-        buffer[len++] = '-';
-        integer_part.is_negative = 0;
+static int bc_format_based(BcValue value, unsigned int base, ToolByteBuffer *text) {
+    Bignum integer, fraction;
+    unsigned int radix = base, width = 1U;
+    size_t start = (size_t)value.negative;
+    if (base == 10U) return bc_format_decimal(value, text);
+    /* Four binary digits per decimal digit cover every supported output base. */
+    if (tool_byte_buffer_reserve(text, 4U * (value.length * BN_DIGIT_DECIMALS + (size_t)value.scale) + 4U) != 0) return -1;
+    bc_unpack(bc_math_abs(value), &fraction);
+    if (bn_scale(&fraction, -value.scale, &integer) != 0) return -1;
+    text->size = start;
+    if (start) text->data[0] = '-';
+    while (radix <= BN_DIGIT_BASE / base) {
+        radix *= base;
+        ++width;
     }
-
-    temp = integer_part;
-    if (bn_is_zero(&temp)) {
-        reverse_digits[rev_len++] = '0';
-    } else {
-        while (!bn_is_zero(&temp) && rev_len < sizeof(reverse_digits)) {
-            Bignum quotient;
-            unsigned int remainder;
-            if (bn_divide_digit(&temp, (unsigned int)base, &quotient, &remainder) != 0) {
-                break;
+    do {
+        unsigned int remainder;
+        if (bn_divide_digit(&integer, radix, &integer, &remainder) != 0) return -1;
+        for (unsigned int i = 0; i < width; ++i) {
+            text->data[text->size++] = (unsigned char)bc_digit_char((int)(remainder % base));
+            remainder /= base;
+            if (!remainder && !integer.length) break;
+        }
+    } while (integer.length);
+    for (size_t i = start, j = text->size - 1U; i < j; ++i, --j) {
+        unsigned char tmp = text->data[i];
+        text->data[i] = text->data[j];
+        text->data[j] = tmp;
+    }
+    if (value.scale) {
+        Bignum precision;
+        unsigned int groups = ((unsigned int)value.scale + BN_DIGIT_DECIMALS - 1U) / BN_DIGIT_DECIMALS;
+        int padding = (int)(groups * BN_DIGIT_DECIMALS) - value.scale;
+        if (fraction.length > groups) fraction.length = groups;
+        if (bn_scale(&fraction, padding, &fraction) != 0) return -1;
+        if (fraction.length > groups) fraction.length = groups;
+        bn_normalize(&fraction);
+        bn_from_uint(&precision, 1U);
+        text->data[text->size++] = '.';
+        /* Emit the smallest k for which base^k >= 10^scale. */
+        for (;;) {
+            size_t digits;
+            unsigned int digit = 0U;
+            if (bn_multiply_digit(&fraction, base, &fraction) != 0 ||
+                bn_multiply_digit(&precision, base, &precision) != 0) return -1;
+            if (fraction.length > groups) {
+                digit = fraction.digits[groups];
+                fraction.length = groups;
+                bn_normalize(&fraction);
             }
-            reverse_digits[rev_len++] = bc_digit_char((int)remainder);
-            temp = quotient;
+            text->data[text->size++] = (unsigned char)bc_digit_char((int)digit);
+            bn_decimal_digit_count(&precision, &digits);
+            if (digits > (size_t)value.scale) break;
         }
     }
-
-    while (rev_len > 0 && len + 1 < buffer_size) {
-        buffer[len++] = reverse_digits[--rev_len];
-    }
-
-    buffer[len] = '\0';
+    return tool_byte_buffer_terminate(text);
 }
 
-static int bc_print_value(BcParser *parser, BcValue value) {
-    char buffer[BC_OUTPUT_CAPACITY];
-
-    bc_format_based(parser, value, buffer, sizeof(buffer));
+static void bc_print_value(BcParser *parser, BcValue value) {
+    BcEnv *env = parser->env;
+    ToolByteBuffer *text = &env->text;
+    if (bc_format_based(value, (unsigned int)env->obase_setting, text) != 0) {
+        bc_set_error(parser, "cannot format result");
+        return;
+    }
     if (tool_json_is_enabled()) {
-        if (tool_json_begin_event(1, "bc", "stdout", "bc_result") != 0) return -1;
-        rt_write_cstr(1, ",\"data\":{\"text\":");
-        tool_json_write_string(1, buffer);
-        rt_write_cstr(1, ",\"scale\":");
-        rt_write_uint(1, (unsigned long long)value.scale);
-        rt_write_cstr(1, ",\"obase\":");
-        rt_write_uint(1, (unsigned long long)bc_get_obase_setting(parser->env));
-        rt_write_char(1, '}');
-        tool_json_end_event(1);
-    } else {
-        if (rt_write_line(1, buffer) != 0) {
-            tool_write_error("bc", "failed to write output", 0);
-            return -1;
+        if (tool_json_begin_event(1, "bc", "stdout", "bc_result") != 0 ||
+            rt_write_cstr(1, ",\"data\":{\"text\":") != 0 ||
+            tool_json_write_string_n(1, (const char *)text->data, text->size) != 0 ||
+            tool_json_field_uint(1, "scale", (unsigned int)value.scale) != 0 ||
+            tool_json_field_uint(1, "obase", (unsigned int)env->obase_setting) != 0 ||
+            rt_write_char(1, '}') != 0 || tool_json_end_event(1) != 0) {
+            bc_set_error(parser, "failed to write output");
+            return;
         }
+    } else if (tool_output_buffer_write(&env->output, (const char *)text->data, text->size) != 0 ||
+               tool_output_buffer_write_char(&env->output, '\n') != 0) {
+        env->output.length = 0U;
+        bc_set_error(parser, "failed to write output");
+        return;
     }
     bc_store_var(parser, "last", value);
-    if (parser->error) {
-        return -1;
-    }
-    return 0;
 }
 
 static void bc_parse_block(BcParser *parser, int execute) {
@@ -1894,27 +1392,29 @@ static void bc_parse_block(BcParser *parser, int execute) {
 }
 
 static void bc_parse_if(BcParser *parser, int execute) {
-    BcValue condition;
+    int condition;
 
     parser->has_token = 0;
     if (bc_expect(parser, BC_TOKEN_LPAREN, "missing '('") != 0) {
         return;
     }
-    condition = bc_parse_expression(parser, execute, 0);
+    condition = bc_value_truth(bc_evaluate(parser, execute, 0));
     if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
         return;
     }
 
-    bc_parse_statement(parser, execute && bc_value_truth(condition));
+    bc_parse_statement(parser, execute && condition);
+    BcParser after_body = *parser;
     bc_skip_statement_separators(parser);
     if (bc_match(parser, BC_TOKEN_ELSE)) {
-        bc_parse_statement(parser, execute && !bc_value_truth(condition));
+        bc_parse_statement(parser, execute && !condition);
+    } else if (!parser->error) {
+        *parser = after_body;
     }
 }
 
 static void bc_parse_while(BcParser *parser, int execute) {
     size_t condition_pos;
-    size_t body_end = parser->pos;
     unsigned long long iterations = 0ULL;
 
     parser->has_token = 0;
@@ -1924,7 +1424,7 @@ static void bc_parse_while(BcParser *parser, int execute) {
     condition_pos = parser->pos;
 
     if (!execute) {
-        (void)bc_parse_expression(parser, 0, 0);
+        (void)bc_evaluate(parser, 0, 0);
         if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
             return;
         }
@@ -1932,30 +1432,26 @@ static void bc_parse_while(BcParser *parser, int execute) {
         return;
     }
 
-    for (;;) {
+    while (!parser->error) {
         BcValue condition;
-
-        iterations += 1ULL;
-        if (iterations > BC_MAX_LOOP_ITERATIONS) {
-            bc_set_error(parser, "loop iteration limit exceeded");
-            return;
-        }
 
         parser->pos = condition_pos;
         parser->has_token = 0;
-        condition = bc_parse_expression(parser, 1, 0);
+        condition = bc_evaluate(parser, 1, 0);
         if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
             return;
         }
         if (!bc_value_truth(condition)) {
             bc_parse_statement(parser, 0);
-            body_end = parser->pos;
-            break;
+            return;
+        }
+        if (++iterations > BC_MAX_LOOP_ITERATIONS) {
+            bc_set_error(parser, "loop iteration limit exceeded");
+            return;
         }
         parser->loop_depth += 1U;
         bc_parse_statement(parser, 1);
         parser->loop_depth -= 1U;
-        body_end = parser->pos;
 
         if (parser->flow_signal == BC_FLOW_BREAK) {
             parser->flow_signal = BC_FLOW_NONE;
@@ -1967,15 +1463,12 @@ static void bc_parse_while(BcParser *parser, int execute) {
         }
     }
 
-    parser->pos = body_end;
-    parser->has_token = 0;
 }
 
 static void bc_parse_for(BcParser *parser, int execute) {
     size_t condition_pos;
     size_t step_pos;
     size_t body_pos;
-    size_t body_end = parser->pos;
     int has_condition = 0;
     int has_step = 0;
     unsigned long long iterations = 0ULL;
@@ -1986,7 +1479,7 @@ static void bc_parse_for(BcParser *parser, int execute) {
     }
 
     if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) {
-        (void)bc_parse_expression(parser, execute, 0);
+        (void)bc_evaluate(parser, execute, 0);
     }
     if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
         return;
@@ -1995,7 +1488,7 @@ static void bc_parse_for(BcParser *parser, int execute) {
     condition_pos = parser->pos;
     if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) {
         has_condition = 1;
-        (void)bc_parse_expression(parser, 0, 0);
+        (void)bc_evaluate(parser, 0, 0);
     }
     if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
         return;
@@ -2004,7 +1497,7 @@ static void bc_parse_for(BcParser *parser, int execute) {
     step_pos = parser->pos;
     if (bc_peek_token(parser)->type != BC_TOKEN_RPAREN) {
         has_step = 1;
-        (void)bc_parse_expression(parser, 0, 0);
+        (void)bc_evaluate(parser, 0, 0);
     }
     if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
         return;
@@ -2017,21 +1510,15 @@ static void bc_parse_for(BcParser *parser, int execute) {
         return;
     }
 
-    for (;;) {
+    while (!parser->error) {
         int condition_true = 1;
-
-        iterations += 1ULL;
-        if (iterations > BC_MAX_LOOP_ITERATIONS) {
-            bc_set_error(parser, "loop iteration limit exceeded");
-            return;
-        }
 
         if (has_condition) {
             BcValue condition;
 
             parser->pos = condition_pos;
             parser->has_token = 0;
-            condition = bc_parse_expression(parser, 1, 0);
+            condition = bc_evaluate(parser, 1, 0);
             if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
                 return;
             }
@@ -2042,14 +1529,16 @@ static void bc_parse_for(BcParser *parser, int execute) {
         parser->has_token = 0;
         if (!condition_true) {
             bc_parse_statement(parser, 0);
-            body_end = parser->pos;
-            break;
+            return;
+        }
+        if (++iterations > BC_MAX_LOOP_ITERATIONS) {
+            bc_set_error(parser, "loop iteration limit exceeded");
+            return;
         }
 
         parser->loop_depth += 1U;
         bc_parse_statement(parser, 1);
         parser->loop_depth -= 1U;
-        body_end = parser->pos;
 
         if (parser->flow_signal == BC_FLOW_BREAK) {
             parser->flow_signal = BC_FLOW_NONE;
@@ -2063,15 +1552,21 @@ static void bc_parse_for(BcParser *parser, int execute) {
         if (has_step) {
             parser->pos = step_pos;
             parser->has_token = 0;
-            (void)bc_parse_expression(parser, 1, 0);
+            (void)bc_evaluate(parser, 1, 0);
             if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
                 return;
             }
         }
     }
 
-    parser->pos = body_end;
-    parser->has_token = 0;
+}
+
+static int bc_statement_end(BcParser *parser) {
+    BcTokenType type = bc_peek_token(parser)->type;
+    if (type == BC_TOKEN_SEMICOLON || type == BC_TOKEN_NEWLINE ||
+        type == BC_TOKEN_RBRACE || type == BC_TOKEN_EOF || type == BC_TOKEN_ELSE) return 1;
+    bc_set_error(parser, "expected statement separator");
+    return 0;
 }
 
 static void bc_parse_statement(BcParser *parser, int execute) {
@@ -2085,6 +1580,7 @@ static void bc_parse_statement(BcParser *parser, int execute) {
     type = bc_peek_token(parser)->type;
 
     if (type == BC_TOKEN_EOF || type == BC_TOKEN_RBRACE) {
+        bc_set_error(parser, "missing statement");
         bc_leave_nesting(parser);
         return;
     }
@@ -2115,6 +1611,7 @@ static void bc_parse_statement(BcParser *parser, int execute) {
 
     if (type == BC_TOKEN_BREAK || type == BC_TOKEN_CONTINUE) {
         parser->has_token = 0;
+        bc_statement_end(parser);
         if (execute) {
             if (parser->loop_depth == 0U) {
                 bc_set_error(parser, type == BC_TOKEN_BREAK ? "break outside loop" : "continue outside loop");
@@ -2126,96 +1623,48 @@ static void bc_parse_statement(BcParser *parser, int execute) {
         return;
     }
 
-    if (type == BC_TOKEN_PRINT) {
-        BcValue value;
-
-        parser->has_token = 0;
-        value = bc_parse_expression(parser, execute, 0);
-        if (execute && !parser->error) {
-            (void)bc_print_value(parser, value);
-        }
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    {
-        BcValue value;
-        int assigned = 0;
-
-        value = bc_parse_expression(parser, execute, &assigned);
-        if (execute && !parser->error && !assigned) {
-            (void)bc_print_value(parser, value);
-        }
+    int assigned = 0;
+    if (type == BC_TOKEN_PRINT) parser->has_token = 0;
+    BcValue value = bc_evaluate(parser, execute, &assigned);
+    if (bc_statement_end(parser) && execute && !parser->error && (!assigned || type == BC_TOKEN_PRINT)) {
+        bc_print_value(parser, value);
     }
 
     bc_leave_nesting(parser);
 }
 
-static int bc_read_stdin(char *buffer, size_t buffer_size) {
-    size_t used = 0;
-    char chunk[512];
-    long bytes_read;
-
-    while ((bytes_read = platform_read(0, chunk, sizeof(chunk))) > 0) {
-        size_t copy_size = (size_t)bytes_read;
-
-        if (used + copy_size + 1 > buffer_size) {
-            return -1;
+static int bc_read_program(int argi, int argc, char **argv, ToolByteBuffer *input) {
+    if (argi == argc) {
+        char chunk[8192];
+        long bytes;
+        while ((bytes = platform_read(0, chunk, sizeof(chunk))) > 0) {
+            if (tool_byte_buffer_append(input, chunk, (size_t)bytes) != 0) return -1;
         }
-
-        memcpy(buffer + used, chunk, copy_size);
-        used += copy_size;
-    }
-
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    buffer[used] = '\0';
-    return 0;
-}
-
-static int bc_join_arguments(int start_index, int argc, char **argv, char *buffer, size_t buffer_size) {
-    size_t used = 0;
-    int i;
-
-    if (buffer_size == 0) {
-        return -1;
-    }
-
-    buffer[0] = '\0';
-
-    for (i = start_index; i < argc; ++i) {
-        size_t arg_len = rt_strlen(argv[i]);
-
-        if (used + arg_len + 2 > buffer_size) {
-            return -1;
+        if (bytes < 0) return -1;
+    } else {
+        for (int i = argi; i < argc; ++i) {
+            if (i != argi && tool_byte_buffer_append_char(input, ' ') != 0) return -1;
+            if (tool_byte_buffer_append_cstr(input, argv[i]) != 0) return -1;
         }
-
-        if (used > 0) {
-            buffer[used++] = ' ';
-        }
-
-        memcpy(buffer + used, argv[i], arg_len);
-        used += arg_len;
-        buffer[used] = '\0';
     }
-
-    return 0;
+    return tool_byte_buffer_terminate(input);
 }
 
 int main(int argc, char **argv) {
-    static char input[BC_INPUT_CAPACITY];
-    static BcEnv env;
-    BcParser parser;
+    ToolByteBuffer input = {0};
+    BcEnv env = {0};
+    BcParser parser = {0};
     ToolOptState opt;
     int math_mode = 0;
     int opt_result;
 
-    tool_opt_init(&opt, argc, argv, tool_base_name(argv[0]), "[-l] [program]");
+    tool_opt_init(&opt, argc, argv, tool_base_name(argv[0]), "[-l] [--json] [--] [program]");
     while ((opt_result = tool_opt_next(&opt)) == TOOL_OPT_FLAG) {
         if (rt_strcmp(opt.flag, "-l") == 0) {
             math_mode = 1;
+        } else if (tool_ascii_is_digit(opt.flag[1]) || opt.flag[1] == '.' || opt.flag[1] == '(') {
+            --opt.argi;
+            break;
         } else {
             tool_write_error(opt.prog, "unknown option: ", opt.flag);
             tool_write_usage(opt.prog, opt.usage_suffix);
@@ -2223,33 +1672,21 @@ int main(int argc, char **argv) {
         }
     }
     if (opt_result == TOOL_OPT_HELP) {
-        tool_write_usage(tool_base_name(argv[0]), "[-l] [program]");
+        tool_write_usage(opt.prog, opt.usage_suffix);
         return 0;
     }
     if (opt_result == TOOL_OPT_ERROR) {
         return 1;
     }
 
-    if (opt.argi < argc) {
-        if (bc_join_arguments(opt.argi, argc, argv, input, BC_INPUT_CAPACITY) != 0) {
-            tool_write_error("bc", "expression too large", 0);
-            return 1;
-        }
-    } else if (bc_read_stdin(input, BC_INPUT_CAPACITY) != 0) {
-        tool_write_error("bc", "failed to read input", 0);
-        return 1;
-    }
-
-    bc_env_init(&env, math_mode);
-    parser.text = input;
-    parser.pos = 0;
-    parser.error = 0;
-    parser.message = 0;
     parser.env = &env;
-    parser.has_token = 0;
-    parser.nesting_depth = 0U;
-    parser.flow_signal = BC_FLOW_NONE;
-    parser.loop_depth = 0U;
+    bc_env_init(&parser, math_mode);
+    if (bc_read_program(opt.argi, argc, argv, &input) != 0) {
+        bc_set_error(&parser, "failed to read input");
+    } else {
+        parser.text = (const char *)input.data;
+        if (rt_strlen(parser.text) != input.size) bc_set_error(&parser, "NUL byte in program");
+    }
 
     while (!parser.error) {
         bc_skip_statement_separators(&parser);
@@ -2267,6 +1704,11 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (tool_output_buffer_flush(&env.output) != 0) bc_set_error(&parser, "failed to write output");
+    tool_byte_buffer_free(&input);
+    tool_byte_buffer_free(&env.text);
+    for (size_t i = 0; i < env.var_count; ++i) tool_byte_buffer_free(&env.vars[i].storage);
+    rt_arena_destroy(&env.temporaries);
     if (parser.error) {
         tool_write_error("bc", parser.message != 0 ? parser.message : "syntax error", 0);
         return 1;
