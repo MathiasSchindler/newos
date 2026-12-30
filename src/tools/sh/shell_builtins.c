@@ -1,5 +1,6 @@
 #include "shell_shared.h"
 #include "tool_echo.h"
+#include "tool_printf.h"
 #include "tool_test.h"
 
 static char *traps[32];
@@ -137,14 +138,15 @@ static int lookup(const char *name) {
     return sh_resolve_shell_command_path(name, path, sizeof(path)) || rt_write_line(1, path);
 }
 
-static int run(ShCommand *cmd) {
+static int run(ShCommand *cmd, int output_fd) {
     char **argv = cmd->argv;
     int argc = cmd->argc;
     const char *name = argv[0];
     unsigned long long value = 0;
     if (!rt_strcmp(name, ":") || !rt_strcmp(name, "true")) return 0;
     if (!rt_strcmp(name, "false")) return 1;
-    if (!rt_strcmp(name, "echo")) return tool_echo(argc, argv);
+    if (!rt_strcmp(name, "echo")) return tool_echo(output_fd, argc, argv);
+    if (!rt_strcmp(name, "printf")) return tool_printf(output_fd, argc, argv);
     if (!rt_strcmp(name, "[") || !rt_strcmp(name, "test")) {
         if (*name == '[' && (argc < 2 || rt_strcmp(argv[--argc], "]"))) return -1;
         int status = test_run_expression(argc - 1, argv + 1);
@@ -243,8 +245,8 @@ static int run(ShCommand *cmd) {
     return -1;
 }
 
-int sh_builtin(ShCommand *cmd) {
-    int status = run(cmd);
+int sh_builtin(ShCommand *cmd, int output_fd) {
+    int status = run(cmd, output_fd);
     if (status >= 0) return status;
     tool_write_error("sh", "invalid arguments or operation failed: ", cmd->argv[0]);
     return 2;

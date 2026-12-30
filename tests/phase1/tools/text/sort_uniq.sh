@@ -373,11 +373,15 @@ for mode in -n -mn; do
     assert_files_equal "$WORK_DIR/merged.expected" "$WORK_DIR/left" "sort overwrote -o despite failed input"
 done
 
-# Cross the real line-count threshold, then the text limit with a single record.
-awk 'BEGIN { for (i = 0; i < 131080; ++i) print i % 7, i }' > "$WORK_DIR/spill.txt"
-printf '0 0\n1 1\n2 2\n3 3\n4 4\n5 5\n6 6\n' > "$WORK_DIR/spill.expected"
+# Cross the run budget and merge a tail containing both new and repeated keys.
+awk 'BEGIN { for (i = 0; i < 320000; ++i) print i % 7, i; print "-1 tail"; print "8 last" }' > "$WORK_DIR/spill.txt"
+printf '%s\n' '-1 tail' '0 0' '1 1' '2 2' '3 3' '4 4' '5 5' '6 6' '8 last' > "$WORK_DIR/spill.expected"
 NEWOS_SORT_WORKERS=3 "$sort_bin" -nu "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.out"
 assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.out" "sort -u lost stable representatives across runs"
+awk 'BEGIN { for (i = 0; i < 3000; ++i) print (i % 3) - 1, i }' > "$WORK_DIR/ties"
+awk 'BEGIN { for (j = 2; j >= 0; --j) for (i = j; i < 3000; i += 3) print j - 1, i }' > "$WORK_DIR/ties.expected"
+"$sort_bin" -nr "$WORK_DIR/ties" > "$WORK_DIR/ties.out"
+assert_files_equal "$WORK_DIR/ties.expected" "$WORK_DIR/ties.out" "sort -nr reversed equal records or confused signed keys"
 printf 'z%04194304d\na' 0 > "$WORK_DIR/oversize"
 "$sort_bin" "$WORK_DIR/oversize" > "$WORK_DIR/oversize.out"
 printf 'a\nz%04194304d\n' 0 > "$WORK_DIR/oversize.expected"

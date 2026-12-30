@@ -35,7 +35,7 @@ script path it runs the file non-interactively.
 - defaults and alternatives (`${x:-word}`, `${x:+word}`, `${x:=word}`),
   byte lengths (`${#x}`), prefix/suffix removal (`#`, `##`, `%`, `%%`),
   integer arithmetic `$((...))`, and command substitution `$(...)`
-- builtins `:`, `true`, `false`, `echo`, `test`, `[`, `cd`, `exit`,
+- builtins `:`, `true`, `false`, `echo`, `printf`, `test`, `[`, `cd`, `exit`,
   `history`, `set`, `shift`, `alias` and `command -v`
 - background jobs with `&`, `$!`, `jobs`, `fg`, `bg`, `wait [PID ...]`,
   and `trap ACTION EXIT` or `trap ACTION SIGNAL ...`

@@ -151,6 +151,14 @@ i=0; while(i<10000) i=i+1; i
 x=3<5; x; 2^3^2' > "$WORK_DIR/control.out"
 printf '1000000000000001\n1000000000000001\n2\n3\n5\n10000\n1\n3\n512\n' > "$WORK_DIR/control.expected"
 assert_files_equal "$WORK_DIR/control.expected" "$WORK_DIR/control.out" "bc lost variable values, loop position, or precedence"
+"$bc_bin" 'for(i=0;i<3;i=i+1){10; if(i==0) ibase=2 else ibase=A}
+x=999999998; for(i=0;i<4;i=i+1){x=x+1;x}; x=x-3; x
+for(j=0;j<2;j=j+1){for(k=0;k<4;k=k+1){if(k==1) continue; if(k==3) break; j*10+k}}
+if(0) 1/0; -1.20+0.20; 999999999*999999999' > "$WORK_DIR/compiled"
+printf '10\n2\n10\n999999999\n1000000000\n1000000001\n1000000002\n999999999\n0\n2\n10\n12\n-1.00\n999999998000000001\n' > "$WORK_DIR/compiled.expected"
+assert_files_equal "$WORK_DIR/compiled.expected" "$WORK_DIR/compiled" "bc reused stale literals, lost loop flow or failed to promote arithmetic"
+if "$bc_bin" 'for(i=0;i<2;i=i+1) scale=i*300' >/dev/null 2>"$WORK_DIR/error"; then fail "bc skipped validation of repeated setting assignments"; fi
+assert_file_contains "$WORK_DIR/error" 'scale out of range' "bc missing repeated assignment error"
 
 "$bc_bin" -l 'scale=10; s(1000); c(-1000); e(100)' > "$WORK_DIR/math.out"
 printf '0.8268795405\n0.5623790762\n26881171418161354484126255515800135873611118.7737419224\n' > "$WORK_DIR/math.expected"

@@ -21,25 +21,14 @@ static int is_echo_option(const char *arg) {
     return 1;
 }
 
-static int append_output_char(char *buffer, size_t buffer_size, size_t *length_io, char ch) {
-    if (*length_io >= buffer_size) {
-        if (rt_write_all(1, buffer, *length_io)) return -1;
-        *length_io = 0;
-    }
-
-    buffer[*length_io] = ch;
-    *length_io += 1;
-    return 0;
-}
-
-static int write_escaped_text(const char *text, char *buffer, size_t buffer_size, size_t *length_io, int *stop_output) {
+static int write_escaped_text(const char *text, ToolOutputBuffer *output, int *stop_output) {
     size_t i = 0;
 
     while (text[i] != '\0') {
         char ch = text[i];
 
         if (ch != '\\') {
-            if (append_output_char(buffer, buffer_size, length_io, ch) != 0) {
+            if (tool_output_buffer_write_char(output, ch) != 0) {
                 return -1;
             }
             i += 1;
@@ -48,7 +37,7 @@ static int write_escaped_text(const char *text, char *buffer, size_t buffer_size
 
         i += 1;
         if (text[i] == '\0') {
-            return append_output_char(buffer, buffer_size, length_io, '\\');
+            return tool_output_buffer_write_char(output, '\\');
         }
 
         ch = text[i];
@@ -83,8 +72,7 @@ static int write_escaped_text(const char *text, char *buffer, size_t buffer_size
             }
 
             if (digits == 0) {
-                if (append_output_char(buffer, buffer_size, length_io, '\\') != 0 ||
-                    append_output_char(buffer, buffer_size, length_io, 'x') != 0) {
+                if (tool_output_buffer_write(output, "\\x", 2) != 0) {
                     return -1;
                 }
                 i += 1;
@@ -104,12 +92,12 @@ static int write_escaped_text(const char *text, char *buffer, size_t buffer_size
 
             ch = (char)value;
         } else if (ch != '\\') {
-            if (append_output_char(buffer, buffer_size, length_io, '\\') != 0) {
+            if (tool_output_buffer_write_char(output, '\\') != 0) {
                 return -1;
             }
         }
 
-        if (append_output_char(buffer, buffer_size, length_io, ch) != 0) {
+        if (tool_output_buffer_write_char(output, ch) != 0) {
             return -1;
         }
 
@@ -119,9 +107,9 @@ static int write_escaped_text(const char *text, char *buffer, size_t buffer_size
     return 0;
 }
 
-static int tool_echo(int argc, char **argv) {
-    char output[4096];
-    size_t output_len = 0;
+static int tool_echo(int fd, int argc, char **argv) {
+    ToolOutputBuffer output;
+    tool_output_buffer_init(&output, fd);
     int i = 1;
     int trailing_newline = 1;
     int interpret_escapes = 0;
@@ -144,34 +132,26 @@ static int tool_echo(int argc, char **argv) {
     }
 
     for (; i < argc && !stop_output; ++i) {
-        size_t j;
-
-        if (!first_argument && append_output_char(output, sizeof(output), &output_len, ' ') != 0) {
+        if (!first_argument && tool_output_buffer_write_char(&output, ' ') != 0) {
             return 1;
         }
 
         if (interpret_escapes) {
-            if (write_escaped_text(argv[i], output, sizeof(output), &output_len, &stop_output) != 0) {
+            if (write_escaped_text(argv[i], &output, &stop_output) != 0) {
                 return 1;
             }
-        } else {
-            for (j = 0; argv[i][j] != '\0'; ++j) {
-                if (append_output_char(output, sizeof(output), &output_len, argv[i][j]) != 0) {
-                    return 1;
-                }
-            }
-        }
+        } else if (tool_output_buffer_write_cstr(&output, argv[i])) return 1;
 
         first_argument = 0;
     }
 
     if (trailing_newline && !stop_output) {
-        if (append_output_char(output, sizeof(output), &output_len, '\n') != 0) {
+        if (tool_output_buffer_write_char(&output, '\n') != 0) {
             return 1;
         }
     }
 
-    return rt_write_all(1, output, output_len) == 0 ? 0 : 1;
+    return tool_output_buffer_flush(&output) != 0;
 }
 
 #endif

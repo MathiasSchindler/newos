@@ -124,7 +124,7 @@ static int here_input(const char *text) {
     return input;
 }
 
-static int redirect(ShWord *w, const char *path) {
+static int redirect(ShWord *w, const char *path, int *direct) {
     if (w->type == SH_DUP) {
         if (!rt_strcmp(path, "-")) return platform_close(w->fd);
         if (path[0] < '0' || path[0] > '2' || path[1]) return -1;
@@ -134,16 +134,27 @@ static int redirect(ShWord *w, const char *path) {
              w->type == SH_IN ? platform_open_read(path) :
              w->type == SH_APPEND ? platform_open_append(path, 0666U) : platform_open_write_mode(path, 0666U, 1);
     if (fd < 0) return -1;
+    if (direct) {
+        *direct = fd;
+        return 0;
+    }
     if (fd == w->fd) return 0;
     int error = platform_replace_fd(fd, w->fd) < 0;
     platform_close(fd);
     return error ? -1 : 0;
 }
 
-static int redirects(ShWord *words, int *saved) {
+static int redirects(ShWord *words, int *saved, int *direct) {
     for (ShWord *w = words; w; w = w->next) {
         if (w->type == SH_WORD) continue;
-        if (saved && saved[w->fd] == -1) {
+        /* A sole stdout redirect for an output builtin needs no save/dup/restore.
+           Still open the target anew on every invocation, including appends. */
+        if (direct && w->fd == 1 && (w->type == SH_OUT || w->type == SH_APPEND)) {
+            ShWord *rest = w->next;
+            while (rest && rest->type == SH_WORD) rest = rest->next;
+            if (rest) direct = 0;
+        } else direct = 0;
+        if (!direct && saved && saved[w->fd] == -1) {
             int copy = platform_save_fd(w->fd);
             if (copy < 0) return -1;
             saved[w->fd] = copy;
@@ -154,7 +165,7 @@ static int redirects(ShWord *words, int *saved) {
             if (!w->here) return -1;
             error = *w->text == '\'' || *w->text == '"' ? sh_arg(&path, w->here) : sh_expand(&path, w->here, SH_DOCUMENT);
         } else error = sh_expand(&path, w->text, SH_SCALAR);
-        if (!error) error = redirect(w, path.argv[0]);
+        if (!error) error = redirect(w, path.argv[0], direct);
         sh_free_args(&path);
         if (error) return -1;
     }
@@ -321,8 +332,11 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
         if (!restore) { rt_write_line(2, "sh: out of memory"); return 1; }
         rt_memset(restore, 0, (size_t)env->argc * sizeof(*restore));
     }
-    int status = 0;
-    if (redirects(node->words, child ? 0 : saved)) {
+    int status = 0, output_fd = 1;
+    int direct = !child && !env->argc && cmd->argc &&
+                 (!rt_strcmp(cmd->argv[0], "printf") || !rt_strcmp(cmd->argv[0], "echo")) &&
+                 !sh_lookup_shell_function(cmd->argv[0]);
+    if (redirects(node->words, child ? 0 : saved, direct ? &output_fd : 0)) {
         rt_write_line(2, "sh: redirection failed");
         status = 1;
     } else if (node->type != SH_SIMPLE) status = compound(node);
@@ -333,8 +347,12 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
     else {
         ShNode *body = sh_lookup_shell_function(cmd->argv[0]);
         if (body) status = sh_call(body, cmd);
-        else if (tool_is_shell_builtin_name(cmd->argv[0])) status = sh_builtin(cmd);
+        else if (tool_is_shell_builtin_name(cmd->argv[0])) status = sh_builtin(cmd, output_fd);
         else status = external(cmd);
+    }
+    if (output_fd >= 0 && output_fd != 1 && platform_close(output_fd)) {
+        rt_write_line(2, "sh: cannot close redirected output");
+        status = 1;
     }
     if (restore) {
         for (int i = env->argc - 1; i >= 0; --i) {

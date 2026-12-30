@@ -51,6 +51,22 @@ assert_files_equal expected actual "shell source, return, conditions or loop sta
 "$shell" -c 'set -- "a b" "" "c"; printf "<%s>\n" "$@"; set --; for x in "$@"; do exit 1; done' > actual
 printf '<a b>\n<>\n<c>\n' > expected
 assert_files_equal expected actual "quoted positional arguments"
+PATH=/no-such-tool-directory "$shell" -c '
+    command -v printf
+    printf "%04d:" 7 > "$1"
+    printf "%b" "a\000b" >> "$1"
+    printf "%s\n" after
+    printf "%d" bad 2>bad.err && exit 8
+    printf "ok\n" >> "$1"
+' test 'direct out' > actual
+printf 'printf\nafter\n' > expected
+assert_files_equal expected actual "builtin printf lookup, error status or descriptor restoration"
+printf '0007:a\000bok\n' > expected
+assert_files_equal expected 'direct out' "builtin printf lost binary data or appended to the wrong file"
+"$shell" -c 'printf before > one > two; printf after >> one; echo tail >> two; printf "%s" visible' > actual
+assert_text_equals "$(cat one)" after "multiple redirects changed the first target"
+assert_text_equals "$(cat two)" beforetail "multiple redirects changed the final target"
+assert_text_equals "$(cat actual)" visible "builtin redirect leaked to stdout"
 "$shell" -c 'value=$1; echo "$value"; echo "$(echo "$value")"' test 'one | two > not-a-file $HOME' > actual
 printf '%s\n' 'one | two > not-a-file $HOME' 'one | two > not-a-file $HOME' > expected
 assert_files_equal expected actual "expanded data was reinterpreted as syntax"

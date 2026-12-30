@@ -2,6 +2,7 @@
 #include "concurrency.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/grep.h"
 
 #define GREP_DEFAULT_MAX_WORKERS 4U
 #define GREP_USAGE "[-EinvrcqloFw] [-A NUM] [-B NUM] [-C NUM] [--color[=WHEN]] [-e PATTERN]... [PATTERN] [file ...]"
@@ -13,7 +14,22 @@ typedef struct {
 } GrepPattern;
 
 typedef struct {
+    unsigned int child, sibling, fail, length;
+    unsigned char byte;
+} LiteralNode;
+
+typedef struct {
+    LiteralNode *nodes;
+    unsigned int root[256];
+    size_t longest;
+    unsigned int starts;
+    unsigned char first, second;
+    unsigned char skip[256];
+} LiteralSearch;
+
+typedef struct {
     ToolArray patterns;
+    LiteralSearch literals;
     int show_line_no;
     int ignore_case;
     int invert_match;
@@ -94,6 +110,79 @@ static int add_patterns(GrepOptions *options, const char *text) {
     }
 }
 
+static unsigned int transition(const LiteralSearch *search, unsigned int state, unsigned char ch) {
+    if (!state) return search->root[ch];
+    unsigned int i = search->nodes[state].child;
+    while (i && search->nodes[i].byte != ch) i = search->nodes[i].sibling;
+    return i;
+}
+
+/* Aho-Corasick with a dense root and sparse edges below it. Only the
+   longest suffix at a given end position can win leftmost-longest. */
+static int prepare_literals(GrepOptions *options) {
+    LiteralSearch *search = &options->literals;
+    const GrepPattern *patterns = (const GrepPattern *)options->patterns.data;
+    size_t capacity = 1;
+    if (options->ignore_case || options->whole_word) return 0;
+    for (size_t i = 0; i < options->patterns.count; ++i) {
+        const ToolRegexPattern *p = &patterns[i].search;
+        if (!p->literal || !p->length) return 0;
+        if (p->length > (size_t)~0U - capacity) return -1;
+        capacity += p->length;
+    }
+    if (options->patterns.count == 1 && patterns->search.length <= 255) {
+        const ToolRegexPattern *p = &patterns->search;
+        size_t n = p->length;
+        search->longest = n;
+        rt_memset(search->skip, (int)n, sizeof(search->skip));
+        for (size_t i = 0; i + 1 < n; ++i)
+            search->skip[(unsigned char)p->pattern[i]] = (unsigned char)(n - 1 - i);
+        return 0;
+    }
+    LiteralNode *nodes = search->nodes = rt_malloc_array(capacity, sizeof(*nodes));
+    if (!nodes) return -1;
+    nodes[0] = (LiteralNode){0};
+    unsigned int count = 1;
+    for (size_t i = 0; i < options->patterns.count; ++i) {
+        const ToolRegexPattern *p = &patterns[i].search;
+        unsigned int state = 0;
+        for (size_t j = 0; j < p->length; ++j) {
+            unsigned char c = (unsigned char)p->pattern[j];
+            unsigned int next = transition(search, state, c);
+            if (!next) {
+                next = count++;
+                nodes[next] = (LiteralNode){.byte = c, .sibling = nodes[state].child};
+                nodes[state].child = next;
+                if (!state) {
+                    search->root[c] = next;
+                    if (!search->starts) search->first = c;
+                    search->second = c;
+                    ++search->starts;
+                }
+            }
+            state = next;
+        }
+        nodes[state].length = (unsigned int)p->length;
+        if (p->length > search->longest) search->longest = p->length;
+    }
+    unsigned int *queue = rt_malloc_array(count, sizeof(*queue));
+    if (!queue) return -1;
+    size_t end = 0;
+    for (unsigned int i = nodes[0].child; i; i = nodes[i].sibling) queue[end++] = i;
+    for (size_t at = 0; at < end; ++at) {
+        unsigned int parent = queue[at];
+        for (unsigned int i = nodes[parent].child; i; i = nodes[i].sibling) {
+            unsigned int f = nodes[parent].fail, next;
+            while (!(next = transition(search, f, nodes[i].byte)) && f) f = nodes[f].fail;
+            nodes[i].fail = next;
+            if (nodes[next].length > nodes[i].length) nodes[i].length = nodes[next].length;
+            queue[end++] = i;
+        }
+    }
+    rt_free(queue);
+    return 0;
+}
+
 static int prepare_patterns(GrepOptions *options) {
     for (size_t i = 0; i < options->patterns.count; ++i) {
         GrepPattern *pattern = tool_array_get(&options->patterns, i);
@@ -109,6 +198,10 @@ static int prepare_patterns(GrepOptions *options) {
             return -1;
         }
     }
+    if (prepare_literals(options)) {
+        report_error(GREP_MEMORY, 0);
+        return -1;
+    }
     return 0;
 }
 
@@ -121,7 +214,56 @@ static size_t next_character(const char *line, size_t pos) {
 static int find_next_match(const GrepOptions *options, const char *line, size_t length,
                            size_t pos, GrepMatch *match) {
     const GrepPattern *patterns = (const GrepPattern *)options->patterns.data;
+    const LiteralSearch *search = &options->literals;
     int found = 0;
+    if (search->nodes) {
+        unsigned int state = 0;
+        while (pos < length) {
+            if (!state && search->starts <= 2) {
+                pos += platform_grep_skip(line + pos, length - pos, search->first, search->second);
+                if (pos == length) break;
+            }
+            unsigned char c = (unsigned char)line[pos++];
+            unsigned int next;
+            while (!(next = transition(search, state, c)) && state) state = search->nodes[state].fail;
+            state = next;
+            size_t n = search->nodes[state].length;
+            if (n && (!found || pos - n <= match->start)) {
+                *match = (GrepMatch){pos - n, pos};
+                if (!options->only_matching && !options->color) return 1;
+                found = 1;
+            }
+            if (found && (!state || pos - match->start >= search->longest)) break;
+        }
+        return found;
+    }
+    if (search->longest) {
+        const char *needle = patterns->search.pattern;
+        size_t n = search->longest;
+        if (n > length - pos) return 0;
+        if (n <= 4) {
+            unsigned char first = (unsigned char)*needle;
+            while (pos <= length - n) {
+                pos += platform_grep_skip(line + pos, length - n - pos + 1, first, first);
+                if (pos > length - n) break;
+                if (n == 1 || !memcmp(line + pos + 1, needle + 1, n - 1)) {
+                    *match = (GrepMatch){pos, pos + n};
+                    return 1;
+                }
+                ++pos;
+            }
+            return 0;
+        }
+        while (pos <= length - n) {
+            unsigned char last = (unsigned char)line[pos + n - 1];
+            if (last == (unsigned char)needle[n - 1] && (n == 1 || !memcmp(line + pos, needle, n - 1))) {
+                *match = (GrepMatch){pos, pos + n};
+                return 1;
+            }
+            pos += search->skip[last];
+        }
+        return 0;
+    }
     for (size_t i = 0; i < options->patterns.count; ++i) {
         size_t start, end, from = pos;
         for (;;) {
@@ -280,11 +422,12 @@ static int grep_stream(int fd, GrepStream *stream) {
     while ((bytes = platform_read(fd, chunk, sizeof(chunk))) > 0) {
         size_t begin = 0U;
         for (size_t i = 0; i < (size_t)bytes; ++i) {
+            i += platform_grep_skip(chunk + i, (size_t)bytes - i, '\n', 0);
+            if (i == (size_t)bytes) break;
             if (!chunk[i]) {
                 result = GREP_BINARY;
                 goto done;
             }
-            if (chunk[i] != '\n') continue;
             chunk[i] = '\0';
             if (carry.size) {
                 if (tool_byte_buffer_append_text(&carry, chunk + begin, i - begin) != 0) {
@@ -547,6 +690,7 @@ int main(int argc, char **argv) {
     GrepOptions options = {0};
     tool_array_init(&options.patterns, sizeof(GrepPattern));
     int status = run_grep(argc, argv, &options);
+    rt_free(options.literals.nodes);
     for (size_t i = 0; i < options.patterns.count; ++i) {
         GrepPattern *pattern = tool_array_get(&options.patterns, i);
         tool_byte_buffer_free(&pattern->text);

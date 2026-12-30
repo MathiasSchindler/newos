@@ -19,6 +19,8 @@ expression by default; use `-E` for extended syntax.
 
 With `-e`, all remaining operands are files. Multiple patterns, including
 patterns separated by newlines, select a line if **any** pattern matches.
+Case-sensitive nonempty literal sets without `-w` share a single search
+automaton. `-o` and color output still select the leftmost, longest match.
 `-v` inverts the combined result. A matching line contributes only once to
 `-c`. Use `-e` or `--` when a pattern starts with a dash.
 

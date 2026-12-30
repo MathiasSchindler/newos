@@ -106,7 +106,7 @@ int sh_expand(ShCommand *cmd, const char *text, int mode);
 int sh_match(const char *pattern, const char *text);
 int sh_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count);
 int sh_capture(const char *text, ToolByteBuffer *buf);
-int sh_builtin(ShCommand *cmd);
+int sh_builtin(ShCommand *cmd, int output_fd);
 int sh_options(const char *flags, int invocation);
 ShJob *sh_find_job_by_id(int job_id);
 int sh_wait_job(ShJob *job);

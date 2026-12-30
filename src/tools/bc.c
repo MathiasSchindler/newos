@@ -34,6 +34,8 @@ typedef struct {
     int ibase_setting;
     int obase_setting;
     RtArena temporaries;
+    RtArena statements;
+    ToolArray code;
     ToolByteBuffer text;
     ToolOutputBuffer output;
 } BcEnv;
@@ -71,7 +73,8 @@ typedef enum {
     BC_TOKEN_FOR,
     BC_TOKEN_BREAK,
     BC_TOKEN_CONTINUE,
-    BC_TOKEN_PRINT
+    BC_TOKEN_PRINT,
+    BC_CALL
 } BcTokenType;
 
 typedef enum {
@@ -88,6 +91,34 @@ typedef struct {
 } BcToken;
 
 typedef struct {
+    BcTokenType type;
+    unsigned int arity;
+    union {
+        struct {
+            const char *name;
+            BcVar *binding;
+        };
+        struct {
+            size_t start, length;
+            int base;
+            BcValue cached;
+        } number;
+    };
+} BcOp;
+
+typedef struct {
+    size_t begin, end;
+    int assigned;
+} BcExpression;
+
+typedef struct BcStatement BcStatement;
+struct BcStatement {
+    BcTokenType type;
+    BcExpression init, expr, step;
+    BcStatement *body, *otherwise, *next;
+};
+
+typedef struct {
     const char *text;
     size_t pos;
     int error;
@@ -97,7 +128,6 @@ typedef struct {
     int has_token;
     unsigned int nesting_depth;
     BcFlowSignal flow_signal;
-    unsigned int loop_depth;
 } BcParser;
 
 static BcValue bc_make_int(unsigned int value) {
@@ -188,7 +218,22 @@ static int bc_get_ibase_setting(BcEnv *env) {
     return env->ibase_setting;
 }
 
+static int bc_small(BcValue v) {
+    return v.negative ? -(int)v.digit : (int)v.digit;
+}
+
 static BcValue bc_add_values(BcParser *parser, BcValue left, BcValue right) {
+    if (left.length <= 1U && right.length <= 1U && left.scale == right.scale) {
+        /* Two signed base-10^9 digits fit in a signed 32-bit sum. */
+        int sum = bc_small(left) + bc_small(right);
+        unsigned int n = (unsigned int)(sum < 0 ? -sum : sum);
+        if (n < BN_DIGIT_BASE) {
+            BcValue value = bc_make_int(n);
+            value.negative = sum < 0;
+            value.scale = left.scale;
+            return value;
+        }
+    }
     int scale = left.scale > right.scale ? left.scale : right.scale;
     Bignum a, b, result;
     bc_unpack(bc_rescale(parser, left, scale), &a);
@@ -202,6 +247,14 @@ static BcValue bc_sub_values(BcParser *parser, BcValue left, BcValue right) {
 }
 
 static BcValue bc_mul_values(BcParser *parser, BcValue left, BcValue right) {
+    if (!left.scale && !right.scale && left.length <= 1U && right.length <= 1U) {
+        unsigned long long product = (unsigned long long)left.digit * right.digit;
+        if (product < BN_DIGIT_BASE) {
+            BcValue value = bc_make_int((unsigned int)product);
+            value.negative = product && left.negative != right.negative;
+            return value;
+        }
+    }
     Bignum a, b, result;
     int scale = left.scale + right.scale;
     int target_scale = bc_get_scale_setting(parser->env);
@@ -261,6 +314,8 @@ static BcValue bc_mod_values(BcParser *parser, BcValue left, BcValue right) {
 }
 
 static int bc_compare_values(BcParser *parser, BcValue left, BcValue right) {
+    if (left.length <= 1U && right.length <= 1U && left.scale == right.scale)
+        return bc_small(left) - bc_small(right);
     int scale = left.scale > right.scale ? left.scale : right.scale;
     Bignum a, b;
     bc_unpack(bc_rescale(parser, left, scale), &a);
@@ -724,11 +779,19 @@ static size_t bc_find_var_index(BcEnv *env, const char *name) {
     return env->var_count;
 }
 
-static BcValue bc_get_var(BcParser *parser, const char *name) {
+static BcVar *bc_resolve(BcEnv *env, BcOp *op) {
+    if (!op->binding) {
+        size_t index = bc_find_var_index(env, op->name);
+        if (index < env->var_count) op->binding = &env->vars[index];
+    }
+    return op->binding;
+}
+
+static BcValue bc_get_var(BcParser *parser, BcOp *op) {
     BcEnv *env = parser->env;
-    size_t index = bc_find_var_index(env, name);
-    if (index == env->var_count) return bc_make_int(0);
-    BcValue value = env->vars[index].value;
+    BcVar *variable = bc_resolve(env, op);
+    if (!variable) return bc_make_int(0);
+    BcValue value = variable->value;
     if (value.length > 1U) {
         /* An assignment later in the same expression may overwrite this variable. */
         size_t bytes = value.length * sizeof(*value.digits);
@@ -798,6 +861,8 @@ static void bc_store_var(BcParser *parser, const char *name, BcValue value) {
 static void bc_env_init(BcParser *parser, int math_mode) {
     BcEnv *env = parser->env;
     rt_arena_init(&env->temporaries, 0U);
+    rt_arena_init(&env->statements, 0U);
+    tool_array_init(&env->code, sizeof(BcOp));
     tool_output_buffer_init(&env->output, 1);
     bc_store_var(parser, "scale", bc_make_int(math_mode ? 32 : 0));
     bc_store_var(parser, "ibase", bc_make_int(10));
@@ -900,7 +965,7 @@ static void bc_read_token(BcParser *parser) {
             if (ch == '.' && !saw_dot) {
                 saw_dot = 1;
             } else if (!(ch >= '0' && ch <= '9') && !(ch >= 'A' && ch <= 'F') &&
-                       !(parser->env->ibase_setting > 10 && ch >= 'a' && ch <= 'f')) {
+                       (!(ch >= 'a' && ch <= 'f') || (ch == 'e' && !rt_strncmp(parser->text + parser->pos, "else", 4)))) {
                 break;
             }
             ++parser->pos;
@@ -985,12 +1050,8 @@ static void bc_skip_statement_separators(BcParser *parser) {
     }
 }
 
-static BcValue bc_parse_expression(BcParser *parser, int evaluate, int *assigned_out);
-static void bc_parse_statement(BcParser *parser, int execute);
-
-static BcValue bc_number(BcParser *parser, const BcToken *token) {
-    const char *text = parser->text + token->start;
-    size_t length = token->length;
+static BcValue bc_number(BcParser *parser, size_t start, size_t length) {
+    const char *text = parser->text + start;
     unsigned int base = (unsigned int)bc_get_ibase_setting(parser->env);
     int scale = 0, fractional = 0;
     Bignum number;
@@ -1045,135 +1106,32 @@ static BcValue bc_number(BcParser *parser, const BcToken *token) {
     return bc_make_value_bn(parser, &number, scale);
 }
 
-static BcValue bc_parse_primary(BcParser *parser, BcToken token, int evaluate) {
-    if (parser->error) {
-        return bc_make_int(0);
+static BcValue bc_call(BcParser *parser, const char *name, unsigned int argc, const BcValue *args) {
+    int bessel = !rt_strcmp(name, "j") || !rt_strcmp(name, "bessel");
+    int gcd = !rt_strcmp(name, "gcd"), lcm = !rt_strcmp(name, "lcm");
+    int min = !rt_strcmp(name, "min"), max = !rt_strcmp(name, "max");
+    if (!argc || ((bessel || gcd || lcm || min || max) && argc != 2))
+        return bc_error(parser, "missing function argument");
+    BcValue arg = args[0];
+    if (bessel) return bc_math_bessel(parser, arg, args[1]);
+    if (gcd) return bc_math_gcd(parser, arg, args[1]);
+    if (lcm) return bc_math_lcm(parser, arg, args[1]);
+    if (min || max) {
+        int cmp = bc_compare_values(parser, arg, args[1]);
+        return (min ? cmp <= 0 : cmp >= 0) ? arg : args[1];
     }
-
-    if (token.type == BC_TOKEN_NUMBER) {
-        if (!evaluate) {
-            return bc_make_int(0);
-        }
-        return bc_number(parser, &token);
-    }
-
-    if (token.type == BC_TOKEN_IDENT) {
-        if (bc_match(parser, BC_TOKEN_LPAREN)) {
-            BcValue arg = bc_make_int(0);
-            BcValue second_arg = bc_make_int(0);
-            int has_arg = 0;
-            int has_second_arg = 0;
-
-            if (bc_peek_token(parser)->type != BC_TOKEN_RPAREN) {
-                has_arg = 1;
-                arg = bc_parse_expression(parser, evaluate, 0);
-                if (bc_match(parser, BC_TOKEN_COMMA)) {
-                    has_second_arg = 1;
-                    second_arg = bc_parse_expression(parser, evaluate, 0);
-                    if (bc_match(parser, BC_TOKEN_COMMA)) {
-                        bc_set_error(parser, "too many function arguments");
-                        return bc_make_int(0);
-                    }
-                }
-            }
-            if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-                return bc_make_int(0);
-            }
-
-            if (!evaluate) {
-                return bc_make_int(0);
-            }
-            if (!has_arg) {
-                bc_set_error(parser, "missing function argument");
-                return bc_make_int(0);
-            }
-            if (rt_strcmp(token.text, "j") == 0 || rt_strcmp(token.text, "bessel") == 0) {
-                if (!has_second_arg) {
-                    bc_set_error(parser, "missing function argument");
-                    return bc_make_int(0);
-                }
-                return bc_math_bessel(parser, arg, second_arg);
-            }
-            if (rt_strcmp(token.text, "gcd") == 0 || rt_strcmp(token.text, "lcm") == 0) {
-                if (!has_second_arg) {
-                    bc_set_error(parser, "missing function argument");
-                    return bc_make_int(0);
-                }
-                if (rt_strcmp(token.text, "gcd") == 0) {
-                    return bc_math_gcd(parser, arg, second_arg);
-                }
-                return bc_math_lcm(parser, arg, second_arg);
-            }
-            if (rt_strcmp(token.text, "min") == 0 || rt_strcmp(token.text, "max") == 0) {
-                int compare_result;
-                if (!has_second_arg) {
-                    bc_set_error(parser, "missing function argument");
-                    return bc_make_int(0);
-                }
-                compare_result = bc_compare_values(parser, arg, second_arg);
-                if (parser->error) {
-                    return bc_make_int(0);
-                }
-                if (rt_strcmp(token.text, "min") == 0) {
-                    return compare_result <= 0 ? arg : second_arg;
-                }
-                return compare_result >= 0 ? arg : second_arg;
-            }
-            if (has_second_arg) {
-                bc_set_error(parser, "too many function arguments");
-                return bc_make_int(0);
-            }
-            if (rt_strcmp(token.text, "sqrt") == 0) {
-                return bc_sqrt_value(parser, arg);
-            }
-            if (rt_strcmp(token.text, "s") == 0 || rt_strcmp(token.text, "sin") == 0) {
-                return bc_math_trig(parser, arg, 0);
-            }
-            if (rt_strcmp(token.text, "c") == 0 || rt_strcmp(token.text, "cos") == 0) {
-                return bc_math_trig(parser, arg, 1);
-            }
-            if (rt_strcmp(token.text, "a") == 0 || rt_strcmp(token.text, "atan") == 0) {
-                return bc_math_atan(parser, arg);
-            }
-            if (rt_strcmp(token.text, "l") == 0 || rt_strcmp(token.text, "ln") == 0 || rt_strcmp(token.text, "log") == 0) {
-                return bc_math_log(parser, arg);
-            }
-            if (rt_strcmp(token.text, "e") == 0 || rt_strcmp(token.text, "exp") == 0) {
-                return bc_math_exp(parser, arg);
-            }
-            if (rt_strcmp(token.text, "length") == 0) {
-                return bc_length_value(arg);
-            }
-            if (rt_strcmp(token.text, "scale") == 0) {
-                return bc_scale_value(arg);
-            }
-            if (rt_strcmp(token.text, "abs") == 0) {
-                return bc_math_abs(arg);
-            }
-            if (rt_strcmp(token.text, "fact") == 0 || rt_strcmp(token.text, "factorial") == 0) {
-                return bc_math_factorial(parser, arg);
-            }
-            bc_set_error(parser, "unknown function");
-            return bc_make_int(0);
-        }
-
-        if (!evaluate) {
-            return bc_make_int(0);
-        }
-        return bc_get_var(parser, token.text);
-    }
-
-    if (token.type == BC_TOKEN_LPAREN) {
-        BcValue value = bc_parse_expression(parser, evaluate, 0);
-
-        if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-            return bc_make_int(0);
-        }
-        return value;
-    }
-
-    bc_set_error(parser, "syntax error");
-    return bc_make_int(0);
+    if (argc > 1) return bc_error(parser, "too many function arguments");
+    if (!rt_strcmp(name, "sqrt")) return bc_sqrt_value(parser, arg);
+    if (!rt_strcmp(name, "s") || !rt_strcmp(name, "sin")) return bc_math_trig(parser, arg, 0);
+    if (!rt_strcmp(name, "c") || !rt_strcmp(name, "cos")) return bc_math_trig(parser, arg, 1);
+    if (!rt_strcmp(name, "a") || !rt_strcmp(name, "atan")) return bc_math_atan(parser, arg);
+    if (!rt_strcmp(name, "l") || !rt_strcmp(name, "ln") || !rt_strcmp(name, "log")) return bc_math_log(parser, arg);
+    if (!rt_strcmp(name, "e") || !rt_strcmp(name, "exp")) return bc_math_exp(parser, arg);
+    if (!rt_strcmp(name, "length")) return bc_length_value(arg);
+    if (!rt_strcmp(name, "scale")) return bc_scale_value(arg);
+    if (!rt_strcmp(name, "abs")) return bc_math_abs(arg);
+    if (!rt_strcmp(name, "fact") || !rt_strcmp(name, "factorial")) return bc_math_factorial(parser, arg);
+    return bc_error(parser, "unknown function");
 }
 
 static int bc_precedence(BcTokenType type) {
@@ -1214,22 +1172,55 @@ static BcValue bc_binary(BcParser *parser, BcTokenType type, BcValue left, BcVal
     }
 }
 
-static BcValue bc_parse_binary(BcParser *parser, int evaluate, int minimum, int *assigned_out) {
-    BcValue value;
+static void bc_emit(BcParser *parser, BcTokenType type, unsigned int arity, const BcToken *token) {
+    if (parser->error) return;
+    BcOp *op = tool_array_append(&parser->env->code);
+    if (!op) { bc_set_error(parser, "out of memory"); return; }
+    op->type = type;
+    op->arity = arity;
+    if (type == BC_TOKEN_NUMBER) {
+        op->number.start = token->start;
+        op->number.length = token->length;
+    } else if (token) {
+        size_t length = rt_strlen(token->text) + 1U;
+        char *name = rt_arena_alloc(&parser->env->statements, length);
+        if (!name) { bc_set_error(parser, "out of memory"); return; }
+        memcpy(name, token->text, length);
+        op->name = name;
+    }
+}
+
+/* Emit postfix instructions so long left-associative chains do not require
+   recursive evaluation. Each recursive parse level adds at most one operand. */
+static int bc_parse_binary(BcParser *parser, int minimum) {
     int assigned = 0;
-    if (bc_enter_nesting(parser) != 0) return bc_make_int(0);
+    if (bc_enter_nesting(parser) != 0) return 0;
     BcToken token = bc_take_token(parser);
     if (token.type == BC_TOKEN_PLUS || token.type == BC_TOKEN_MINUS || token.type == BC_TOKEN_NOT) {
-        value = bc_parse_binary(parser, evaluate, bc_precedence(BC_TOKEN_CARET) + 1, 0);
-        if (token.type == BC_TOKEN_MINUS) value = bc_negate(value);
-        if (token.type == BC_TOKEN_NOT) value = bc_make_int(!bc_value_truth(value));
+        bc_parse_binary(parser, bc_precedence(BC_TOKEN_CARET) + 1);
+        if (token.type != BC_TOKEN_PLUS) bc_emit(parser, token.type, 1, 0);
     } else if (token.type == BC_TOKEN_IDENT && minimum <= bc_precedence(BC_TOKEN_ASSIGN) &&
                bc_match(parser, BC_TOKEN_ASSIGN)) {
-        value = bc_parse_binary(parser, evaluate, bc_precedence(BC_TOKEN_ASSIGN), 0);
-        if (evaluate && !parser->error) bc_store_var(parser, token.text, value);
+        bc_parse_binary(parser, bc_precedence(BC_TOKEN_ASSIGN));
+        bc_emit(parser, BC_TOKEN_ASSIGN, 1, &token);
         assigned = 1;
+    } else if (token.type == BC_TOKEN_IDENT && bc_match(parser, BC_TOKEN_LPAREN)) {
+        unsigned int argc = 0;
+        if (bc_peek_token(parser)->type != BC_TOKEN_RPAREN) {
+            do {
+                if (++argc > 2) { bc_set_error(parser, "too many function arguments"); break; }
+                bc_parse_binary(parser, 1);
+            } while (bc_match(parser, BC_TOKEN_COMMA));
+        }
+        bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'");
+        bc_emit(parser, BC_CALL, argc, &token);
+    } else if (token.type == BC_TOKEN_NUMBER || token.type == BC_TOKEN_IDENT) {
+        bc_emit(parser, token.type, 0, &token);
+    } else if (token.type == BC_TOKEN_LPAREN) {
+        bc_parse_binary(parser, 1);
+        bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'");
     } else {
-        value = bc_parse_primary(parser, token, evaluate);
+        bc_set_error(parser, "syntax error");
     }
 
     while (!parser->error) {
@@ -1241,24 +1232,62 @@ static BcValue bc_parse_binary(BcParser *parser, int evaluate, int minimum, int 
             break;
         }
         parser->has_token = 0;
-        BcValue right = bc_parse_binary(parser, evaluate, precedence + (type != BC_TOKEN_CARET), 0);
-        if (evaluate && !parser->error) value = bc_binary(parser, type, value, right);
+        bc_parse_binary(parser, precedence + (type != BC_TOKEN_CARET));
+        bc_emit(parser, type, 2, 0);
         assigned = 0;
     }
-    if (assigned_out) *assigned_out = assigned;
     bc_leave_nesting(parser);
-    return value;
+    return assigned;
 }
 
-static BcValue bc_parse_expression(BcParser *parser, int evaluate, int *assigned_out) {
-    return bc_parse_binary(parser, evaluate, 1, assigned_out);
+static BcExpression bc_expression(BcParser *parser) {
+    BcExpression expr;
+    expr.begin = parser->env->code.count;
+    expr.assigned = bc_parse_binary(parser, 1);
+    expr.end = parser->env->code.count;
+    return expr;
 }
 
-/* Nested subexpressions share temporaries. Only statement boundaries and
-   loop clauses are allowed to discard the preceding expression's values. */
-static BcValue bc_evaluate(BcParser *parser, int execute, int *assigned) {
-    rt_arena_reset(&parser->env->temporaries);
-    return bc_parse_expression(parser, execute, assigned);
+static BcValue bc_evaluate(BcParser *parser, BcExpression expr) {
+    BcEnv *env = parser->env;
+    BcOp *code = (BcOp *)env->code.data;
+    BcValue stack[BC_MAX_PARSE_DEPTH];
+    size_t depth = 0;
+    if (env->temporaries.blocks) rt_arena_reset(&env->temporaries);
+    for (size_t i = expr.begin; i < expr.end && !parser->error; ++i) {
+        BcOp *op = code + i;
+        if (op->arity > depth || (depth == BC_MAX_PARSE_DEPTH && !op->arity))
+            return bc_error(parser, "invalid expression depth");
+        depth -= op->arity;
+        BcValue *args = &stack[depth++];
+        if (op->type == BC_TOKEN_NUMBER) {
+            /* ibase may change between iterations. Only inline digits survive
+               the temporary arena reset at the next expression boundary. */
+            if (op->number.base == env->ibase_setting) *args = op->number.cached;
+            else {
+                *args = bc_number(parser, op->number.start, op->number.length);
+                if (args->length <= 1U) {
+                    op->number.cached = *args;
+                    op->number.base = env->ibase_setting;
+                }
+            }
+        } else if (op->type == BC_TOKEN_IDENT) *args = bc_get_var(parser, op);
+        else if (op->type == BC_TOKEN_ASSIGN) {
+            /* Ordinary variable slots never move. Settings must still go
+               through validation, and large values need owned storage. */
+            if (op->binding && args->length <= 1U) op->binding->value = *args;
+            else {
+                bc_store_var(parser, op->name, *args);
+                if (!op->binding && rt_strcmp(op->name, "scale") && rt_strcmp(op->name, "ibase") &&
+                    rt_strcmp(op->name, "obase")) bc_resolve(env, op);
+            }
+        }
+        else if (op->type == BC_CALL) *args = bc_call(parser, op->name, op->arity, args);
+        else if (op->arity == 2) *args = bc_binary(parser, op->type, args[0], args[1]);
+        else if (op->type == BC_TOKEN_MINUS) *args = bc_negate(*args);
+        else *args = bc_make_int(!bc_value_truth(*args));
+    }
+    return depth == 1 ? stack[0] : bc_error(parser, "invalid expression");
 }
 
 static int bc_format_decimal(BcValue value, ToolByteBuffer *text) {
@@ -1373,194 +1402,6 @@ static void bc_print_value(BcParser *parser, BcValue value) {
     bc_store_var(parser, "last", value);
 }
 
-static void bc_parse_block(BcParser *parser, int execute) {
-    if (bc_expect(parser, BC_TOKEN_LBRACE, "missing '{'") != 0) {
-        return;
-    }
-
-    while (!parser->error) {
-        bc_skip_statement_separators(parser);
-        if (bc_match(parser, BC_TOKEN_RBRACE)) {
-            return;
-        }
-        if (bc_peek_token(parser)->type == BC_TOKEN_EOF) {
-            bc_set_error(parser, "missing '}'");
-            return;
-        }
-        bc_parse_statement(parser, execute && parser->flow_signal == BC_FLOW_NONE);
-    }
-}
-
-static void bc_parse_if(BcParser *parser, int execute) {
-    int condition;
-
-    parser->has_token = 0;
-    if (bc_expect(parser, BC_TOKEN_LPAREN, "missing '('") != 0) {
-        return;
-    }
-    condition = bc_value_truth(bc_evaluate(parser, execute, 0));
-    if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-        return;
-    }
-
-    bc_parse_statement(parser, execute && condition);
-    BcParser after_body = *parser;
-    bc_skip_statement_separators(parser);
-    if (bc_match(parser, BC_TOKEN_ELSE)) {
-        bc_parse_statement(parser, execute && !condition);
-    } else if (!parser->error) {
-        *parser = after_body;
-    }
-}
-
-static void bc_parse_while(BcParser *parser, int execute) {
-    size_t condition_pos;
-    unsigned long long iterations = 0ULL;
-
-    parser->has_token = 0;
-    if (bc_expect(parser, BC_TOKEN_LPAREN, "missing '('") != 0) {
-        return;
-    }
-    condition_pos = parser->pos;
-
-    if (!execute) {
-        (void)bc_evaluate(parser, 0, 0);
-        if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-            return;
-        }
-        bc_parse_statement(parser, 0);
-        return;
-    }
-
-    while (!parser->error) {
-        BcValue condition;
-
-        parser->pos = condition_pos;
-        parser->has_token = 0;
-        condition = bc_evaluate(parser, 1, 0);
-        if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-            return;
-        }
-        if (!bc_value_truth(condition)) {
-            bc_parse_statement(parser, 0);
-            return;
-        }
-        if (++iterations > BC_MAX_LOOP_ITERATIONS) {
-            bc_set_error(parser, "loop iteration limit exceeded");
-            return;
-        }
-        parser->loop_depth += 1U;
-        bc_parse_statement(parser, 1);
-        parser->loop_depth -= 1U;
-
-        if (parser->flow_signal == BC_FLOW_BREAK) {
-            parser->flow_signal = BC_FLOW_NONE;
-            break;
-        }
-        if (parser->flow_signal == BC_FLOW_CONTINUE) {
-            parser->flow_signal = BC_FLOW_NONE;
-            continue;
-        }
-    }
-
-}
-
-static void bc_parse_for(BcParser *parser, int execute) {
-    size_t condition_pos;
-    size_t step_pos;
-    size_t body_pos;
-    int has_condition = 0;
-    int has_step = 0;
-    unsigned long long iterations = 0ULL;
-
-    parser->has_token = 0;
-    if (bc_expect(parser, BC_TOKEN_LPAREN, "missing '('") != 0) {
-        return;
-    }
-
-    if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) {
-        (void)bc_evaluate(parser, execute, 0);
-    }
-    if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
-        return;
-    }
-
-    condition_pos = parser->pos;
-    if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) {
-        has_condition = 1;
-        (void)bc_evaluate(parser, 0, 0);
-    }
-    if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
-        return;
-    }
-
-    step_pos = parser->pos;
-    if (bc_peek_token(parser)->type != BC_TOKEN_RPAREN) {
-        has_step = 1;
-        (void)bc_evaluate(parser, 0, 0);
-    }
-    if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-        return;
-    }
-
-    body_pos = parser->pos;
-
-    if (!execute) {
-        bc_parse_statement(parser, 0);
-        return;
-    }
-
-    while (!parser->error) {
-        int condition_true = 1;
-
-        if (has_condition) {
-            BcValue condition;
-
-            parser->pos = condition_pos;
-            parser->has_token = 0;
-            condition = bc_evaluate(parser, 1, 0);
-            if (bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'") != 0) {
-                return;
-            }
-            condition_true = bc_value_truth(condition);
-        }
-
-        parser->pos = body_pos;
-        parser->has_token = 0;
-        if (!condition_true) {
-            bc_parse_statement(parser, 0);
-            return;
-        }
-        if (++iterations > BC_MAX_LOOP_ITERATIONS) {
-            bc_set_error(parser, "loop iteration limit exceeded");
-            return;
-        }
-
-        parser->loop_depth += 1U;
-        bc_parse_statement(parser, 1);
-        parser->loop_depth -= 1U;
-
-        if (parser->flow_signal == BC_FLOW_BREAK) {
-            parser->flow_signal = BC_FLOW_NONE;
-            break;
-        }
-
-        if (parser->flow_signal == BC_FLOW_CONTINUE) {
-            parser->flow_signal = BC_FLOW_NONE;
-        }
-
-        if (has_step) {
-            parser->pos = step_pos;
-            parser->has_token = 0;
-            (void)bc_evaluate(parser, 1, 0);
-            if (bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'") != 0) {
-                return;
-            }
-        }
-    }
-
-}
-
 static int bc_statement_end(BcParser *parser) {
     BcTokenType type = bc_peek_token(parser)->type;
     if (type == BC_TOKEN_SEMICOLON || type == BC_TOKEN_NEWLINE ||
@@ -1569,68 +1410,92 @@ static int bc_statement_end(BcParser *parser) {
     return 0;
 }
 
-static void bc_parse_statement(BcParser *parser, int execute) {
-    BcTokenType type;
-
-    if (bc_enter_nesting(parser) != 0) {
-        return;
+static BcStatement *bc_parse_statement(BcParser *parser) {
+    if (parser->error || bc_enter_nesting(parser)) return 0;
+    BcStatement *st = rt_arena_alloc(&parser->env->statements, sizeof(*st));
+    if (!st) {
+        bc_set_error(parser, "out of memory");
+        bc_leave_nesting(parser);
+        return 0;
     }
-
+    rt_memset(st, 0, sizeof(*st));
     bc_skip_statement_separators(parser);
-    type = bc_peek_token(parser)->type;
-
+    BcTokenType type = st->type = bc_peek_token(parser)->type;
     if (type == BC_TOKEN_EOF || type == BC_TOKEN_RBRACE) {
         bc_set_error(parser, "missing statement");
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    if (type == BC_TOKEN_LBRACE) {
-        bc_parse_block(parser, execute);
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    if (type == BC_TOKEN_IF) {
-        bc_parse_if(parser, execute);
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    if (type == BC_TOKEN_WHILE) {
-        bc_parse_while(parser, execute);
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    if (type == BC_TOKEN_FOR) {
-        bc_parse_for(parser, execute);
-        bc_leave_nesting(parser);
-        return;
-    }
-
-    if (type == BC_TOKEN_BREAK || type == BC_TOKEN_CONTINUE) {
-        parser->has_token = 0;
-        bc_statement_end(parser);
-        if (execute) {
-            if (parser->loop_depth == 0U) {
-                bc_set_error(parser, type == BC_TOKEN_BREAK ? "break outside loop" : "continue outside loop");
-            } else {
-                parser->flow_signal = type == BC_TOKEN_BREAK ? BC_FLOW_BREAK : BC_FLOW_CONTINUE;
+    } else if (bc_match(parser, BC_TOKEN_LBRACE)) {
+        BcStatement **next = &st->body;
+        while (!parser->error) {
+            bc_skip_statement_separators(parser);
+            if (bc_match(parser, BC_TOKEN_RBRACE)) break;
+            if (bc_peek_token(parser)->type == BC_TOKEN_EOF) {
+                bc_set_error(parser, "missing '}'");
+                break;
             }
+            *next = bc_parse_statement(parser);
+            if (!*next) break;
+            next = &(*next)->next;
         }
-        bc_leave_nesting(parser);
-        return;
+    } else if (type == BC_TOKEN_IF || type == BC_TOKEN_FOR || type == BC_TOKEN_WHILE) {
+        parser->has_token = 0;
+        bc_expect(parser, BC_TOKEN_LPAREN, "missing '('");
+        if (type == BC_TOKEN_FOR) {
+            if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) st->init = bc_expression(parser);
+            bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'");
+            if (bc_peek_token(parser)->type != BC_TOKEN_SEMICOLON) st->expr = bc_expression(parser);
+            bc_expect(parser, BC_TOKEN_SEMICOLON, "missing ';'");
+            if (bc_peek_token(parser)->type != BC_TOKEN_RPAREN) st->step = bc_expression(parser);
+        } else st->expr = bc_expression(parser);
+        bc_expect(parser, BC_TOKEN_RPAREN, "missing ')'");
+        st->body = bc_parse_statement(parser);
+        if (type == BC_TOKEN_IF && !parser->error) {
+            BcParser after_body = *parser;
+            bc_skip_statement_separators(parser);
+            if (bc_match(parser, BC_TOKEN_ELSE)) st->otherwise = bc_parse_statement(parser);
+            else if (!parser->error) *parser = after_body;
+        }
+    } else {
+        if (type == BC_TOKEN_BREAK || type == BC_TOKEN_CONTINUE) parser->has_token = 0;
+        else {
+            if (type == BC_TOKEN_PRINT) parser->has_token = 0;
+            st->expr = bc_expression(parser);
+        }
+        bc_statement_end(parser);
     }
-
-    int assigned = 0;
-    if (type == BC_TOKEN_PRINT) parser->has_token = 0;
-    BcValue value = bc_evaluate(parser, execute, &assigned);
-    if (bc_statement_end(parser) && execute && !parser->error && (!assigned || type == BC_TOKEN_PRINT)) {
-        bc_print_value(parser, value);
-    }
-
     bc_leave_nesting(parser);
+    return st;
+}
+
+static void bc_execute(BcParser *parser, const BcStatement *st) {
+    for (; st && !parser->error && !parser->flow_signal; st = st->next) {
+        if (st->type == BC_TOKEN_LBRACE) {
+            bc_execute(parser, st->body);
+        } else if (st->type == BC_TOKEN_IF) {
+            int condition = bc_value_truth(bc_evaluate(parser, st->expr));
+            bc_execute(parser, condition ? st->body : st->otherwise);
+        } else if (st->type == BC_TOKEN_FOR || st->type == BC_TOKEN_WHILE) {
+            if (st->init.end) bc_evaluate(parser, st->init);
+            unsigned int iterations = 0;
+            while (!parser->error) {
+                if (st->expr.end && !bc_value_truth(bc_evaluate(parser, st->expr))) break;
+                if (++iterations > BC_MAX_LOOP_ITERATIONS) {
+                    bc_set_error(parser, "loop iteration limit exceeded");
+                    break;
+                }
+                bc_execute(parser, st->body);
+                BcFlowSignal flow = parser->flow_signal;
+                parser->flow_signal = BC_FLOW_NONE;
+                if (flow == BC_FLOW_BREAK || parser->error) break;
+                if (st->step.end) bc_evaluate(parser, st->step);
+            }
+        } else if (st->type == BC_TOKEN_BREAK || st->type == BC_TOKEN_CONTINUE) {
+            parser->flow_signal = st->type == BC_TOKEN_BREAK ? BC_FLOW_BREAK : BC_FLOW_CONTINUE;
+        } else {
+            BcValue value = bc_evaluate(parser, st->expr);
+            if (!parser->error && (!st->expr.assigned || st->type == BC_TOKEN_PRINT))
+                bc_print_value(parser, value);
+        }
+    }
 }
 
 static int bc_read_program(int argi, int argc, char **argv, ToolByteBuffer *input) {
@@ -1697,7 +1562,10 @@ int main(int argc, char **argv) {
             bc_set_error(&parser, "unexpected '}'");
             break;
         }
-        bc_parse_statement(&parser, 1);
+        env.code.count = 0;
+        rt_arena_reset(&env.statements);
+        BcStatement *statement = bc_parse_statement(&parser);
+        bc_execute(&parser, statement);
         if (!parser.error && parser.flow_signal != BC_FLOW_NONE) {
             bc_set_error(&parser, parser.flow_signal == BC_FLOW_BREAK ? "break outside loop" : "continue outside loop");
             break;
@@ -1709,6 +1577,8 @@ int main(int argc, char **argv) {
     tool_byte_buffer_free(&env.text);
     for (size_t i = 0; i < env.var_count; ++i) tool_byte_buffer_free(&env.vars[i].storage);
     rt_arena_destroy(&env.temporaries);
+    rt_arena_destroy(&env.statements);
+    tool_array_free(&env.code);
     if (parser.error) {
         tool_write_error("bc", parser.message != 0 ? parser.message : "syntax error", 0);
         return 1;

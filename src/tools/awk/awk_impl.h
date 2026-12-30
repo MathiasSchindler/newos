@@ -53,10 +53,18 @@ struct AwkExpression {
 };
 
 enum { PRINT, PRINTF, EXPR, IF, LOOP, BREAK, CONTINUE, NEXT, EXIT };
+typedef struct AwkFormat AwkFormat;
+struct AwkFormat {
+    AwkText text;
+    ToolFormat field;
+    AwkFormat *next;
+};
+
 typedef struct AwkStatement AwkStatement;
 struct AwkStatement {
     int kind;
     AwkExpression *expr, *init, *step;
+    AwkFormat *format;
     AwkStatement *body, *otherwise, *next;
 };
 typedef struct AwkClause AwkClause;
@@ -92,6 +100,7 @@ typedef struct {
 } AwkState;
 
 int parse_program(const char *text, AwkProgram *program, AwkState *state);
+int awk_format_part(const char **cursor, AwkFormat *part);
 int init_state(AwkState *state);
 void free_state(AwkState *state);
 int execute_clauses(const AwkProgram *program, AwkClauseKind kind, AwkState *state);

@@ -107,6 +107,14 @@ printf '%s\n' '-9223372036854775808' '42.5' | "$awk_bin" 'BEGIN { printf "%c %c 
     { printf "%d\n",$1 }' > "$WORK_DIR/numbers.out"
 printf 'A 6 -0042\n-9223372036854775808\n42\n' > "$WORK_DIR/numbers.expected"
 assert_files_equal "$WORK_DIR/numbers.expected" "$WORK_DIR/numbers.out" "awk printf conversions were incorrect"
+"$awk_bin" 'BEGIN {
+    for (i=1; i<=3; i++) printf "%%[%*.*d]%%\n", i == 1 ? -4 : 4, i, i
+    f="%%:%d\n"; printf f, -5.5
+    f="%s%%\n"; printf f, "done"
+    if (0) printf "%"
+}' > "$WORK_DIR/formats"
+printf '%%[1   ]%%\n%%[  02]%%\n%%[ 003]%%\n%%:-5\ndone%%\n' > "$WORK_DIR/formats.expected"
+assert_files_equal "$WORK_DIR/formats.expected" "$WORK_DIR/formats" "awk reused dynamic widths, precision or the wrong format"
 
 for invalid in '{print $1,}' 'BEGIN {printf "%d"}' 'BEGIN {printf "%q",1}' 'BEGIN {printf "%2147483648s","x"}' \
     'BEGIN {printf "%.2147483648d",1}' 'BEGIN {printf "%d","9223372036854775808"}'; do
@@ -130,6 +138,8 @@ assert_file_contains "$WORK_DIR/error" 'write error' "awk misreported an output 
 }' > "$WORK_DIR/loops"
 printf '005:002:003:000\nvalue=5\nvalue=4\nvalue=3\n' > "$WORK_DIR/loops.expected"
 assert_files_equal "$WORK_DIR/loops.expected" "$WORK_DIR/loops" "loop control, modulo, ternary or concatenation"
+"$awk_bin" 'BEGIN { for (i=0; i<5; ++i) { total+=i; if (i==2) i="3" }; print total, i }' > "$WORK_DIR/step"
+assert_text_equals "$(cat "$WORK_DIR/step")" '7 5' "awk reused a numeric step after reassignment to a string"
 
 printf 'ignore 99\nkeep 4 8\nkeep 3\nstop\nkeep 999\n' | "$awk_bin" '
     $1 == "ignore" {next}

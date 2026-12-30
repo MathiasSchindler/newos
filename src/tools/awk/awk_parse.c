@@ -257,6 +257,38 @@ static int boundary(Parser *s) {
 
 static int block(Parser *s, AwkStatement **out);
 
+int awk_format_part(const char **cursor, AwkFormat *part) {
+    const char *p = *cursor;
+    if (*p == '%' && p[1] != '%') {
+        *cursor = p + 1;
+        part->text.length = 0;
+        return tool_format_spec(cursor, &part->field);
+    }
+    if (*p == '%') ++p;
+    part->text.data = p++;
+    while (*p && *p != '%') ++p;
+    part->text.length = (size_t)(p - part->text.data);
+    *cursor = p;
+    return 0;
+}
+
+static int prepare_format(Parser *s, AwkStatement *st) {
+    const char *p = st->expr->literal.data;
+    AwkFormat **next = &st->format;
+    while (*p) {
+        AwkFormat *part = allocate(s, sizeof(*part));
+        if (!part) return -1;
+        if (awk_format_part(&p, part)) {
+            /* Diagnose malformed formats only when the statement executes. */
+            st->format = 0;
+            break;
+        }
+        *next = part;
+        next = &part->next;
+    }
+    return 0;
+}
+
 static int statement(Parser *s, AwkStatement *st) {
     if (keyword(s, "for") || keyword(s, "while") || keyword(s, "if")) {
         int loop = consume(s, "for");
@@ -309,7 +341,8 @@ static int statement(Parser *s, AwkStatement *st) {
             if (!(*arg = expression(s, 2))) return -1;
             arg = &(*arg)->next;
         } while (take(s, ','));
-        return wrapped && !take(s, ')') ? -1 : 0;
+        if (wrapped && !take(s, ')')) return -1;
+        return st->kind == PRINTF && st->expr->op == LITERAL ? prepare_format(s, st) : 0;
     }
     st->kind = EXPR;
     st->expr = expression(s, 1);

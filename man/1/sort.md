@@ -101,9 +101,13 @@ keys. A final line without a newline is included and terminated on output.
 ## LIMITATIONS
 
 - Default comparisons are bytewise rather than locale-aware. `--normalize` handles canonical equivalence, not locale collation.
-- Normal sorting uses chunks of up to 131072 lines or 4 MiB of stored text,
-  plus space for the index and prepared keys. A single oversized line can
-  occupy a run by itself. Larger inputs spill to temporary files.
+- Normal sorting targets a 24 MiB working budget per run, accounting for
+  stored text, line descriptors, both ordering arrays and prepared keys.
+  This is not a process memory limit: allocation rounding, worker arenas
+  and a single oversized record can require more memory. Larger inputs
+  spill to temporary files, keeping the final run in memory for the merge.
+- Large numeric runs with one key and at most seven significant digits
+  can use stable radix sorting. Longer keys retain exact decimal comparison.
 - Temporary runs are merged eight at a time, using additional passes when
   necessary. `-m` expects already sorted inputs and opens the supplied files
   together. With `-o`, a merge stages output in a temporary file before

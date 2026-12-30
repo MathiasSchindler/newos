@@ -5,10 +5,10 @@
 
 #include <limits.h>
 
-#define SORT_MAX_LINES 131072U
+#define SORT_RUN_BYTES (24U * 1024U * 1024U)
 #define SORT_MERGE_FAN_IN 8U
 #define SORT_IO_BUFFER_SIZE 8192U
-#define SORT_STORAGE_CAPACITY (4U * 1024U * 1024U)
+#define SORT_STORAGE_RESERVE (4U * 1024U * 1024U)
 #define SORT_TEMP_PATH_CAPACITY 256U
 #define SORT_DEFAULT_MAX_WORKERS 8U
 #define SORT_PARALLEL_MIN_LINES 8192U
@@ -76,6 +76,7 @@ typedef struct {
     RtArena keys;
     SortLine **order;
     size_t capacity;
+    size_t row_cost, byte_cost;
     RtTaskPool pool;
     unsigned int workers;
     int initialized;
@@ -430,10 +431,11 @@ static int read_line(SortInput *input, const SortOptions *options, SortRecord *p
         size_t length = input->pos - start;
         int complete = input->pos < input->length;
         if (complete) ++input->pos;
-        if ((!options || previous) && complete && !storage->size) {
+        if ((!options || previous || (!options->unique && !options->check_only)) && complete && !storage->size) {
             record->line.text = length ? input->buffer + start : "";
             record->line.length = length;
-            return 1;
+            if (!options || previous) return 1;
+            goto prepare;
         }
         if (length > storage->capacity - storage->size && tool_byte_buffer_reserve_extra(storage, length) != 0) goto failed;
         if (length) {
@@ -444,6 +446,7 @@ static int read_line(SortInput *input, const SortOptions *options, SortRecord *p
     }
     record->line.text = storage->size ? (const char *)storage->data : "";
     record->line.length = storage->size;
+prepare:
     if (options && options->key_count) {
         rt_arena_reset(&record->keys);
         if (prepare_line(&record->line, options, &record->keys, 0) != 0) goto failed;
@@ -524,10 +527,13 @@ static void sift_down(SortInput **heap, size_t count, size_t i, const SortOption
     heap[i] = entry;
 }
 
-static int merge_inputs(size_t count, char **paths, int fd, const SortOptions *options) {
+static int merge_inputs(size_t count, char **paths, int fd, const SortOptions *options,
+                        const SortCollection *tail) {
     SortInput *inputs = rt_malloc_array(count, sizeof(*inputs));
     SortInput **heap = rt_malloc_array(count, sizeof(*heap));
     SortRecord previous = {0};
+    const SortLine *last = 0;
+    size_t index = 0, remaining = tail ? tail->lines.count : 0;
     ToolOutputBuffer output;
     size_t opened = 0U, active = 0U;
     int result = 2;
@@ -547,16 +553,23 @@ static int merge_inputs(size_t count, char **paths, int fd, const SortOptions *o
         if (status) heap[active++] = input;
     }
     for (size_t i = active / 2U; i; --i) sift_down(heap, active, i - 1U, options);
-    while (active) {
-        SortInput *input = heap[0];
-        const SortLine *line = &input->current.line;
-        if (!options->unique || !previous.line.text || compare_lines(&previous.line, line, options)) {
+    while (active || remaining) {
+        /* The in-memory run is last in input order and loses ties to disk runs. */
+        const SortLine *memory = remaining ? tail->order[index] : 0;
+        SortInput *input = active ? heap[0] : 0;
+        int in_memory = memory && (!input || compare_lines(memory, &input->current.line, options) < 0);
+        const SortLine *line = in_memory ? memory : &input->current.line;
+        if (!last || compare_lines(last, line, options)) {
             if (write_line(&output, line) != 0) {
                 write_error();
                 goto done;
             }
-            if (options->unique) swap_records(&previous, &input->current);
+            if (options->unique) {
+                if (!in_memory) swap_records(&previous, &input->current);
+                last = in_memory ? memory : &previous.line;
+            }
         }
+        if (in_memory) { ++index; --remaining; continue; }
         int status = read_line(input, options, 0);
         if (status < 0) goto done;
         if (!status) heap[0] = heap[--active];
@@ -574,6 +587,12 @@ done:
 static void merge_order(SortLine **order, SortLine **scratch, size_t middle, size_t count,
                         const SortOptions *options) {
     if (middle >= count || compare_lines(order[middle - 1U], order[middle], options) <= 0) return;
+    if (compare_lines(order[count - 1U], order[0], options) < 0) {
+        memcpy(scratch, order + middle, (count - middle) * sizeof(*order));
+        memcpy(scratch + count - middle, order, middle * sizeof(*order));
+        memcpy(order, scratch, count * sizeof(*order));
+        return;
+    }
     memcpy(scratch, order, middle * sizeof(*order));
     size_t left = 0U, right = middle, out = 0U;
     while (left < middle && right < count) {
@@ -584,6 +603,33 @@ static void merge_order(SortLine **order, SortLine **scratch, size_t middle, siz
         }
     }
     if (left < middle) memcpy(order + out, scratch + left, (middle - left) * sizeof(*order));
+}
+
+/* For short decimal keys the rank and all significant digits fit in the
+   prefix. Stable byte passes preserve ties even for reverse ordering. */
+static void radix_sort(SortLine **order, SortLine **scratch, size_t n,
+                       unsigned long long varying, int reverse) {
+    SortLine **src = order, **dst = scratch;
+    unsigned int mask = reverse ? 255U : 0U;
+    for (unsigned int shift = 0; varying; shift += 8, varying >>= 8) {
+        if (!(varying & 255U)) continue;
+        size_t bins[256] = {0};
+        for (size_t i = 0; i < n; ++i) ++bins[(unsigned char)(src[i]->prefix >> shift) ^ mask];
+        size_t sum = 0;
+        for (size_t i = 0; i < 256; ++i) {
+            size_t length = bins[i];
+            bins[i] = sum;
+            sum += length;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            unsigned key = (unsigned char)(src[i]->prefix >> shift) ^ mask;
+            dst[bins[key]++] = src[i];
+        }
+        SortLine **swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != order) memcpy(order, src, n * sizeof(*order));
 }
 
 static void sort_chunk(SortLine **order, SortLine **scratch, size_t count, const SortOptions *options) {
@@ -619,6 +665,8 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     SortLine *lines = (SortLine *)collection->lines.data + start;
     SortKey *keys = 0;
     int ascending = 1, descending = 1;
+    int radix = options->mode == SORT_NUMERIC && options->key_count == 1 && length >= 1024U;
+    unsigned long long varying = 0;
 
     if (options->key_count) {
         if (length > (size_t)-1 / options->key_count) return -1;
@@ -629,6 +677,10 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
         SortLine *line = &lines[i];
         line->text = (const char *)collection->storage.data + line->offset;
         if (prepare_line(line, options, arena, keys) != 0) return -1;
+        if (radix) {
+            if (keys->length > 7U) radix = 0;
+            varying |= line->prefix ^ lines[0].prefix;
+        }
         if (keys) keys += options->key_count;
         order[i] = line;
         if (i && (ascending || descending)) {
@@ -640,6 +692,8 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     /* Reversing a run containing ties would destroy stable ordering. */
     if (descending) {
         for (size_t i = 0; i < length; ++i) order[i] = lines + length - 1U - i;
+    } else if (radix) {
+        radix_sort(order, order + collection->lines.count, length, varying, options->reverse);
     } else {
         sort_chunk(order, order + collection->lines.count, length, options);
     }
@@ -762,9 +816,9 @@ static int store_line(SortCollection *collection, const SortLine *line) {
     /* Avoid repeated reallocations on large runs without reserving the full
        chunk for small inputs. Offsets remain valid if storage moves. */
     if (lines->count == lines->capacity &&
-        tool_array_reserve(lines, lines->count ? SORT_MAX_LINES : 4096U) != 0) return -1;
+        tool_array_reserve(lines, lines->count ? SORT_RUN_BYTES / collection->row_cost : 4096U) != 0) return -1;
     if (needed > storage->capacity) {
-        size_t capacity = needed <= 65536U ? 65536U : SORT_STORAGE_CAPACITY;
+        size_t capacity = needed <= 65536U ? 65536U : SORT_STORAGE_RESERVE;
         if (tool_byte_buffer_reserve(storage, needed > capacity ? needed : capacity) != 0) return -1;
     }
     SortLine *stored = (SortLine *)lines->data + lines->count++;
@@ -782,9 +836,11 @@ static int collect_input(const char *path, SortCollection *collection, const Sor
     int status;
     while ((status = read_line(&input, 0, 0)) > 0) {
         SortLine *line = &input.current.line;
-        size_t used = collection->storage.size;
-        if (collection->lines.count && (collection->lines.count == SORT_MAX_LINES ||
-            used >= SORT_STORAGE_CAPACITY || line->length >= SORT_STORAGE_CAPACITY - used)) {
+        size_t rows = collection->lines.count + 1U;
+        size_t room = rows > SORT_RUN_BYTES / collection->row_cost ? 0 :
+                      (SORT_RUN_BYTES - rows * collection->row_cost) / collection->byte_cost;
+        if (collection->lines.count && (collection->storage.size >= room ||
+            line->length >= room - collection->storage.size)) {
             if (flush_run(collection, options, runs) != 0) {
                 status = -1;
                 break;
@@ -801,7 +857,7 @@ static int collect_input(const char *path, SortCollection *collection, const Sor
     return status < 0 ? 2 : 0;
 }
 
-static int merge_runs(ToolArray *runs, int output_fd, const SortOptions *options) {
+static int merge_runs(ToolArray *runs, int output_fd, const SortOptions *options, const SortCollection *tail) {
     for (;;) {
         ToolArray next;
         tool_array_init(&next, sizeof(SortRun));
@@ -814,9 +870,9 @@ static int merge_runs(ToolArray *runs, int output_fd, const SortOptions *options
                 SortRun *run = tool_array_get(runs, i + j);
                 paths[j] = run->path;
             }
-            if (final) return merge_inputs(count, paths, output_fd, options);
+            if (final) return merge_inputs(count, paths, output_fd, options, tail);
             int fd = create_run(&next);
-            if (fd < 0 || close_output(fd, merge_inputs(count, paths, fd, options)) != 0) {
+            if (fd < 0 || close_output(fd, merge_inputs(count, paths, fd, options, 0)) != 0) {
                 cleanup_runs(&next);
                 return 2;
             }
@@ -837,7 +893,8 @@ static int open_output(const char *path) {
 
 /* Finish reading every merge input before opening -o. This also covers
    aliases, hard links and redirected stdin that name the destination. */
-static int merge_output(int count, char **paths, ToolArray *runs, const SortOptions *options) {
+static int merge_output(int count, char **paths, ToolArray *runs, const SortOptions *options,
+                        const SortCollection *tail) {
     ToolArray staged;
     tool_array_init(&staged, sizeof(SortRun));
     int fd = options->output_path ? create_run(&staged) : 1;
@@ -845,7 +902,7 @@ static int merge_output(int count, char **paths, ToolArray *runs, const SortOpti
         cleanup_runs(&staged);
         return 2;
     }
-    int result = runs ? merge_runs(runs, fd, options) : merge_inputs((size_t)count, paths, fd, options);
+    int result = runs ? merge_runs(runs, fd, options, tail) : merge_inputs((size_t)count, paths, fd, options, 0);
     if (!options->output_path) return result;
     result = close_output(fd, result);
     if (!result) {
@@ -871,6 +928,17 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
     SortCollection collection = {0};
     ToolArray runs;
     int result = 2;
+    /* Charge both pointer arrays, key descriptors and worst-case transformed
+       key bytes, including overlapping -k ranges, before retaining a row. */
+    size_t filtered = options->dictionary_order || options->ignore_nonprinting ||
+                      (options->ignore_case && !options->normalize);
+    size_t expanded = filtered + (options->normalize ? 3U : 0U);
+    if (options->mode == SORT_VERSION) expanded += options->normalize ? 12U : 4U;
+    if (options->mode == SORT_NUMERIC || options->mode == SORT_HUMAN) expanded = 1U;
+    size_t per_key = sizeof(SortKey) + (options->mode == SORT_HUMAN ? 19U : 0U);
+    if (options->key_count > SORT_RUN_BYTES / per_key) return memory_error();
+    collection.row_cost = sizeof(SortLine) + 2U * sizeof(SortLine *) + options->key_count * per_key;
+    collection.byte_cost = 1U + options->key_count * expanded;
     tool_array_init(&runs, sizeof(SortRun));
     tool_array_init(&collection.lines, sizeof(SortLine));
     rt_arena_init(&collection.keys, 256U * 1024U);
@@ -879,8 +947,8 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
         if (collect_input(paths[i], &collection, options, &runs) != 0) goto done;
     }
     if (runs.count) {
-        if (flush_run(&collection, options, &runs) != 0) goto done;
-        result = merge_output(count, paths, &runs, options);
+        if (sort_lines(&collection, options) != 0) goto done;
+        result = merge_output(count, paths, &runs, options, &collection);
     } else {
         if (sort_lines(&collection, options) != 0) goto done;
         int fd = options->output_path ? open_output(options->output_path) : 1;
@@ -962,7 +1030,7 @@ static int run_sort(int argc, char **argv, SortOptions *options) {
     int count = argi == argc ? 1 : argc - argi;
     char **paths = argi == argc ? &stdin_path : argv + argi;
     if (options->check_only) return check_sorted(count, paths, options);
-    if (options->merge_mode) return merge_output(count, paths, 0, options);
+    if (options->merge_mode) return merge_output(count, paths, 0, options, 0);
     return sort_inputs(count, paths, options);
 usage:
     write_usage(2);

@@ -18,6 +18,11 @@ for the newos userland, covering arbitrary-precision integer arithmetic,
 scale-aware decimal arithmetic, variables, comparisons, boolean logic, base
 conversion, and simple control flow.
 
+Each top-level statement is compiled and executed before reading the next.
+Loops reuse compiled expressions, but evaluate numeric literals under the
+current `ibase` on each iteration. Small integer operations promote to
+arbitrary precision when needed.
+
 Input is line-oriented. Separate expressions with newlines or semicolons; each
 non-assignment result is written on its own line. In stdin mode, `#`, `//`,
 and `/* ... */` comments are ignored. The calculator reads the program through

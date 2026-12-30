@@ -14,6 +14,8 @@ printf [--] FORMAT [ARG ...]
 
 `printf` formats the ARG values according to FORMAT and writes the result to
 standard output. FORMAT follows C `printf` conventions.
+The newos shell provides the same formatter as a builtin. Use an explicit
+path to invoke the standalone executable instead.
 
 ## CURRENT CAPABILITIES
 

@@ -334,6 +334,11 @@ static AwkValue evaluate(AwkState *s, const AwkExpression *e) {
 
 static int format_argument(AwkState *s, const ToolFormat *f, AwkValue value) {
     char digits[32];
+    if (value.kind == NUMBER && (f->spec == 'd' || f->spec == 'i') &&
+        value.number >= -0x1p63 && value.number < 0x1p63) {
+        long long n = (long long)value.number;
+        return tool_format_integer(&s->output, f, n < 0 ? 0ULL - (unsigned long long)n : (unsigned long long)n, n < 0);
+    }
     if (f->spec == 's') {
         AwkText t = as_text(value, digits);
         return tool_format_string(&s->output, f, t.data, t.length);
@@ -384,9 +389,12 @@ static int format_argument(AwkState *s, const ToolFormat *f, AwkValue value) {
     return tool_format_integer(&s->output, f, magnitude, n < 0 && magnitude);
 }
 
-static int formatted(AwkState *s, const AwkExpression *arg) {
+static int formatted(AwkState *s, const AwkStatement *st) {
+    const AwkExpression *arg = st->expr;
+    const AwkFormat *part = st->format;
+    AwkFormat dynamic;
     char digits[32];
-    AwkText format = as_text(evaluate(s, arg), digits);
+    AwkText format = part ? (AwkText){"", 0} : as_text(evaluate(s, arg), digits);
     const char *p = format.data;
     if (p[format.length]) {
         /* Regex evaluation in an argument may reuse the field scratch buffer. */
@@ -397,20 +405,17 @@ static int formatted(AwkState *s, const AwkExpression *arg) {
         p = copy;
     }
     arg = arg->next;
-    while (*p && !s->error) {
-        if (*p != '%') {
-            const char *start = p;
-            while (*p && *p != '%') ++p;
-            if (tool_output_buffer_write(&s->output, start, (size_t)(p - start))) return -1;
+    for (; (part || *p) && !s->error; part = part->next) {
+        if (!part) {
+            if (awk_format_part(&p, &dynamic)) return -2;
+            dynamic.next = 0;
+            part = &dynamic;
+        }
+        if (part->text.length) {
+            if (tool_output_buffer_write(&s->output, part->text.data, part->text.length)) return -1;
             continue;
         }
-        if (*++p == '%') {
-            ++p;
-            if (tool_output_buffer_write_char(&s->output, '%')) return -1;
-            continue;
-        }
-        ToolFormat f;
-        if (tool_format_spec(&p, &f)) return -2;
+        ToolFormat f = part->field;
         for (int i = 0; i < 2; ++i) {
             int *item = i ? &f.precision : &f.width;
             if (*item != -2) continue;
@@ -486,15 +491,39 @@ static int condition(AwkState *s, const AwkExpression *e) {
     return truth(s, evaluate(s, e));
 }
 
+/* In statement position the old value of a post-increment is unused.
+   A loop body can change the variable's type, so check it on each step. */
+static void update(AwkState *s, const AwkExpression *e) {
+    int op = e->op;
+    if (op >= PRE_INC && op <= POST_DEC) {
+        AwkValue *v = &e->left->variable->value;
+        if (v->kind == NUMBER) {
+            v->number += op == PRE_INC || op == POST_INC ? 1 : -1;
+            return;
+        }
+    } else if (op >= ADD_ASSIGN && op <= MOD_ASSIGN && e->left->op == VARIABLE) {
+        AwkValue *v = &e->left->variable->value;
+        const AwkExpression *rhs = e->right;
+        if (v->kind == NUMBER && (rhs->op == CONSTANT ||
+            (rhs->op == VARIABLE && rhs->variable->value.kind == NUMBER))) {
+            double y = rhs->op == CONSTANT ? rhs->number : rhs->variable->value.number;
+            double result = calculate(s, "+-*/%"[op - ADD_ASSIGN], v->number, y);
+            if (!s->error) v->number = result;
+            return;
+        }
+    }
+    evaluate(s, e);
+}
+
 static void execute(AwkState *s, const AwkStatement *st) {
     for (; st && !s->error && !s->flow; st = st->next) {
         reset_temporary(s);
         const AwkExpression *e = st->expr;
         if (st->kind == PRINT || st->kind == PRINTF) {
-            int rc = st->kind == PRINT ? print(s, e) : formatted(s, e);
+            int rc = st->kind == PRINT ? print(s, e) : formatted(s, st);
             if (rc && !s->error) s->error = rc == -1 ? "write error" : "invalid printf format or missing argument";
         } else if (st->kind == EXPR) {
-            evaluate(s, e);
+            update(s, e);
         } else if (st->kind == IF) {
             execute(s, condition(s, e) ? st->body : st->otherwise);
         } else if (st->kind == LOOP) {
@@ -506,7 +535,7 @@ static void execute(AwkState *s, const AwkStatement *st) {
                 if (s->flow == BREAK) { s->flow = 0; break; }
                 if (s->flow == CONTINUE) s->flow = 0;
                 if (s->flow || s->error) break;
-                if (st->step) evaluate(s, st->step);
+                if (st->step) update(s, st->step);
             }
         } else {
             s->flow = st->kind;

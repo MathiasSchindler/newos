@@ -35,6 +35,8 @@ covers common field-processing tasks without pulling in a heavyweight runtime.
 - `print` and `printf` with `%%`, `%s`, `%c`, `%d`, `%i`, `%u`, `%o`, `%x`,
   `%X`, `%f`, `%e`, `%g` and uppercase variants. Width and precision can
   be literals or `*`. Numeric flags include `-`, `+`, space, `#` and `0`.
+  Literal formats are prepared once; `*` arguments and dynamic format
+  strings are evaluated each time the statement runs.
 - Inline programs or one/more `-f` program files
 
 Separate statements with newlines or semicolons. `#` starts a comment outside
