@@ -595,6 +595,14 @@ int platform_list_sockets(PlatformSocketEntry *entries_out, size_t entry_capacit
 int platform_poll(PlatformPollFd *fds, size_t fd_count, int timeout_milliseconds);
 int platform_poll_fds(const int *fds, size_t fd_count, size_t *ready_index_out, int timeout_milliseconds);
 int platform_create_pipe(int pipe_fds[2]);
+/* A shell child continues in the interpreter until it exits or execs. */
+int platform_fork_process(void);
+void platform_exit_child(int status);
+int platform_exec_process(char *const argv[]);
+int platform_save_fd(int fd);
+int platform_replace_fd(int source, int target);
+int platform_stack_limit(int set, unsigned long long *bytes);
+int platform_set_signal_handler(int signal_number, void (*handler)(int));
 int platform_drop_privileges(const char *username, const char *groupname);
 int platform_spawn_process(
     char *const argv[],

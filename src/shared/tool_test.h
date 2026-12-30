@@ -3,24 +3,26 @@
 
 #include "platform.h"
 #include "runtime.h"
+#include <limits.h>
 
 typedef struct {
     int argc;
     char **argv;
     int index;
     int error;
+    unsigned int depth;
 } TestParser;
 
 static int test_parse_integer(const char *text, long long *value_out) {
-    long long value = 0;
-    long long sign = 1;
+    unsigned long long value;
+    int negative = 0;
 
     if (text == 0 || text[0] == '\0' || value_out == 0) {
         return -1;
     }
 
     if (*text == '-') {
-        sign = -1;
+        negative = 1;
         text += 1;
     } else if (*text == '+') {
         text += 1;
@@ -30,15 +32,8 @@ static int test_parse_integer(const char *text, long long *value_out) {
         return -1;
     }
 
-    while (*text != '\0') {
-        if (*text < '0' || *text > '9') {
-            return -1;
-        }
-        value = (value * 10) + (long long)(*text - '0');
-        text += 1;
-    }
-
-    *value_out = value * sign;
+    if (rt_parse_uint(text, &value) || value > (unsigned long long)LLONG_MAX + negative) return -1;
+    *value_out = negative ? (long long)(0ULL - value) : (long long)value;
     return 0;
 }
 
@@ -236,6 +231,7 @@ static int test_parse_primary(TestParser *parser, int *result_out) {
 
     token = parser->argv[parser->index];
     if (rt_strcmp(token, "(") == 0) {
+        if (++parser->depth > 64U) return -1;
         parser->index += 1;
         if (test_parse_expr(parser, result_out) != 0) {
             return -1;
@@ -245,6 +241,7 @@ static int test_parse_primary(TestParser *parser, int *result_out) {
             return -1;
         }
         parser->index += 1;
+        --parser->depth;
         return 0;
     }
 
@@ -276,17 +273,14 @@ static int test_parse_primary(TestParser *parser, int *result_out) {
 }
 
 static int test_parse_not(TestParser *parser, int *result_out) {
-    if (parser->index < parser->argc && rt_strcmp(parser->argv[parser->index], "!") == 0) {
-        int inner = 0;
+    int invert = 0;
+    while (parser->index < parser->argc && rt_strcmp(parser->argv[parser->index], "!") == 0) {
+        invert = !invert;
         parser->index += 1;
-        if (test_parse_not(parser, &inner) != 0) {
-            return -1;
-        }
-        *result_out = !inner;
-        return 0;
     }
-
-    return test_parse_primary(parser, result_out);
+    if (test_parse_primary(parser, result_out)) return -1;
+    if (invert) *result_out = !*result_out;
+    return 0;
 }
 
 static int test_parse_and(TestParser *parser, int *result_out) {
@@ -333,14 +327,16 @@ static int test_run_expression(int argc, char **argv) {
     TestParser parser;
     int result = 0;
 
-    if (argc == 0) {
-        return 1;
-    }
+    if (argc == 0) return 1;
+    if (argc == 1) return !*argv[0];
+    if (argc == 3 && test_is_binary_operator(argv[1]))
+        return test_eval_binary(argv[0], argv[1], argv[2], &result) ? 2 : !result;
 
     parser.argc = argc;
     parser.argv = argv;
     parser.index = 0;
     parser.error = 0;
+    parser.depth = 0;
 
     if (test_parse_expr(&parser, &result) != 0 || parser.error || parser.index != argc) {
         return 2;

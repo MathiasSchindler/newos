@@ -21,6 +21,7 @@ int tool_write_file_all_report(const char *path, const unsigned char *data, size
 int tool_store_fixed_record_text(char *records, size_t record_size, size_t max_records, size_t *count_io, const char *text, size_t text_length);
 int tool_validate_absolute_program_path(const char *tool_name, const char *path);
 int tool_is_shell_builtin_name(const char *name);
+const char *tool_shell_builtin_name(size_t index);
 void tool_restore_terminal_mode_if_enabled(int fd, int *enabled_io, const PlatformTerminalState *state);
 int tool_hex_value(char ch);
 int tool_base64_value(char ch);

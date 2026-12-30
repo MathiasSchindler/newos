@@ -1,456 +1,369 @@
 #include "shell_shared.h"
-#include "runtime.h"
-#include "tool_util.h"
 
-static int shell_text_is_space(const char *text, size_t *advance_out) {
-    size_t index = 0U;
-    unsigned int codepoint = 0U;
-    size_t length;
+enum { END = SH_HERE + 1, NL, SEMI, DSEMI, PIPE, AMP, AND, OR, LP, RP };
+typedef struct {
+    const char *p;
+    ShProgram *program;
+    ShWord *docs, **tail;
+    char *word;
+    int token, fd, error;
+    unsigned int depth;
+} Parser;
 
-    if (text == 0 || text[0] == '\0') {
-        if (advance_out != 0) {
-            *advance_out = 0U;
-        }
-        return 0;
+/* Skip nested syntax without evaluating it. The same boundaries are used
+   when expanding the selected branches later. */
+const char *sh_balanced(const char *open, unsigned int depth) {
+    if (depth >= SH_MAX_DEPTH) return 0;
+    char end = *open == '(' ? ')' : *open == '{' ? '}' : *open;
+    const char *p = open + 1;
+    while (*p && *p != end) {
+        if (end != '\'' && *p == '\\' && p[1]) p += 2;
+        else if (end != '\'' && *p == '$' && (p[1] == '(' || p[1] == '{')) {
+            p = sh_balanced(p + 1, depth + 1U);
+            if (!p) return 0;
+        } else if ((end == ')' || end == '}') && (*p == '\'' || *p == '"' || (*p == '(' && end == ')'))) {
+            p = sh_balanced(p, depth + 1U);
+            if (!p) return 0;
+        } else ++p;
     }
-
-    length = rt_strlen(text);
-    if (rt_utf8_decode(text, length, &index, &codepoint) != 0 || index == 0U) {
-        index = 1U;
-        codepoint = (unsigned char)text[0];
-    }
-
-    if (advance_out != 0) {
-        *advance_out = index;
-    }
-    return rt_unicode_is_space(codepoint);
+    return *p ? p + 1 : 0;
 }
 
-static int parse_word(char **cursor, char **word_out, int *no_expand_out) {
-    char *src = *cursor;
-    char *dst = *cursor;
-    char terminator;
-    int saw_any = 0;
-    int no_expand = 0;
-    size_t separator_advance = 0U;
+static void fail(Parser *s) {
+    if (!s->error) s->error = s->token == END ? -2 : -1;
+    s->token = END;
+}
 
-    while (*src != '\0' && !shell_text_is_space(src, &separator_advance) && *src != '|' && *src != '<' && *src != '>') {
-        if (*src == '\\' && src[1] != '\0') {
-            src += 1;
-            *dst++ = *src++;
-            saw_any = 1;
-            no_expand = 1;
-        } else if (*src == '\'') {
-            src += 1;
-            no_expand = 1;
-            saw_any = 1;
-            while (*src != '\0' && *src != '\'') {
-                *dst++ = *src++;
+static void *alloc(Parser *s, size_t n) {
+    void *p = rt_arena_alloc(&s->program->arena, n);
+    if (!p) {
+        s->error = -1;
+        s->token = END;
+    }
+    return p;
+}
+
+static char *copy(Parser *s, const char *begin, const char *end) {
+    size_t n = (size_t)(end - begin);
+    char *text = alloc(s, n + 1U);
+    if (text) { memcpy(text, begin, n); text[n] = 0; }
+    return text;
+}
+
+static size_t space(const char *p) {
+    if ((unsigned char)*p < 128U) return *p != '\n' && tool_ascii_is_space(*p);
+    size_t n = 0, len = 1;
+    unsigned int cp;
+    while (len < 4U && p[len]) ++len;
+    return !rt_utf8_decode(p, len, &n, &cp) && rt_unicode_is_space(cp) ? n : 0;
+}
+
+static int documents(Parser *s) {
+    for (ShWord *doc = s->docs; doc; doc = doc->next_doc) {
+        const char *start = s->p;
+        const char *tag = doc->text;
+        size_t n = rt_strlen(tag);
+        if (n >= 2U && (*tag == '\'' || *tag == '"') && tag[n - 1U] == *tag) {
+            ++tag;
+            n -= 2U;
+        }
+        for (;;) {
+            if (!*s->p) return -2;
+            const char *line = s->p;
+            while (*s->p && *s->p != '\n') ++s->p;
+            size_t length = (size_t)(s->p - line);
+            if (length && line[length - 1U] == '\r') --length;
+            if (*s->p) ++s->p;
+            if (length == n && !memcmp(line, tag, n)) {
+                doc->here = copy(s, start, line);
+                if (!doc->here) return -1;
+                break;
             }
-            if (*src != '\'') {
-                return -1;
-            }
-            src += 1;
-        } else if (*src == '"') {
-            src += 1;
-            no_expand = 1;
-            saw_any = 1;
-            while (*src != '\0' && *src != '"') {
-                if (*src == '\\' && src[1] != '\0') {
-                    src += 1;
-                }
-                *dst++ = *src++;
-            }
-            if (*src != '"') {
-                return -1;
-            }
-            src += 1;
-        } else {
-            *dst++ = *src++;
-            saw_any = 1;
         }
     }
-
-    if (!saw_any) {
-        return -1;
-    }
-
-    terminator = *src;
-    *dst = '\0';
-    *word_out = *cursor;
-    *no_expand_out = no_expand;
-
-    if (terminator != '\0' && terminator != '|' && terminator != '<' && terminator != '>') {
-        src += separator_advance > 0U ? separator_advance : 1U;
-    }
-
-    *cursor = src;
+    s->docs = 0;
+    s->tail = &s->docs;
     return 0;
 }
 
-static void sh_free_command(ShCommand *command) {
-    size_t i;
-
-    if (command == 0) {
-        return;
-    }
-    for (i = 0; i < command->owned_word_count; ++i) {
-        rt_free(command->owned_words[i]);
-    }
-    rt_free(command->owned_words);
-    rt_free(command->argv);
-    rt_free(command->no_expand);
-    rt_memset(command, 0, sizeof(*command));
-}
-
-void sh_free_pipeline(ShPipeline *pipeline) {
-    size_t i;
-
-    if (pipeline == 0) {
-        return;
-    }
-    for (i = 0; i < pipeline->count; ++i) {
-        sh_free_command(&pipeline->commands[i]);
-    }
-    rt_free(pipeline->commands);
-    rt_memset(pipeline, 0, sizeof(*pipeline));
-}
-
-static char *sh_duplicate_text(const char *text) {
-    size_t length = rt_strlen(text);
-    char *copy = (char *)rt_malloc(length + 1U);
-
-    if (copy == 0) {
-        return 0;
-    }
-    memcpy(copy, text, length + 1U);
-    return copy;
-}
-
-static int sh_command_ensure_arg_capacity(ShCommand *command, size_t needed) {
-    size_t next_capacity;
-    char **next_argv;
-    int *next_no_expand;
-
-    if (needed <= command->argv_capacity) {
-        return 0;
-    }
-
-    next_capacity = command->argv_capacity == 0U ? 8U : command->argv_capacity;
-    while (next_capacity < needed) {
-        if (next_capacity > ((size_t)-1) / 2U) {
-            return -1;
-        }
-        next_capacity *= 2U;
-    }
-
-    if (next_capacity == (size_t)-1) {
-        return -1;
-    }
-    next_argv = (char **)rt_realloc_array(command->argv, next_capacity + 1U, sizeof(*next_argv));
-    if (next_argv == 0) {
-        return -1;
-    }
-    command->argv = next_argv;
-
-    next_no_expand = (int *)rt_realloc_array(command->no_expand, next_capacity, sizeof(*next_no_expand));
-    if (next_no_expand == 0) {
-        return -1;
-    }
-    command->no_expand = next_no_expand;
-    command->argv_capacity = next_capacity;
-    return 0;
-}
-
-static int sh_command_append_arg(ShCommand *command, char *word, int no_expand) {
-    if (sh_command_ensure_arg_capacity(command, (size_t)command->argc + 1U) != 0) {
-        return -1;
-    }
-    command->argv[command->argc] = word;
-    command->no_expand[command->argc] = no_expand;
-    command->argc += 1;
-    command->argv[command->argc] = 0;
-    return 0;
-}
-
-static int sh_command_take_owned_word(ShCommand *command, char *word) {
-    char **next_words;
-    size_t next_capacity;
-
-    if (command->owned_word_count >= command->owned_word_capacity) {
-        next_capacity = command->owned_word_capacity == 0U ? 8U : command->owned_word_capacity * 2U;
-        if (next_capacity < command->owned_word_capacity) {
-            return -1;
-        }
-        next_words = (char **)rt_realloc_array(command->owned_words, next_capacity, sizeof(*next_words));
-        if (next_words == 0) {
-            return -1;
-        }
-        command->owned_words = next_words;
-        command->owned_word_capacity = next_capacity;
-    }
-    command->owned_words[command->owned_word_count++] = word;
-    return 0;
-}
-
-static int sh_pipeline_add_command(ShPipeline *pipeline, ShCommand **command_out) {
-    ShCommand *next_commands;
-    size_t next_capacity;
-
-    if (pipeline->count >= pipeline->capacity) {
-        next_capacity = pipeline->capacity == 0U ? 4U : pipeline->capacity * 2U;
-        if (next_capacity < pipeline->capacity) {
-            return -1;
-        }
-        next_commands = (ShCommand *)rt_realloc_array(pipeline->commands, next_capacity, sizeof(*next_commands));
-        if (next_commands == 0) {
-            return -1;
-        }
-        rt_memset(next_commands + pipeline->capacity, 0, (next_capacity - pipeline->capacity) * sizeof(*next_commands));
-        pipeline->commands = next_commands;
-        pipeline->capacity = next_capacity;
-    }
-    *command_out = &pipeline->commands[pipeline->count++];
-    rt_memset(*command_out, 0, sizeof(**command_out));
-    return 0;
-}
-
-static int expand_command_globs(ShCommand *command) {
-    char **expanded_argv = 0;
-    int *expanded_no_expand = 0;
-    size_t expanded_capacity = 0U;
-    int new_argc = 0;
-    int arg_index;
-
-#define APPEND_EXPANDED_ARG(arg_text, no_expand_value) do { \
-        if ((size_t)new_argc >= expanded_capacity) { \
-            size_t next_capacity__ = expanded_capacity == 0U ? 8U : expanded_capacity * 2U; \
-            char **next_argv__; \
-            int *next_no_expand__; \
-            if (next_capacity__ < expanded_capacity || next_capacity__ == (size_t)-1) { \
-                rt_free(expanded_argv); \
-                rt_free(expanded_no_expand); \
-                return -1; \
-            } \
-            next_argv__ = (char **)rt_malloc_array(next_capacity__ + 1U, sizeof(*next_argv__)); \
-            next_no_expand__ = (int *)rt_malloc_array(next_capacity__, sizeof(*next_no_expand__)); \
-            if (next_argv__ == 0 || next_no_expand__ == 0) { \
-                rt_free(next_argv__); \
-                rt_free(next_no_expand__); \
-                rt_free(expanded_argv); \
-                rt_free(expanded_no_expand); \
-                return -1; \
-            } \
-            if (new_argc > 0) { \
-                memcpy(next_argv__, expanded_argv, (size_t)(new_argc + 1) * sizeof(*next_argv__)); \
-                memcpy(next_no_expand__, expanded_no_expand, (size_t)new_argc * sizeof(*next_no_expand__)); \
-            } \
-            rt_free(expanded_argv); \
-            rt_free(expanded_no_expand); \
-            expanded_argv = next_argv__; \
-            expanded_no_expand = next_no_expand__; \
-            expanded_capacity = next_capacity__; \
-        } \
-        expanded_argv[new_argc] = (arg_text); \
-        expanded_no_expand[new_argc] = (no_expand_value); \
-        new_argc += 1; \
-        expanded_argv[new_argc] = 0; \
-    } while (0)
-
-    for (arg_index = 0; arg_index < command->argc; ++arg_index) {
-        const char *arg = command->argv[arg_index];
-
-        if (command->no_expand[arg_index] || !sh_contains_wildcards(arg)) {
-            APPEND_EXPANDED_ARG(command->argv[arg_index], command->no_expand[arg_index]);
-            continue;
-        }
-
-        {
-            PlatformDirEntry entries[SH_ENTRY_CAPACITY];
-            size_t count = 0;
-            int is_directory = 0;
-            char dir_path[SH_MAX_LINE];
-            char pattern[SH_MAX_LINE];
-            const char *slash = 0;
-            size_t i = 0;
-            int matched = 0;
-
-            while (arg[i] != '\0') {
-                if (arg[i] == '/') {
-                    slash = arg + i;
-                }
-                i += 1;
-            }
-
-            if (slash != 0) {
-                size_t dir_len = (size_t)(slash - arg);
-                if (dir_len + 1 > sizeof(dir_path)) {
-                    return -1;
-                }
-                memcpy(dir_path, arg, dir_len);
-                dir_path[dir_len] = '\0';
-                rt_copy_string(pattern, sizeof(pattern), slash + 1);
-            } else {
-                rt_copy_string(dir_path, sizeof(dir_path), ".");
-                rt_copy_string(pattern, sizeof(pattern), arg);
-            }
-
-            if (platform_collect_entries(dir_path, pattern[0] == '.', entries, SH_ENTRY_CAPACITY, &count, &is_directory) == 0 && is_directory) {
-                size_t entry_index;
-
-                for (entry_index = 0; entry_index < count; ++entry_index) {
-                    if (entries[entry_index].name[0] == '\0') {
-                        continue;
-                    }
-                    if (tool_wildcard_match(pattern, entries[entry_index].name)) {
-                        char matched_path[SH_MAX_LINE];
-                        char *owned_path;
-
-                        if (slash != 0) {
-                            if (tool_join_path(dir_path, entries[entry_index].name, matched_path, sizeof(matched_path)) != 0) {
-                                return -1;
-                            }
-                        } else {
-                            rt_copy_string(matched_path, sizeof(matched_path), entries[entry_index].name);
-                        }
-                        owned_path = sh_duplicate_text(matched_path);
-                        if (owned_path == 0 || sh_command_take_owned_word(command, owned_path) != 0) {
-                            rt_free(owned_path);
-                            rt_free(expanded_argv);
-                            rt_free(expanded_no_expand);
-                            return -1;
-                        }
-                        APPEND_EXPANDED_ARG(owned_path, 1);
-                        matched = 1;
-                    }
-                }
-            }
-
-            if (!matched) {
-                APPEND_EXPANDED_ARG(command->argv[arg_index], command->no_expand[arg_index]);
-            }
-        }
-    }
-
-    if (sh_command_ensure_arg_capacity(command, (size_t)new_argc) != 0) {
-        rt_free(expanded_argv);
-        rt_free(expanded_no_expand);
-        return -1;
-    }
-    for (arg_index = 0; arg_index < new_argc; ++arg_index) {
-        command->argv[arg_index] = expanded_argv[arg_index];
-        command->no_expand[arg_index] = expanded_no_expand[arg_index];
-    }
-    rt_free(expanded_argv);
-    rt_free(expanded_no_expand);
-    command->argv[new_argc] = 0;
-    command->argc = new_argc;
-    return 0;
-#undef APPEND_EXPANDED_ARG
-}
-
-void sh_cleanup_pipeline_temp_inputs(const ShPipeline *pipeline) {
-    size_t i;
-
-    for (i = 0; i < pipeline->count; ++i) {
-        const char *path = pipeline->commands[i].input_path;
-        const char *prefix = SH_HEREDOC_PREFIX;
-        size_t j = 0;
-
-        if (path == 0 || path[0] != '/') {
-            continue;
-        }
-
-        while (prefix[j] != '\0' && path[j] == prefix[j]) {
-            j += 1;
-        }
-        if (prefix[j] == '\0') {
-            (void)platform_remove_file(path);
-        }
-    }
-}
-
-int sh_parse_pipeline(char *line, ShPipeline *pipeline, int *empty_out) {
-    char *cursor = line;
-    ShCommand *current;
-    size_t i;
-
-    rt_memset(pipeline, 0, sizeof(*pipeline));
-    if (sh_pipeline_add_command(pipeline, &current) != 0) {
-        return -1;
-    }
-    *empty_out = 0;
-
+static void next(Parser *s) {
+    s->token = END;
+    if (s->error) return;
+    const char *p = s->p;
     for (;;) {
-        char *word;
-        int no_expand = 0;
-
-        sh_skip_spaces(&cursor);
-        if (*cursor == '\0') {
-            break;
-        }
-
-        if (*cursor == '|') {
-            if (current->argc == 0) {
-                return -1;
-            }
-            current->argv[current->argc] = 0;
-            cursor += 1;
-            if (sh_pipeline_add_command(pipeline, &current) != 0) {
-                return -1;
-            }
-            continue;
-        }
-
-        if (*cursor == '<') {
-            cursor += 1;
-            sh_skip_spaces(&cursor);
-            if (parse_word(&cursor, &word, &no_expand) != 0) {
-                return -1;
-            }
-            current->input_path = word;
-            continue;
-        }
-
-        if (*cursor == '>') {
-            int append = 0;
-            cursor += 1;
-            if (*cursor == '>') {
-                append = 1;
-                cursor += 1;
-            }
-            sh_skip_spaces(&cursor);
-            if (parse_word(&cursor, &word, &no_expand) != 0) {
-                return -1;
-            }
-            current->output_path = word;
-            current->output_append = append;
-            continue;
-        }
-
-        if (parse_word(&cursor, &word, &no_expand) != 0) {
-            return -1;
-        }
-
-        if (sh_command_append_arg(current, word, no_expand) != 0) {
-            return -1;
-        }
+        size_t n = space(p);
+        if (n) p += n;
+        else if (*p == '\\' && p[1] == '\n') {
+            p += 2;
+            if (!*p) { s->error = -2; return; }
+        } else if (*p == '#') {
+            while (*p && *p != '\n') ++p;
+        } else break;
     }
-
-    if (pipeline->count == 1 && current->argc == 0 && current->input_path == 0 && current->output_path == 0) {
-        *empty_out = 1;
-        return 0;
+    if (!*p) { if (s->docs) s->error = -2; return; }
+    s->fd = -1;
+    if (tool_ascii_is_digit(*p) && (p[1] == '<' || p[1] == '>')) {
+        s->fd = *p++ - '0';
+        if (s->fd > 2) { s->error = -1; return; }
     }
-
-    for (i = 0; i < pipeline->count; ++i) {
-        if (pipeline->commands[i].argc == 0) {
-            return -1;
-        }
-        if (expand_command_globs(&pipeline->commands[i]) != 0) {
-            return -1;
-        }
-        pipeline->commands[i].argv[pipeline->commands[i].argc] = 0;
+    char c = *p++;
+    if (c == '\n') {
+        s->p = p;
+        s->token = NL;
+        if (s->docs && (s->error = documents(s))) s->token = END;
+        return;
     }
+    if (c == '(') s->token = LP;
+    else if (c == ')') s->token = RP;
+    else if (c == ';' || c == '|' || c == '&') {
+        int twice = *p == c;
+        p += twice;
+        s->token = c == ';' ? (twice ? DSEMI : SEMI) : c == '|' ? (twice ? OR : PIPE) : (twice ? AND : AMP);
+    } else if (c == '<' || c == '>') {
+        if (s->fd < 0) s->fd = c == '>';
+        if (*p == '&') { ++p; s->token = SH_DUP; }
+        else if (*p == c) { ++p; s->token = c == '<' ? SH_HERE : SH_APPEND; }
+        else s->token = c == '<' ? SH_IN : SH_OUT;
+    } else {
+        const char *begin = --p;
+        while (*p && *p != '\n' && !space(p) && !tool_contains_char(";&|<>()", *p)) {
+            if (*p == '\\') {
+                if (!p[1] || (p[1] == '\n' && !p[2])) { s->error = -2; return; }
+                p += 2;
+            } else if (*p == '\'' || *p == '"' || (*p == '$' && (p[1] == '(' || p[1] == '{'))) {
+                p = sh_balanced(p + (*p == '$'), 0);
+                if (!p) { s->error = -2; return; }
+            } else ++p;
+        }
+        s->token = SH_WORD;
+        s->word = copy(s, begin, p);
+    }
+    s->p = p;
+}
 
+static int is(Parser *s, const char *word) {
+    return s->token == SH_WORD && !rt_strcmp(s->word, word);
+}
+
+static int take(Parser *s, const char *word) {
+    if (!is(s, word)) return 0;
+    next(s);
+    return 1;
+}
+
+static void lines(Parser *s) {
+    while (s->token == NL) next(s);
+}
+
+static ShNode *node(Parser *s, int type) {
+    ShNode *n = alloc(s, sizeof(*n));
+    if (n) {
+        *n = (ShNode){0};
+        n->type = type;
+        n->owner = s->program;
+    }
+    return n;
+}
+
+static ShWord *word(Parser *s) {
+    ShWord *w = alloc(s, sizeof(*w));
+    if (!w) return 0;
+    *w = (ShWord){0};
+    w->type = s->token;
+    w->fd = s->fd;
+    if (w->type != SH_WORD) next(s);
+    if (s->token != SH_WORD) { fail(s); return 0; }
+    w->text = s->word;
+    if (w->type == SH_HERE) {
+        *s->tail = w;
+        s->tail = &w->next_doc;
+    }
+    next(s);
+    return w;
+}
+
+static ShNode *list(Parser *s);
+
+static int valid_name(const char *p) {
+    if (!sh_is_name_start_char(*p)) return 0;
+    while (*++p) if (!sh_is_name_char(*p)) return 0;
+    return 1;
+}
+
+static int stopped(Parser *s) {
+    return s->token == END || s->token == RP || s->token == DSEMI ||
+           is(s, "}") || is(s, "then") || is(s, "else") || is(s, "elif") || is(s, "fi") ||
+           is(s, "do") || is(s, "done") || is(s, "esac");
+}
+
+static ShNode *command(Parser *s) {
+    ShNode *n = node(s, SH_SIMPLE);
+    if (!n) return 0;
+    if (take(s, "if")) {
+        ShNode *branch = n;
+        for (;;) {
+            branch->type = SH_IF;
+            branch->condition = list(s);
+            if (!branch->condition || !take(s, "then")) goto bad;
+            branch->body = list(s);
+            if (!branch->body) goto bad;
+            if (!take(s, "elif")) break;
+            branch->other = node(s, SH_IF);
+            if (!(branch = branch->other)) return 0;
+        }
+        if (take(s, "else")) {
+            branch->other = list(s);
+            if (!branch->other) goto bad;
+        }
+        if (!take(s, "fi")) goto bad;
+    } else if (is(s, "while") || is(s, "for")) {
+        if (take(s, "while")) {
+            n->type = SH_WHILE;
+            n->condition = list(s);
+            if (!n->condition) goto bad;
+        } else {
+            n->type = SH_FOR;
+            next(s);
+            if (s->token != SH_WORD || !valid_name(s->word)) goto bad;
+            n->name = s->word;
+            next(s);
+            lines(s);
+            if (take(s, "in")) {
+                n->condition = node(s, SH_SIMPLE);
+                if (!n->condition) return 0;
+                ShWord **tail = &n->condition->words;
+                while (s->token == SH_WORD) {
+                    if (!(*tail = word(s))) return 0;
+                    tail = &(*tail)->next;
+                }
+                if (s->token != SEMI && s->token != NL) goto bad;
+            }
+            if (s->token == SEMI) next(s);
+            lines(s);
+        }
+        if (!take(s, "do")) goto bad;
+        n->body = list(s);
+        if (!n->body || !take(s, "done")) goto bad;
+    } else if (take(s, "case")) {
+        n->type = SH_CASE;
+        if (s->token != SH_WORD) goto bad;
+        n->name = s->word;
+        next(s);
+        lines(s);
+        if (!take(s, "in")) goto bad;
+        lines(s);
+        ShNode **tail = &n->body;
+        while (!is(s, "esac")) {
+            ShNode *arm = node(s, SH_CASE);
+            if (!arm) return 0;
+            *tail = arm;
+            tail = &arm->next;
+            if (s->token == LP) next(s);
+            ShWord **patterns = &arm->words;
+            for (;;) {
+                if (s->token != SH_WORD || !(*patterns = word(s))) goto bad;
+                patterns = &(*patterns)->next;
+                if (s->token != PIPE) break;
+                next(s);
+            }
+            if (s->token != RP) goto bad;
+            next(s);
+            arm->body = list(s);
+            if (s->token != DSEMI) break;
+            next(s);
+            lines(s);
+        }
+        if (!take(s, "esac")) goto bad;
+    } else if (s->token == LP || is(s, "{")) {
+        n->type = s->token == LP ? SH_SUB : SH_BRACE;
+        next(s);
+        n->body = list(s);
+        if (!n->body || !(n->type == SH_SUB ? s->token == RP : is(s, "}"))) goto bad;
+        next(s);
+    } else {
+        ShWord **tail = &n->words;
+        while (s->token <= SH_HERE) {
+            ShWord *w = word(s);
+            if (!w) return 0;
+            if (!n->words && w->type == SH_WORD && s->token == LP && valid_name(w->text)) {
+                n->type = SH_DEFINE;
+                n->name = w->text;
+                next(s);
+                if (s->token != RP) goto bad;
+                next(s);
+                lines(s);
+                if (!take(s, "{")) goto bad;
+                n->body = list(s);
+                if (!n->body || !take(s, "}")) goto bad;
+                return n;
+            }
+            *tail = w;
+            tail = &w->next;
+        }
+        if (!n->words) goto bad;
+        return n;
+    }
+    ShWord **redirect = &n->words;
+    while (*redirect) redirect = &(*redirect)->next;
+    while (s->token > SH_WORD && s->token <= SH_HERE) {
+        if (!(*redirect = word(s))) return 0;
+        redirect = &(*redirect)->next;
+    }
+    return n;
+bad:
+    fail(s);
     return 0;
+}
+
+static ShNode *list(Parser *s) {
+    if (++s->depth > SH_MAX_DEPTH) { fail(s); return 0; }
+    ShNode *head = 0, **tail = &head, **chain = tail;
+    lines(s);
+    while (!stopped(s)) {
+        int negate = take(s, "!");
+        ShNode *first = command(s);
+        if (!first) break;
+        first->negate = negate;
+        *tail = first;
+        tail = &first->next;
+        ShNode *last = first;
+        while (s->token == PIPE) {
+            next(s);
+            lines(s);
+            last->pipe = command(s);
+            if (!(last = last->pipe)) break;
+        }
+        int t = s->token;
+        if (t == RP || t == END || t == DSEMI) break;
+        if (t == AND) first->link = SH_AND;
+        else if (t == OR) first->link = SH_OR;
+        else if (t == AMP) {
+            /* '&' backgrounds the complete AND-OR list, not its last stage. */
+            if (*chain != first) {
+                ShNode *group = node(s, SH_SUB);
+                if (!group) break;
+                group->body = *chain;
+                *chain = group;
+                tail = &group->next;
+            }
+            (*chain)->link = SH_BACKGROUND;
+        } else if (t != NL && t != SEMI) { fail(s); break; }
+        if (t != AND && t != OR) chain = tail;
+        next(s);
+        lines(s);
+        if ((t == AND || t == OR) && stopped(s)) fail(s);
+    }
+    --s->depth;
+    return head;
+}
+
+int sh_parse(ShProgram *program, const char *text) {
+    Parser s = {0};
+    s.program = program;
+    s.p = text;
+    s.tail = &s.docs;
+    next(&s);
+    program->root = list(&s);
+    if (s.token != END) fail(&s);
+    return s.error;
 }

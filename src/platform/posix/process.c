@@ -49,6 +49,31 @@ int initgroups(const char *name, int basegid);
 
 extern char **environ;
 
+int platform_fork_process(void) { return (int)fork(); }
+void platform_exit_child(int status) { _exit(status); }
+int platform_exec_process(char *const argv[]) { return execv(argv[0], argv); }
+int platform_save_fd(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+int platform_replace_fd(int source, int target) { return dup2(source, target); }
+
+int platform_stack_limit(int set, unsigned long long *bytes) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit)) return -1;
+    if (set) {
+        limit.rlim_cur = *bytes == ~0ULL ? RLIM_INFINITY : (rlim_t)*bytes;
+        return setrlimit(RLIMIT_STACK, &limit);
+    }
+    *bytes = limit.rlim_cur == RLIM_INFINITY ? ~0ULL : limit.rlim_cur;
+    return 0;
+}
+
+int platform_set_signal_handler(int signal_number, void (*handler)(int)) {
+    struct sigaction action = {0};
+    action.sa_handler = handler ? handler : SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_RESTART;
+    return sigaction(signal_number, &action, NULL);
+}
+
 typedef struct {
     const char *name;
     int value;

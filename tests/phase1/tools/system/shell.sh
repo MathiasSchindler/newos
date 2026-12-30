@@ -1,0 +1,115 @@
+#!/bin/sh
+set -eu
+
+. "$(dirname "$0")/common.inc"
+phase1_setup shell
+shell="$TEST_BIN_DIR/sh"
+cd "$WORK_DIR"
+
+cat > helpers.inc <<'EOF'
+select_files() {
+    for path in "$@"; do
+        case "$path" in
+            *.sh) name=${path#./}; echo "${name%.sh}" ;;
+            skip|*.tmp) continue ;;
+            *) return 7 ;;
+        esac
+    done
+}
+return 0
+echo unreachable
+EOF
+cat > driver.sh <<'EOF'
+#!/bin/sh
+set -eu
+. ./helpers.inc
+items=$(select_files "./one two.sh" skip ./three.sh)
+IFS='
+'
+n=0
+for item in $items; do
+    n=$((n + 1))
+    echo "$n:$item"
+done
+if select_files bad; then
+    exit 8
+elif [ "$?" -eq 7 ]; then
+    : "${result:=ok}"
+else
+    exit 9
+fi
+while [ "$n" -gt 0 ]; do
+    n=$((n - 1))
+    if [ "$n" = 0 ]; then break; fi
+done
+echo "${result:+pass}:$n:$1"
+EOF
+printf '1:one two\n2:three\npass:0:outer\n' > expected
+"$shell" driver.sh outer > actual
+assert_files_equal expected actual "shell source, return, conditions or loop state"
+
+"$shell" -c 'set -- "a b" "" "c"; printf "<%s>\n" "$@"; set --; for x in "$@"; do exit 1; done' > actual
+printf '<a b>\n<>\n<c>\n' > expected
+assert_files_equal expected actual "quoted positional arguments"
+"$shell" -c 'value=$1; echo "$value"; echo "$(echo "$value")"' test 'one | two > not-a-file $HOME' > actual
+printf '%s\n' 'one | two > not-a-file $HOME' 'one | two > not-a-file $HOME' > expected
+assert_files_equal expected actual "expanded data was reinterpreted as syntax"
+[ ! -e not-a-file ] || fail "variable contents redirected output"
+
+cat > redirect.sh <<'EOF'
+set -e
+value=expanded
+cat <<'END' >out
+$value
+END
+cat <<END >>out
+$value
+END
+{ echo stdout; echo stderr >&2; } >both 2>&1
+echo after
+EOF
+"$shell" redirect.sh > actual
+printf '$value\nexpanded\n' > expected
+assert_files_equal expected out "quoted and expanded here-documents"
+printf 'stdout\nstderr\n' > expected
+assert_files_equal expected both "group descriptor redirection"
+assert_text_equals "$(cat actual)" after "descriptor restoration"
+
+cat > jobs.sh <<'EOF'
+set -eu
+trap 'echo "cleanup:$?"' EXIT
+x=parent
+(x=child; echo "$x"; exit 13) >log 2>&1 &
+pid=$!
+rc=0
+wait "$pid" || rc=$?
+echo "$x:$rc"
+exit 5
+EOF
+rc=0
+"$shell" jobs.sh > actual || rc=$?
+assert_exit_code "$rc" 5 "trap changed exit status"
+assert_text_equals "$(cat log)" child "background subshell output"
+printf 'parent:13\ncleanup:5\n' > expected
+assert_files_equal expected actual "wait status, subshell scope or EXIT trap"
+assert_text_equals "$("$shell" -c 'false && true & wait "$!"; echo $?')" 1 "background conditional list"
+assert_text_equals "$("$shell" -c 'trap "echo caught" USR1; kill -USR1 "$$"; echo resumed')" \
+    "$(printf 'caught\nresumed')" "deferred signal handling"
+assert_text_equals "$("$shell" -c 'limit=$(ulimit -s); ulimit -s "$limit" && ulimit -s')" \
+    "$("$shell" -c 'ulimit -s')" "stack limit round trip"
+
+"$shell" -c 'set -e; false && echo wrong; ! false; false || echo ok; echo done' > actual
+printf 'ok\ndone\n' > expected
+assert_files_equal expected actual "errexit applied to a tested command"
+for code in 'set -e; false; echo wrong' 'set -u; unset absent; echo "$absent"; echo wrong' \
+            'echo $((1 / 0)); echo wrong' 'if true; then echo incomplete' 'echo "unterminated'; do
+    rc=0
+    "$shell" -c "$code" > actual 2> error || rc=$?
+    [ "$rc" -gt 0 ] && [ "$rc" -lt 126 ] && [ ! -s actual ] || fail "invalid failure behavior: $code"
+done
+
+"$shell" -c 'x=$(printf "%05000d" 1); echo "$x"' > actual
+assert_text_equals "$(wc -c <actual | tr -d ' ')" 5001 "long command substitution or echo truncated"
+"$shell" -c 'x=local; x=child printenv x; echo "$x"; export x; printenv x' > actual
+printf 'child\nlocal\nlocal\n' > expected
+assert_files_equal expected actual "temporary assignment or export scope"

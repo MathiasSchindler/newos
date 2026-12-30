@@ -7,9 +7,9 @@ sh - command shell for the newos userland
 ## SYNOPSIS
 
 ```
-sh
-sh -c COMMAND
-sh SCRIPT [ARG ...]
+sh [-eiu]
+sh [-eu] -c COMMAND [NAME [ARG ...]]
+sh [-eu] [--] SCRIPT [ARG ...]
 ```
 
 ## DESCRIPTION
@@ -24,19 +24,48 @@ script path it runs the file non-interactively.
 - interactive command entry with in-session history, cursor movement, and basic
   line editing conveniences
 - one-shot execution with `-c` and script execution from a file
-- pipelines, redirections, background jobs, and here-docs
-- shell builtins including `cd`, `exit`, `jobs`, `fg`, `bg`, `history`,
-  `export`, `unset`, `alias`, `set`, `shift`, and `command -v`
-- variable expansion, aliases, and shell functions in the current implementation
+- comments, shebangs, multiline functions, `return` and sourcing with `. FILE [ARG ...]`
+- `if`/`elif`/`else`, `case`, `for`, `while`, `break`, `continue`, `&&`,
+  `||`, `!`, `{ ...; }` groups and `( ... )` subshells
+- pipelines, `<`, `>`, `>>`, `2>`, descriptor duplication such as `2>&1`,
+  and here-documents. A quoted delimiter such as `<<'EOF'` preserves literal
+  input; an unquoted delimiter permits expansion
+- `NAME=value` shell variables, `export`, `unset`, temporary command
+  assignments, `IFS` field splitting, filename expansion and aliases
+- defaults and alternatives (`${x:-word}`, `${x:+word}`, `${x:=word}`),
+  byte lengths (`${#x}`), prefix/suffix removal (`#`, `##`, `%`, `%%`),
+  integer arithmetic `$((...))`, and command substitution `$(...)`
+- builtins `:`, `true`, `false`, `echo`, `test`, `[`, `cd`, `exit`,
+  `history`, `set`, `shift`, `alias` and `command -v`
+- background jobs with `&`, `$!`, `jobs`, `fg`, `bg`, `wait [PID ...]`,
+  and `trap ACTION EXIT` or `trap ACTION SIGNAL ...`
 - script and `-c` argument visibility through `$0`, `$1` ... `${10}`, `$#`,
   `$*`, and `$@`
 - interactive Tab completion for command names and path arguments
 
 ## OPTIONS
 
-- `-c COMMAND` — execute `COMMAND` and exit
+- `-c COMMAND` — execute `COMMAND` and exit. The next argument sets `$0`.
+- `-e` — stop on an unhandled command failure. Conditions and commands
+  tested by `!`, `&&` or `||` can handle nonzero statuses.
+- `-u` — report unbound parameters instead of substituting an empty string.
+- `-i` — request interactive mode.
 - `SCRIPT [ARG ...]` — read commands from `SCRIPT`; extra command-line
   arguments are exposed through the usual positional-parameter expansions
+
+## SCRIPT BEHAVIOR
+
+`set -eu` enables both checks; `set +e` and `set +u` disable them.
+`set -- ARG ...` replaces the positional parameters. Quoted `"$@"` keeps
+each argument separate, including empty arguments. `$(...)` strips trailing
+newlines, not spaces. Expanded values are not re-parsed as shell syntax.
+
+`wait PID` returns the saved status of the background job identified by
+`$!`. `wait` without arguments waits for all outstanding jobs. Signal
+actions run between commands, not inside the signal handler. `trap - SIGNAL`
+restores the default disposition. `ulimit -s` prints the soft stack limit
+in KiB or `unlimited`; `ulimit -s N` changes it for this shell and future
+children, subject to the system hard limit.
 
 ## INTERACTIVE CONVENIENCES
 
@@ -53,9 +82,13 @@ script path it runs the file non-interactively.
 
 - it is not a full drop-in replacement for a mature POSIX shell
 - job control and interactive convenience features remain basic compared with `bash` or `dash`
-- parsed command lists, argument vectors, jobs, history, aliases, and functions
-  grow as needed, but each logical input line and stored alias/function/job text
-  must still fit within the shell line buffer
+- named scripts are read and parsed in memory; interactive editing still
+  uses a 4,096-byte buffer. Nesting and call depth are bounded at 64.
+- filename expansion handles the final path component. Arithmetic supports
+  decimal integers, basic arithmetic and comparisons, not the full POSIX
+  arithmetic language. Redirections are limited to descriptors 0-2.
+- subshells, pipelines, signal traps and resource limits require native
+  platform support; the Windows no-CRT backend lacks these primitives.
 - positional parameter handling is intentionally compact and does not yet match every quoting edge case of a full POSIX shell
 - shell invocation options are intentionally minimal; login-shell startup, rc-file loading, and broader compatibility modes are not implemented yet
 
@@ -66,6 +99,9 @@ sh
 sh -c 'echo hello | wc -c'
 sh build-script.sh
 sh -c 'echo "$0 -> $1"' name value
+sh -eu -c 'for path in "$@"; do echo "${path%.c}"; done' sh one.c two.c
+sh -c '(exit 7) & pid=$!; wait "$pid"; echo "$?"'
+sh -c 'ulimit -s'
 printf 'echo hello\n' | sh
 ```
 

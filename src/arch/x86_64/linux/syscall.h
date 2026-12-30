@@ -10,6 +10,11 @@
 #define LINUX_SYS_MUNMAP 11
 #define LINUX_SYS_IOCTL 16
 #define LINUX_SYS_RT_SIGACTION 13
+#define LINUX_SYS_PRLIMIT64 302
+#define LINUX_SA_RESTORER 0x04000000UL
+__attribute__((naked, unused)) static void linux_signal_return(void) {
+    __asm__ volatile("mov $15, %rax\n\tsyscall");
+}
 #define LINUX_SYS_NANOSLEEP 35
 #define LINUX_SYS_GETPID 39
 #define LINUX_SYS_GETTID 186

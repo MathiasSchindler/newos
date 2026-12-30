@@ -27,6 +27,7 @@ The public entry point remains `src/tools/sh.c`. Private shell implementation
 files live under `src/tools/sh/`:
 
 - `shell_parser.c` — tokenization and parse-tree construction
+- `shell_expand.c` — quote-aware field expansion, pattern matching and arithmetic
 - `shell_execution.c` — process launching, pipelines, and job handling
 - `shell_builtins.c` — built-in commands and shell state updates
 - `shell_interactive.c` — line editing, prompt loop, and command history
@@ -39,9 +40,17 @@ files live under `src/tools/sh/`:
 - Pipelines, command arguments, jobs, history, aliases, and functions use
   growable storage rather than small fixed entry counts; allocation failures
   are reported as shell errors or leave optional state such as history unchanged
-- Input is still processed in fixed-size logical lines, so individual commands,
-  here-doc markers, function bodies, alias values, and stored job text must fit
-  within the shell line buffer
+- Named scripts are read in blocks and parsed before execution. Functions
+  retain their defining parse arena and save/restore positional arguments.
+  Words are expanded only when the selected command runs, including on
+  each loop iteration. Standard input is read without consuming data that
+  a command might read; the interactive editor retains a fixed line limit.
+- External commands, pipeline stages, background groups and command
+  substitutions use the platform process and descriptor APIs. Foreground
+  builtins run in the parent, with redirections restored afterwards. `echo`,
+  `test` and `[` share their implementations with the standalone commands.
+- The Windows backend does not yet implement native shell process creation,
+  descriptor replacement, stack limits or signal handlers.
 - No process substitution, and shell-language compatibility is still narrower
   than `bash` or `dash`
 

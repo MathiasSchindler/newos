@@ -1328,6 +1328,44 @@ int platform_ignore_signal(int signal_number) {
     return linux_set_signal_disposition(signal_number, LINUX_SIG_IGN);
 }
 
+int platform_set_signal_handler(int number, void (*handler)(int)) {
+    struct linux_sigaction action = {0};
+    action.handler = (unsigned long)handler;
+    action.flags = 0x10000000UL; /* SA_RESTART */
+#ifdef LINUX_SA_RESTORER
+    action.flags |= LINUX_SA_RESTORER;
+    action.restorer = (unsigned long)linux_signal_return;
+#endif
+    return linux_syscall4(LINUX_SYS_RT_SIGACTION, number, (long)&action, 0, sizeof(action.mask)) < 0 ? -1 : 0;
+}
+
+int platform_fork_process(void) {
+    long pid = linux_syscall5(LINUX_SYS_CLONE, LINUX_SIGCHLD, 0, 0, 0, 0);
+    return pid < 0 ? -1 : (int)pid;
+}
+void platform_exit_child(int status) { linux_child_exit(status); }
+int platform_exec_process(char *const argv[]) {
+    linux_close_child_fds();
+    linux_try_exec(argv[0], argv);
+    return -1;
+}
+int platform_save_fd(int fd) {
+    return (int)linux_syscall3(LINUX_SYS_FCNTL, fd, 1030, 3); /* F_DUPFD_CLOEXEC */
+}
+int platform_replace_fd(int source, int target) {
+    return source == target ? target : (int)linux_syscall3(LINUX_SYS_DUP3, source, target, 0);
+}
+int platform_stack_limit(int set, unsigned long long *bytes) {
+    unsigned long long limit[2];
+    if (linux_syscall4(LINUX_SYS_PRLIMIT64, 0, 3, 0, (long)limit) < 0) return -1;
+    if (set) {
+        limit[0] = *bytes;
+        return linux_syscall4(LINUX_SYS_PRLIMIT64, 0, 3, (long)limit, 0) < 0 ? -1 : 0;
+    }
+    *bytes = limit[0];
+    return 0;
+}
+
 int platform_shutdown_system(int action) {
     unsigned long command = LINUX_REBOOT_CMD_POWER_OFF;
 

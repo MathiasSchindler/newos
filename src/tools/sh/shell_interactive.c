@@ -8,7 +8,7 @@
 #define SH_COMPLETION_MAX_MATCHES 128
 
 typedef struct {
-    char text[SH_MAX_LINE];
+    char *text;
     int is_dir;
 } ShCompletionMatch;
 
@@ -88,8 +88,8 @@ static const char *shell_base_name(const char *path) {
 }
 
 static void shell_build_prompt(char *buffer, size_t buffer_size) {
-    const char *template_text = platform_getenv("PS1");
-    const char *user = platform_getenv("USER");
+    const char *template_text = sh_value("PS1");
+    const char *user = sh_value("USER");
     char cwd[SH_MAX_LINE];
     char host[PLATFORM_NAME_CAPACITY];
     int have_cwd = platform_get_current_directory(cwd, sizeof(cwd)) == 0;
@@ -141,35 +141,6 @@ static void shell_build_prompt(char *buffer, size_t buffer_size) {
             rt_copy_string(buffer, buffer_size, "$ ");
         }
     }
-}
-
-static void shell_get_tool_dir(char *buffer, size_t buffer_size) {
-    size_t len = rt_strlen(shell_self_path);
-    size_t i;
-
-    if (!sh_contains_slash(shell_self_path)) {
-        rt_copy_string(buffer, buffer_size, ".");
-        return;
-    }
-
-    if (len + 1U > buffer_size) {
-        rt_copy_string(buffer, buffer_size, ".");
-        return;
-    }
-
-    memcpy(buffer, shell_self_path, len + 1U);
-    for (i = len; i > 0; --i) {
-        if (buffer[i - 1] == '/') {
-            if (i == 1U) {
-                buffer[1] = '\0';
-            } else {
-                buffer[i - 1] = '\0';
-            }
-            return;
-        }
-    }
-
-    rt_copy_string(buffer, buffer_size, ".");
 }
 
 static size_t shell_find_token_start(const char *line, size_t cursor) {
@@ -224,7 +195,11 @@ static void shell_add_completion_match(ShCompletionMatch *matches, size_t *count
         return;
     }
 
-    rt_copy_string(matches[*count_io].text, sizeof(matches[*count_io].text), text);
+    matches[*count_io].text = sh_copy(text, rt_strlen(text));
+    if (!matches[*count_io].text) {
+        rt_write_line(2, "sh: out of memory during completion");
+        return;
+    }
     matches[*count_io].is_dir = is_dir;
     *count_io += 1U;
 }
@@ -278,8 +253,8 @@ static void shell_print_completion_list(const ShCompletionMatch *matches, size_t
     rt_write_char(1, '\n');
 }
 
-static int shell_apply_completion(char *line, size_t line_size, size_t *length_io, size_t *cursor_io, int print_matches) {
-    ShCompletionMatch matches[SH_COMPLETION_MAX_MATCHES];
+static int shell_complete(char *line, size_t line_size, size_t *length_io, size_t *cursor_io, int print_matches,
+                          ShCompletionMatch *matches) {
     size_t start = shell_find_token_start(line, *cursor_io);
     size_t end = shell_find_token_end(line, *length_io, *cursor_io);
     size_t token_length = end - start;
@@ -331,6 +306,13 @@ static int shell_apply_completion(char *line, size_t line_size, size_t *length_i
     return 2;
 }
 
+static int shell_apply_completion(char *line, size_t line_size, size_t *length_io, size_t *cursor_io, int print_matches) {
+    ShCompletionMatch matches[SH_COMPLETION_MAX_MATCHES] = {0};
+    int result = shell_complete(line, line_size, length_io, cursor_io, print_matches, matches);
+    for (size_t i = 0; i < SH_COMPLETION_MAX_MATCHES && matches[i].text; ++i) rt_free(matches[i].text);
+    return result;
+}
+
 static int shell_replace_span(char *line, size_t line_size, size_t *length_io, size_t *cursor_io, size_t start, size_t end, const char *replacement, int add_space) {
     size_t old_length = *length_io;
     size_t replace_length = rt_strlen(replacement);
@@ -359,9 +341,8 @@ static int shell_replace_span(char *line, size_t line_size, size_t *length_io, s
 }
 
 static void shell_collect_path_matches(const char *token, ShCompletionMatch *matches, size_t *count_io) {
-    PlatformDirEntry entries[128];
+    PlatformLightDirEntry *entries;
     size_t entry_count = 0;
-    int path_is_directory = 0;
     char dir_path[SH_MAX_LINE];
     char prefix[SH_MAX_LINE];
     char replace_prefix[SH_MAX_LINE];
@@ -399,9 +380,7 @@ static void shell_collect_path_matches(const char *token, ShCompletionMatch *mat
     }
 
     include_hidden = prefix[0] == '.';
-    if (platform_collect_entries(dir_path, include_hidden, entries, sizeof(entries) / sizeof(entries[0]), &entry_count, &path_is_directory) != 0 || !path_is_directory) {
-        return;
-    }
+    if (sh_directory(dir_path, include_hidden, &entries, &entry_count)) return;
 
     for (i = 0; i < entry_count; ++i) {
         char candidate[SH_MAX_LINE];
@@ -420,22 +399,21 @@ static void shell_collect_path_matches(const char *token, ShCompletionMatch *mat
 
         rt_copy_string(candidate, sizeof(candidate), replace_prefix);
         shell_append_string(candidate, sizeof(candidate), entries[i].name);
+        if (!entries[i].has_type) (void)platform_path_is_directory(candidate, &entries[i].is_dir);
         if (entries[i].is_dir) {
             shell_append_string(candidate, sizeof(candidate), "/");
         }
         shell_add_completion_match(matches, count_io, candidate, entries[i].is_dir);
     }
+    rt_free(entries);
 }
 
 static void shell_collect_commands_from_dir(const char *dir, const char *prefix, ShCompletionMatch *matches, size_t *count_io) {
-    PlatformDirEntry entries[128];
+    PlatformLightDirEntry *entries;
     size_t entry_count = 0;
-    int path_is_directory = 0;
     size_t i;
 
-    if (platform_collect_entries(dir, prefix[0] == '.', entries, sizeof(entries) / sizeof(entries[0]), &entry_count, &path_is_directory) != 0 || !path_is_directory) {
-        return;
-    }
+    if (sh_directory(dir, prefix[0] == '.', &entries, &entry_count)) return;
 
     for (i = 0; i < entry_count; ++i) {
         char full_path[SH_MAX_LINE];
@@ -451,38 +429,37 @@ static void shell_collect_commands_from_dir(const char *dir, const char *prefix,
         }
         shell_add_completion_match(matches, count_io, entries[i].name, 0);
     }
+    rt_free(entries);
 }
 
 static void shell_collect_command_matches(const char *prefix, ShCompletionMatch *matches, size_t *count_io) {
-    char self_dir[SH_MAX_LINE];
     const char *path_list = "/bin:/usr/bin:/usr/local/bin";
     size_t i;
     size_t index = 0;
 
-    for (i = 0; i < sh_shell_builtin_count(); ++i) {
-        const char *name = sh_shell_builtin_name_at(i);
+    for (i = 0; tool_shell_builtin_name(i); ++i) {
+        const char *name = tool_shell_builtin_name(i);
         if (name != 0 && shell_starts_with(name, prefix)) {
             shell_add_completion_match(matches, count_io, name, 0);
         }
     }
 
     for (i = 0; i < shell_alias_count; ++i) {
-        if (shell_aliases[i].active && shell_starts_with(shell_aliases[i].name, prefix)) {
+        if (shell_starts_with(shell_aliases[i].name, prefix)) {
             shell_add_completion_match(matches, count_io, shell_aliases[i].name, 0);
         }
     }
 
     for (i = 0; i < shell_function_count; ++i) {
-        if (shell_functions[i].active && shell_starts_with(shell_functions[i].name, prefix)) {
+        if (shell_starts_with(shell_functions[i].name, prefix)) {
             shell_add_completion_match(matches, count_io, shell_functions[i].name, 0);
         }
     }
 
-    shell_get_tool_dir(self_dir, sizeof(self_dir));
-    shell_collect_commands_from_dir(self_dir, prefix, matches, count_io);
+    if (*shell_tool_dir) shell_collect_commands_from_dir(shell_tool_dir, prefix, matches, count_io);
 
     {
-        const char *host_path = platform_getenv("PATH");
+        const char *host_path = sh_value("PATH");
         if (host_path != 0 && host_path[0] != '\0') {
             path_list = host_path;
         }
@@ -842,11 +819,6 @@ int sh_process_interactive_stream(int (*run_line_fn)(char *line)) {
             if (eof) {
                 break;
             }
-        }
-
-        if (sh_prepare_heredoc_from_fd(0, line, sizeof(line)) != 0) {
-            rt_write_line(2, "sh: here-document failed");
-            return 2;
         }
 
         sh_add_history_entry(line);

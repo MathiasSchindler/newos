@@ -209,6 +209,7 @@
 
 #define FOREACH_SHELL_SOURCE(X) \
     X("src/tools/sh/shell_parser.c") \
+    X("src/tools/sh/shell_expand.c") \
     X("src/tools/sh/shell_execution.c") \
     X("src/tools/sh/shell_builtins.c") \
     X("src/tools/sh/shell_interactive.c")

@@ -14,19 +14,19 @@ static int tool_strings_equal_ignore_case(const char *left, const char *right) {
     return left[i] == '\0' && right[i] == '\0';
 }
 
+static const char builtin_names[][9] = {
+    "cd","exit","jobs","history","fg","bg","export","unset","command","alias","set","shift",
+    ":",".","return","break","continue","wait","trap","ulimit","true","false","echo","test","["
+};
+
+const char *tool_shell_builtin_name(size_t index) {
+    return index < sizeof(builtin_names) / sizeof(builtin_names[0]) ? builtin_names[index] : 0;
+}
+
 int tool_is_shell_builtin_name(const char *name) {
-    return rt_strcmp(name, "cd") == 0 ||
-           rt_strcmp(name, "exit") == 0 ||
-           rt_strcmp(name, "jobs") == 0 ||
-           rt_strcmp(name, "history") == 0 ||
-           rt_strcmp(name, "fg") == 0 ||
-           rt_strcmp(name, "bg") == 0 ||
-           rt_strcmp(name, "export") == 0 ||
-           rt_strcmp(name, "unset") == 0 ||
-           rt_strcmp(name, "command") == 0 ||
-           rt_strcmp(name, "alias") == 0 ||
-           rt_strcmp(name, "set") == 0 ||
-           rt_strcmp(name, "shift") == 0;
+    for (size_t i = 0; i < sizeof(builtin_names) / sizeof(builtin_names[0]); ++i)
+        if (!rt_strcmp(name, builtin_names[i])) return 1;
+    return 0;
 }
 
 int tool_resolve_user_id(const char *text, unsigned int *uid_out) {

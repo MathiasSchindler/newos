@@ -853,6 +853,10 @@ $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/bas
 $(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o): src/platform/common/wc.h src/arch/aarch64/wc.h
 $(sort $(BUILD_DIR)/objdump $(TARGET_BUILD_DIR)/objdump $(INCEPTION_BUILD_DIR)/objdump $(MACOS_BUILD_DIR)/.obj/src/tools/objdump.lto.o): src/arch/aarch64/disasm.h src/arch/x86_64/disasm.h src/shared/object_util.h
 $(MACOS_BUILD_DIR)/.obj/src/shared/object_util.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/nm.lto.o: src/shared/object_util.h
+$(call macos_objects,$(SHELL_SOURCES)): src/tools/sh/shell_shared.h
+$(sort $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h src/shared/tool_test.h
+$(sort $(BUILD_DIR)/echo $(TARGET_BUILD_DIR)/echo $(INCEPTION_BUILD_DIR)/echo $(MACOS_BUILD_DIR)/.obj/src/tools/echo.lto.o): src/shared/tool_echo.h
+$(foreach dir,$(sort $(BUILD_DIR) $(TARGET_BUILD_DIR) $(INCEPTION_BUILD_DIR)),$(dir)/test $(dir)/[) $(MACOS_BUILD_DIR)/.obj/src/tools/test.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/[.lto.o: src/shared/tool_test.h
 
 $(BUILD_DIR)/%: src/tools/%.c $$(wildcard src/tools/$$*/*.c src/tools/$$*/*.h) $(SHARED_DEPS) $(PROFILE_RUNTIME_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@

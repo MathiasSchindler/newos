@@ -997,6 +997,14 @@ void platform_write_signal_list(int fd) {
     (void)fd;
 }
 
+int platform_fork_process(void) { return -1; }
+void platform_exit_child(int status) { ExitProcess((unsigned int)status); }
+int platform_exec_process(char *const argv[]) { (void)argv; return -1; }
+int platform_save_fd(int fd) { (void)fd; return -1; }
+int platform_replace_fd(int source, int target) { (void)source; (void)target; return -1; }
+int platform_stack_limit(int set, unsigned long long *bytes) { (void)set; (void)bytes; return -1; }
+int platform_set_signal_handler(int number, void (*handler)(int)) { (void)number; (void)handler; return -1; }
+
 int platform_ignore_signal(int signal_number) {
     (void)signal_number;
     return 0;

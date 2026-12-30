@@ -1,6 +1,7 @@
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <ifaddrs.h>
 #include <netdb.h>
@@ -1668,9 +1669,47 @@ void platform_format_mode(unsigned int mode, char out[11]) {
     out[10] = '\0';
 }
 
+int platform_fork_process(void) {
+    int pid = fork();
+    return pid < 0 ? -1 : pid;
+}
+void platform_exit_child(int status) { _exit(status); }
+int platform_exec_process(char *const argv[]) { return execvp(argv[0], argv); }
+int platform_save_fd(int fd) { return (int)darwin_syscall3(DARWIN_SYS_FCNTL, fd, F_DUPFD_CLOEXEC, 3); }
+int platform_replace_fd(int source, int target) { return dup2(source, target); }
+
+int platform_stack_limit(int set, unsigned long long *bytes) {
+    struct rlimit limit;
+    if (darwin_syscall2(DARWIN_SYS_GETRLIMIT, RLIMIT_STACK, (long)&limit) < 0) return -1;
+    if (set) {
+        limit.rlim_cur = *bytes == ~0ULL ? RLIM_INFINITY : *bytes;
+        return darwin_syscall2(DARWIN_SYS_SETRLIMIT, RLIMIT_STACK, (long)&limit) < 0 ? -1 : 0;
+    }
+    *bytes = limit.rlim_cur == RLIM_INFINITY ? ~0ULL : limit.rlim_cur;
+    return 0;
+}
+
+/* Darwin delivers the sigreturn token in the sixth trampoline argument. */
+static void macos_signal_trampoline(void (*handler)(int), int style, int number,
+                                    void *info, void *context, unsigned long token) {
+    (void)info;
+    handler(number);
+    darwin_syscall3(DARWIN_SYS_SIGRETURN, (long)context, style, (long)token);
+    _exit(128 + number);
+}
+
+int platform_set_signal_handler(int number, void (*handler)(int)) {
+    struct {
+        void (*callback)(int);
+        void (*trampoline)(void (*)(int), int, int, void *, void *, unsigned long);
+        sigset_t mask;
+        int flags;
+    } action = {handler, macos_signal_trampoline, 0, SA_USERTRAMP | SA_RESTART};
+    return darwin_syscall3(DARWIN_SYS_SIGACTION, number, (long)&action, 0) < 0 ? -1 : 0;
+}
+
 int platform_ignore_signal(int signal_number) {
-    (void)signal_number;
-    return -1;
+    return platform_set_signal_handler(signal_number, SIG_IGN);
 }
 
 int platform_send_signal(int pid, int signal_number) {
