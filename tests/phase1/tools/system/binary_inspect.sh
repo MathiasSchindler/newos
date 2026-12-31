@@ -315,6 +315,13 @@ assert_file_contains "$WORK_DIR/hexdump_decimal_address.out" '^00000016$' "hexdu
 
 assert_command_succeeds "${TEST_BIN_DIR}/hexdump" -o -A n "$WORK_DIR/bytes.bin" > "$WORK_DIR/hexdump_o_no_address.out"
 assert_file_contains "$WORK_DIR/hexdump_o_no_address.out" '^001001 002003 000377$' "hexdump -o/-A n did not render octal words without addresses"
+printf '0123456789abcdefZ' | "$TEST_BIN_DIR/hexdump" -C -A n > "$WORK_DIR/hex-rows"
+printf '  30 31 32 33 34 35 36 37 38 39 61 62 63 64 65 66  |0123456789abcdef|\n  5a%47s|Z|\n' '' > "$WORK_DIR/hex-rows.expected"
+assert_files_equal "$WORK_DIR/hex-rows.expected" "$WORK_DIR/hex-rows" "hexdump canonical row spacing or padding changed"
+printf '%070000d' 0 > "$WORK_DIR/hex-block"
+"$TEST_BIN_DIR/hexdump" -x -s 3 -n 65535 "$WORK_DIR/hex-block" > "$WORK_DIR/hex-file"
+cat "$WORK_DIR/hex-block" | "$TEST_BIN_DIR/hexdump" -x -s 3 -n 65535 > "$WORK_DIR/hex-pipe"
+assert_files_equal "$WORK_DIR/hex-file" "$WORK_DIR/hex-pipe" "hexdump split words across short pipe reads"
 
 cat > "$WORK_DIR/probe.c" <<'EOF'
 int main(void) {

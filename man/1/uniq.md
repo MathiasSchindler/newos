@@ -14,6 +14,11 @@ uniq [-cduiz] [-f FIELDS] [-s CHARS] [-w CHARS] [file]
 
 uniq reads lines from a file or standard input and filters out or annotates adjacent duplicate lines. Input must be sorted for duplicates to be detected across the whole file.
 
+Records can span reads and grow as needed. Embedded NUL bytes are data in
+newline mode. Each group retains its first record, even when comparison
+options ignore part of it. Output includes a delimiter for an unterminated
+final record.
+
 ## CURRENT CAPABILITIES
 
 - filter duplicate adjacent lines

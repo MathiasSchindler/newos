@@ -21,6 +21,13 @@ printf 'eins\302\240zwei\n' > "$WORK_DIR/unicode_space.txt"
 "${TEST_BIN_DIR}/awk" '{ print NF }' "$WORK_DIR/unicode_space.txt" > "$WORK_DIR/unicode_nf.out"
 assert_line_equals "$WORK_DIR/unicode_nf.out" '2' "awk did not split fields on Unicode whitespace"
 
+printf ':x::12345678:rest\nabcdefghijk:y:z::\n' | "$TEST_BIN_DIR/awk" -F: '{print NR,$1,$4,$5,NF}' > "$WORK_DIR/fields"
+printf '1  12345678 rest 5\n2 abcdefghijk   5\n' > "$WORK_DIR/fields.expected"
+assert_files_equal "$WORK_DIR/fields.expected" "$WORK_DIR/fields" "awk lost empty or long delimited fields"
+"$TEST_BIN_DIR/awk" 'BEGIN {for (i=0; i<5; ++i) print i++; print i}' > "$WORK_DIR/loop"
+printf '0\n2\n4\n6\n' > "$WORK_DIR/loop.expected"
+assert_files_equal "$WORK_DIR/loop.expected" "$WORK_DIR/loop" "awk lost side effects in a single print loop"
+
 cat > "$WORK_DIR/script.awk" <<'INNER'
 FNR == 1 { print FILENAME }
 { print prefix, FNR, $1 }

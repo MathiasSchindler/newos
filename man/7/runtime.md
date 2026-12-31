@@ -67,7 +67,9 @@ hosted and freestanding builds.
   strings, including bytes that would otherwise be regex metacharacters.
   General case-sensitive patterns can skip to a mandatory ASCII prefix
   (up to 16 bytes, including singleton classes such as `[E]`). Optional
-  starts and alternatives retain the full search. Keep the pattern bytes
+  starts and alternatives retain the full search. After `^`, a mandatory
+  prefix is checked only at the beginning of a line, including when the
+  search starts at a nonzero offset. Keep the pattern bytes
   or normalized BRE buffer alive and unchanged while using a prepared
   pattern. Prepared replacements can return the output byte count without
   the terminator. `sed` reuses address and substitution patterns across

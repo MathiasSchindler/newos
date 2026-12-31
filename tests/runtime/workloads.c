@@ -152,6 +152,11 @@ static int regex_cases(void) {
     CHECK(!tool_regex_prepare(&pattern, "^foo"));
     CHECK(tool_regex_search_prepared(&pattern, "xxfoo\nfoo", 1, &start, &end) == 1 &&
           start == 6 && end == 9);
+    CHECK(!tool_regex_prepare(&pattern, "^[f]oo([0-9]+)"));
+    CHECK(tool_regex_search_prepared(&pattern, "xxfoo1\nfoo23", 2, &start, &end) == 1 &&
+          start == 7 && end == 12);
+    CHECK(!tool_regex_replace_prepared(&pattern, "<&:\\1>", "foo2\nfoo34", 1,
+          replaced, sizeof(replaced), &changed, 0) && !rt_strcmp(replaced, "<foo2:2>\n<foo34:34>"));
     CHECK(!tool_regex_prepare(&pattern, "^foo|bar"));
     CHECK(tool_regex_search_prepared(&pattern, "xxbar", 0, &start, &end) == 1 && start == 2);
     CHECK(!tool_regex_prepare(&pattern, "a{0,2}b"));

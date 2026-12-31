@@ -114,10 +114,11 @@ keys. A final line without a newline is included and terminated on output.
   prefixes still require the full comparison, including secondary fields.
   Plain records can skip a prefix shared by every line in a chunk; the
   original prefixes are restored before merging independently sorted chunks.
-- With a single numeric key, `-nu` can discard repeated integer prefixes
-  of magnitude below one billion during input. A bounded table preserves
-  the first record and falls back to stable sorting and deduplication for
-  nonzero fractional parts, larger magnitudes or crowded tables.
+- With one or two numeric keys, `-n` packs integer prefixes of magnitude
+  below one billion into a single sortable value. With `-u`, a bounded table
+  filters exact duplicates during input. Collisions leave deduplication to the
+  final stable pass. Nonzero fractions, larger magnitudes and spill merges
+  use full comparison keys.
 - `--normalize` copies ASCII spans directly and reorders combining marks
   within their Unicode sequences; mixed keys need not be decoded in full
   into an intermediate code-point array.

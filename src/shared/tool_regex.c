@@ -1055,11 +1055,11 @@ static int tool_regex_describe(ToolRegexPattern *prepared, const char *pattern, 
         .has_branches = tool_contains_char(pattern, '|')};
     if (prepared->has_branches || prepared->simple_dot) return 0;
     prepared->line_start = *pattern == '^' && !tool_contains_char("*+?{", pattern[1]);
-    if (ignore_case || prepared->line_start) return 0;
+    if (ignore_case) return 0;
 
     /* Only consume mandatory, one-byte atoms. A class such as [E] takes
        three pattern bytes but consumes one input byte. */
-    size_t pos = 0;
+    size_t pos = prepared->line_start;
     while (pos < prepared->length && prepared->prefix_length < sizeof(prepared->prefix)) {
         char ch = pattern[pos];
         size_t next = pos + 1U;
@@ -1073,7 +1073,7 @@ static int tool_regex_describe(ToolRegexPattern *prepared, const char *pattern, 
         pos = next;
     }
     prepared->prefix_end = (unsigned char)pos;
-    factor_literal(prepared, prepared->prefix, prepared->prefix_length);
+    if (!prepared->line_start) factor_literal(prepared, prepared->prefix, prepared->prefix_length);
     return 0;
 }
 
@@ -1105,7 +1105,10 @@ static int tool_regex_match_slow(const ToolRegexPattern *prepared, const char *t
     while (1) {
         const char *end_ptr = 0;
 
-        if (prefix) {
+        if (prefix && prepared->line_start) {
+            if ((pos && text[pos - 1] != '\n') || rt_strncmp(text + pos, prepared->prefix, prefix))
+                goto next_line;
+        } else if (prefix) {
             const char *hit = literal_find(prepared, prepared->prefix, prefix, text + pos);
             if (!hit) break;
             pos = (size_t)(hit - text);
@@ -1124,6 +1127,7 @@ static int tool_regex_match_slow(const ToolRegexPattern *prepared, const char *t
 
         if (work_remaining == 0ULL) return -1;
         if (prepared->line_start) {
+next_line:
             pos += platform_string_span(text + pos, (size_t)-1, '\n');
             if (!text[pos]) break;
             ++pos;

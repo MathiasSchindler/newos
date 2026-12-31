@@ -17,6 +17,14 @@ assert_files_equal "$WORK_DIR/echo_escape.expected" "$WORK_DIR/echo_escape.out" 
 echo_literal_out=$("${TEST_BIN_DIR}/echo" -E 'left\nright')
 assert_text_equals "$echo_literal_out" 'left\nright' "echo -E should leave backslash sequences untouched"
 
+"$TEST_BIN_DIR/echo" -nX 'a\nb' > "$WORK_DIR/options"
+printf '%s\n' '-nX a\nb' > "$WORK_DIR/expected"
+assert_files_equal "$WORK_DIR/expected" "$WORK_DIR/options" "invalid echo option partially changed output"
+span=$(printf '%017000d' 0)
+"$TEST_BIN_DIR/echo" -Ee "$span"'\tA\cignored' tail > "$WORK_DIR/options"
+printf '%s\tA' "$span" > "$WORK_DIR/expected"
+assert_files_equal "$WORK_DIR/expected" "$WORK_DIR/options" "echo lost a long literal span or ignored the stop escape"
+
 "${TEST_BIN_DIR}/printf" 'value:%04d:%s\n' 7 ok > "$WORK_DIR/printf.out"
 printf 'value:0007:ok\n' > "$WORK_DIR/printf.expected"
 assert_files_equal "$WORK_DIR/printf.expected" "$WORK_DIR/printf.out" "printf formatting output changed unexpectedly"

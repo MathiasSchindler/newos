@@ -248,12 +248,21 @@ static int find_next_match(const GrepOptions *options, const char *line, size_t 
     }
     if (search->nodes) {
         unsigned int state = 0;
+        const ToolRegexPattern *first = &patterns->search;
+        int existence_only = !options->only_matching && !options->color;
         while (pos < length) {
             if (!state) {
                 pos += search->starts <= 2 ?
                     platform_grep_skip(line + pos, length - pos, search->first, search->second) :
                     platform_grep_skip_set(line + pos, length - pos, search->initial);
                 if (pos == length) break;
+                /* A common short alternative can finish an existence check
+                   without walking the trie. Keep longest-match output on it. */
+                if (existence_only && first->length <= 16U && first->length <= length - pos &&
+                    !memcmp(line + pos, first->pattern, first->length)) {
+                    *match = (GrepMatch){pos, pos + first->length};
+                    return 1;
+                }
             }
             unsigned char c = (unsigned char)line[pos++];
             unsigned int next;
@@ -262,7 +271,7 @@ static int find_next_match(const GrepOptions *options, const char *line, size_t 
             size_t n = search->nodes[state].length;
             if (n && (!found || pos - n <= match->start)) {
                 *match = (GrepMatch){pos - n, pos};
-                if (!options->only_matching && !options->color) return 1;
+                if (existence_only) return 1;
                 found = 1;
             }
             if (found && (!state || pos - match->start >= search->longest)) break;
@@ -273,18 +282,19 @@ static int find_next_match(const GrepOptions *options, const char *line, size_t 
         const char *needle = patterns->search.pattern;
         size_t n = search->longest;
         if (n > length - pos) return 0;
-        if (n <= 4) {
+        if (n <= 16) {
             unsigned char first = (unsigned char)*needle;
+            unsigned int misses = 0;
             while (pos <= length - n) {
                 pos += platform_grep_skip(line + pos, length - n - pos + 1, first, first);
-                if (pos > length - n) break;
+                if (pos > length - n) return 0;
                 if (n == 1 || !memcmp(line + pos + 1, needle + 1, n - 1)) {
                     *match = (GrepMatch){pos, pos + n};
                     return 1;
                 }
                 ++pos;
+                if (n > 4 && ++misses == 4) break;
             }
-            return 0;
         }
         while (pos <= length - n) {
             unsigned char last = (unsigned char)line[pos + n - 1];
@@ -471,7 +481,7 @@ static int scan_literal_lines(int fd, GrepStream *stream, char *chunk) {
                 pending = 1;
                 pos = match.end;
             }
-            pos += rt_find_byte(chunk + pos, valid - pos, '\n');
+            if (pos < valid && chunk[pos] != '\n') pos += rt_find_byte(chunk + pos, valid - pos, '\n');
             if (pos == valid) break;
             ++stream->count;
             if (stream->options->quiet) return 0;

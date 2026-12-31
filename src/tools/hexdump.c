@@ -2,8 +2,7 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define HEXDUMP_IO_BUFFER_SIZE 16384U
-#define HEXDUMP_OUTPUT_BUFFER_SIZE 16384U
+#define HEXDUMP_IO_BUFFER_SIZE 65536U
 
 typedef enum {
     HEXDUMP_FORMAT_CANONICAL,
@@ -19,34 +18,19 @@ typedef enum {
     HEXDUMP_ADDRESS_NONE
 } HexdumpAddressBase;
 
-typedef struct {
-    char data[HEXDUMP_OUTPUT_BUFFER_SIZE];
-    size_t len;
-} HexdumpOutput;
+static const char hex[] = "0123456789abcdef";
 
-#define output_flush(output) tool_output_flush_buffer(1, (unsigned char *)(output)->data, &(output)->len)
-
-#define output_append(output, source, length) tool_output_append_buffer(1, (unsigned char *)(output)->data, sizeof((output)->data), &(output)->len, (const unsigned char *)(source), (length))
-
-static size_t append_address(char *dest, size_t dest_size, size_t pos, unsigned long long offset, HexdumpAddressBase base) {
-    if (base == HEXDUMP_ADDRESS_NONE) {
-        return pos;
+static char *address(char *out, unsigned long long offset, HexdumpAddressBase base) {
+    if (base == HEXDUMP_ADDRESS_NONE) return out;
+    if (base == HEXDUMP_ADDRESS_HEX && offset <= 0xffffffffULL) {
+        for (unsigned int i = 8; i; --i) {
+            out[i - 1] = hex[offset & 15U];
+            offset >>= 4;
+        }
+        return out + 8;
     }
-    if (base == HEXDUMP_ADDRESS_DECIMAL) {
-        return tool_buffer_append_padded_base(dest, dest_size, pos, offset, 10U, 8U);
-    } else if (base == HEXDUMP_ADDRESS_OCTAL) {
-        return tool_buffer_append_padded_base(dest, dest_size, pos, offset, 8U, 8U);
-    }
-    return tool_buffer_append_padded_base(dest, dest_size, pos, offset, 16U, 8U);
-}
-
-static size_t append_word(char *dest, size_t dest_size, size_t pos, unsigned int value, HexdumpFormat format) {
-    if (format == HEXDUMP_FORMAT_DEC16) {
-        return tool_buffer_append_padded_base(dest, dest_size, pos, value, 10U, 5U);
-    } else if (format == HEXDUMP_FORMAT_OCT16) {
-        return tool_buffer_append_padded_base(dest, dest_size, pos, value, 8U, 6U);
-    }
-    return tool_buffer_append_padded_base(dest, dest_size, pos, value, 16U, 4U);
+    unsigned int radix = base == HEXDUMP_ADDRESS_DECIMAL ? 10U : base == HEXDUMP_ADDRESS_OCTAL ? 8U : 16U;
+    return out + tool_buffer_append_padded_base(out, 24, 0, offset, radix, 8);
 }
 
 typedef struct {
@@ -57,162 +41,92 @@ typedef struct {
     HexdumpAddressBase address_base;
 } HexdumpOptions;
 
-static int hexdump_stream(int fd, const HexdumpOptions *options) {
-    unsigned char buffer[HEXDUMP_IO_BUFFER_SIZE];
-    HexdumpOutput output;
-    unsigned long long offset = options->skip;
-    unsigned long long remaining = options->limit;
-    long bytes_read;
-
-    output.len = 0U;
-
-    if (tool_discard_input_bytes(fd, options->skip) != 0) {
-        return -1;
+static char *canonical(char *out, const unsigned char *data, size_t length) {
+    *out++ = ' ';
+    *out++ = ' ';
+    char *ascii = out + 16 * 3 + 2;
+    for (size_t i = 0; i < length; ++i) {
+        unsigned char c = data[i];
+        *out++ = hex[c >> 4];
+        *out++ = hex[c & 15];
+        *out++ = ' ';
+        ascii[i] = c >= 32 && c <= 126 ? (char)c : '.';
     }
-
-    while (!options->has_limit || remaining > 0ULL) {
-        size_t want = sizeof(buffer);
-        size_t cursor = 0U;
-
-        if (options->has_limit && remaining < (unsigned long long)want) {
-            want = (size_t)remaining;
-        }
-        bytes_read = platform_read(fd, buffer, want);
-        if (bytes_read < 0) {
-            return -1;
-        }
-        if (bytes_read == 0) {
-            break;
-        }
-
-        while (cursor < (size_t)bytes_read) {
-            char row[96];
-            size_t row_pos = 0U;
-            size_t row_len = (size_t)bytes_read - cursor;
-            long i;
-
-            if (row_len > 16U) {
-                row_len = 16U;
-            }
-
-            row_pos = append_address(row, sizeof(row), row_pos, offset, options->address_base);
-            row_pos = tool_buffer_append_cstr(row, sizeof(row), row_pos, "  ");
-            for (i = 0; i < 16; ++i) {
-                if (i < (long)row_len) {
-                    row_pos = tool_buffer_append_padded_base(row, sizeof(row), row_pos, buffer[cursor + (size_t)i], 16U, 2U);
-                } else {
-                    row_pos = tool_buffer_append_cstr(row, sizeof(row), row_pos, "  ");
-                }
-                if (i != 15) {
-                    row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, ' ');
-                }
-            }
-
-            row_pos = tool_buffer_append_cstr(row, sizeof(row), row_pos, "  |");
-            for (i = 0; i < (long)row_len; ++i) {
-                unsigned char ch = buffer[cursor + (size_t)i];
-                row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, (ch >= 32U && ch <= 126U) ? (char)ch : '.');
-            }
-            row_pos = tool_buffer_append_cstr(row, sizeof(row), row_pos, "|\n");
-            if (output_append(&output, row, row_pos) != 0) {
-                return -1;
-            }
-            offset += (unsigned long long)row_len;
-            cursor += row_len;
-        }
-        if (options->has_limit) {
-            remaining -= (unsigned long long)bytes_read;
-        }
-    }
-
-    if (options->address_base != HEXDUMP_ADDRESS_NONE) {
-        char row[16];
-        size_t row_pos = append_address(row, sizeof(row), 0U, offset, options->address_base);
-        row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, '\n');
-        if (output_append(&output, row, row_pos) != 0) {
-            return -1;
-        }
-    }
-    return output_flush(&output);
+    if (length < 16) memset(out, ' ', (16 - length) * 3);
+    ascii[-2] = ' ';
+    ascii[-1] = '|';
+    ascii[length] = '|';
+    return ascii + length + 1;
 }
 
-static int hexdump_words_stream(int fd, const HexdumpOptions *options) {
-    unsigned char buffer[HEXDUMP_IO_BUFFER_SIZE];
-    HexdumpOutput output;
-    unsigned long long offset = options->skip;
-    unsigned long long remaining = options->limit;
-    long bytes_read;
-
-    output.len = 0U;
-
-    if (tool_discard_input_bytes(fd, options->skip) != 0) {
-        return -1;
-    }
-
-    while (!options->has_limit || remaining > 0ULL) {
-        size_t want = sizeof(buffer);
-        size_t cursor = 0U;
-
-        if (options->has_limit && remaining < (unsigned long long)want) {
-            want = (size_t)remaining;
-        }
-        bytes_read = platform_read(fd, buffer, want);
-        if (bytes_read < 0) {
-            return -1;
-        }
-        if (bytes_read == 0) {
-            break;
-        }
-
-        while (cursor < (size_t)bytes_read) {
-            char row[96];
-            size_t row_pos = 0U;
-            size_t row_len = (size_t)bytes_read - cursor;
-            long i;
-
-            if (row_len > 16U) {
-                row_len = 16U;
+static char *words(char *out, const unsigned char *data, size_t length, const HexdumpOptions *options) {
+    HexdumpFormat format = options->format;
+    unsigned int width = format == HEXDUMP_FORMAT_HEX16 ? 4U : format == HEXDUMP_FORMAT_DEC16 ? 5U : 6U;
+    for (size_t i = 0; i < length; i += 2) {
+        unsigned int value = data[i];
+        if (i + 1 < length) value |= (unsigned int)data[i + 1] << 8;
+        if (i || options->address_base != HEXDUMP_ADDRESS_NONE) *out++ = ' ';
+        if (format == HEXDUMP_FORMAT_HEX16) {
+            out[0] = hex[value >> 12];
+            out[1] = hex[(value >> 8) & 15U];
+            out[2] = hex[(value >> 4) & 15U];
+            out[3] = hex[value & 15U];
+        } else if (format == HEXDUMP_FORMAT_DEC16) {
+            for (unsigned int j = 5; j; --j) {
+                out[j - 1] = (char)('0' + value % 10U);
+                value /= 10U;
             }
-
-            row_pos = append_address(row, sizeof(row), row_pos, offset, options->address_base);
-            for (i = 0; i < (long)row_len; i += 2) {
-                unsigned int value = buffer[cursor + (size_t)i];
-                if (i + 1 < (long)row_len) {
-                    value |= (unsigned int)buffer[cursor + (size_t)i + 1U] << 8U;
-                }
-                if (options->address_base != HEXDUMP_ADDRESS_NONE || i > 0) {
-                    row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, ' ');
-                }
-                row_pos = append_word(row, sizeof(row), row_pos, value, options->format);
+        } else {
+            for (unsigned int j = 6; j; --j) {
+                out[j - 1] = (char)('0' + (value & 7U));
+                value >>= 3;
             }
-            row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, '\n');
-            if (output_append(&output, row, row_pos) != 0) {
-                return -1;
-            }
-            offset += (unsigned long long)row_len;
-            cursor += row_len;
         }
-        if (options->has_limit) {
-            remaining -= (unsigned long long)bytes_read;
-        }
+        out += width;
     }
-
-    if (options->address_base != HEXDUMP_ADDRESS_NONE) {
-        char row[16];
-        size_t row_pos = append_address(row, sizeof(row), 0U, offset, options->address_base);
-        row_pos = tool_buffer_append_char(row, sizeof(row), row_pos, '\n');
-        if (output_append(&output, row, row_pos) != 0) {
-            return -1;
-        }
-    }
-    return output_flush(&output);
+    return out;
 }
 
 static int dump_stream(int fd, const HexdumpOptions *options) {
-    if (options->format == HEXDUMP_FORMAT_CANONICAL) {
-        return hexdump_stream(fd, options);
+    unsigned char buffer[HEXDUMP_IO_BUFFER_SIZE];
+    ToolOutputBuffer output;
+    unsigned long long offset = options->skip;
+    unsigned long long remaining = options->limit;
+    size_t carry = 0;
+    tool_output_buffer_init(&output, 1);
+    if (tool_discard_input_bytes(fd, options->skip)) return -1;
+    for (;;) {
+        size_t want = sizeof(buffer) - carry;
+        if (options->has_limit && remaining < want) want = (size_t)remaining;
+        long got = want ? platform_read(fd, buffer + carry, want) : 0;
+        if (got < 0) return -1;
+        if (options->has_limit) remaining -= (size_t)got;
+        size_t length = carry + (size_t)got;
+        int last = !got || (options->has_limit && !remaining);
+        size_t pos = 0;
+        while (length - pos >= 16 || (last && pos < length)) {
+            size_t n = length - pos < 16 ? length - pos : 16;
+            /* At most 22 octal offset digits and 70 canonical columns. */
+            if (sizeof(output.buffer) - output.length < 92 && tool_output_buffer_flush(&output)) return -1;
+            char *out = address(output.buffer + output.length, offset, options->address_base);
+            if (options->format == HEXDUMP_FORMAT_CANONICAL) out = canonical(out, buffer + pos, n);
+            else out = words(out, buffer + pos, n, options);
+            *out++ = '\n';
+            output.length = (size_t)(out - output.buffer);
+            offset += n;
+            pos += n;
+        }
+        if (last) break;
+        carry = length - pos;
+        if (carry) memmove(buffer, buffer + pos, carry);
     }
-    return hexdump_words_stream(fd, options);
+    if (options->address_base != HEXDUMP_ADDRESS_NONE) {
+        char row[24];
+        char *end = address(row, offset, options->address_base);
+        *end++ = '\n';
+        if (tool_output_buffer_write(&output, row, (size_t)(end - row))) return -1;
+    }
+    return tool_output_buffer_flush(&output);
 }
 
 static int parse_options(int argc, char **argv, HexdumpOptions *options, int *first_file) {

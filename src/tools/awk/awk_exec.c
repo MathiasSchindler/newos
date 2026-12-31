@@ -155,10 +155,7 @@ static int split_fields(AwkState *s) {
 static AwkValue number(double n) { return (AwkValue){{0,0}, n, NUMBER}; }
 static AwkValue input(AwkText t) { return (AwkValue){t, 0, INPUT}; }
 
-static AwkText as_text(AwkValue v, char digits[32]) {
-    if (v.kind == UNSET) return (AwkText){"", 0};
-    if (v.kind != NUMBER) return v.text;
-    double n = v.number;
+static AwkText number_text(double n, char digits[32]) {
     double magnitude = n < 0 ? -n : n;
     if (magnitude < 0x1p64 && (double)(unsigned long long)magnitude == magnitude) {
         if (n >= 0 && n < 10) {
@@ -171,6 +168,12 @@ static AwkText as_text(AwkValue v, char digits[32]) {
         return (AwkText){digits, len + (n < 0)};
     }
     return (AwkText){digits, tool_format_general(n, digits)};
+}
+
+static AwkText as_text(AwkValue v, char digits[32]) {
+    if (v.kind == UNSET) return (AwkText){"", 0};
+    if (v.kind != NUMBER) return v.text;
+    return number_text(v.number, digits);
 }
 
 /* Arithmetic uses a numeric prefix. Comparisons and %c require the whole
@@ -467,7 +470,12 @@ static int print(AwkState *s, const AwkExpression *e) {
                 t = s->nf ? s->last_field : s->record;
                 break;
             case LITERAL: t = e->literal; break;
-            case VARIABLE: t = as_text(e->variable->value, numeric_text); break;
+            case VARIABLE:
+                if (e->variable->value.kind == NUMBER) t = number_text(e->variable->value.number, numeric_text);
+                else t = as_text(e->variable->value, numeric_text);
+                break;
+            case NR: t = number_text((double)s->nr, numeric_text); break;
+            case FNR: t = number_text((double)s->fnr, numeric_text); break;
             case NF:
                 if (s->pending_fields && split_fields(s)) return -1;
                 t = (AwkText){numeric_text, rt_unsigned_to_string(s->nf, numeric_text, sizeof(digits))};
@@ -555,14 +563,29 @@ static void execute(AwkState *s, const AwkStatement *st) {
             execute(s, condition(s, e) ? st->body : st->otherwise);
         } else if (st->kind == LOOP) {
             if (st->init) evaluate(s, st->init);
+            const AwkStatement *body = st->body;
+            int single = body && !body->next ? body->kind : -1;
+            AwkValue *counter = 0;
+            if (e && e->op == '<' && e->left->op == VARIABLE && e->right->op == CONSTANT &&
+                st->step && (st->step->op == PRE_INC || st->step->op == POST_INC) &&
+                st->step->left->variable == e->left->variable)
+                counter = &e->left->variable->value;
             while (!s->error) {
                 reset_temporary(s);
-                if (e && !condition(s, e)) break;
-                execute(s, st->body);
+                if (counter && counter->kind == NUMBER) {
+                    if (!(counter->number < e->right->number)) break;
+                } else if (e && !condition(s, e)) break;
+                if (s->error) break;
+                if (single == PRINT) {
+                    if (print(s, body->expr) && !s->error) s->error = "write error";
+                } else if (single == EXPR) update(s, body->expr);
+                else execute(s, body);
                 if (s->flow == BREAK) { s->flow = 0; break; }
                 if (s->flow == CONTINUE) s->flow = 0;
                 if (s->flow || s->error) break;
-                if (st->step) update(s, st->step);
+                /* The body can reassign the loop variable, even in print. */
+                if (counter && counter->kind == NUMBER) counter->number += 1;
+                else if (st->step) update(s, st->step);
             }
         } else {
             s->flow = st->kind;

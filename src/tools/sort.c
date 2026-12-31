@@ -12,7 +12,8 @@
 #define SORT_TEMP_PATH_CAPACITY 256U
 #define SORT_DEFAULT_MAX_WORKERS 8U
 #define SORT_PARALLEL_MIN_LINES 8192U
-#define SORT_SEEN_SLOTS 4096U
+#define SORT_SEEN_BITS 12U
+#define SORT_SEEN_SLOTS (1U << SORT_SEEN_BITS)
 
 typedef enum {
     SORT_TEXT, SORT_NUMERIC, SORT_HUMAN, SORT_MONTH, SORT_VERSION
@@ -78,7 +79,8 @@ typedef struct {
     SortLine **order;
     size_t capacity;
     size_t row_cost, byte_cost;
-    unsigned int *seen;
+    unsigned long long *seen;
+    const SortOptions *active;
     RtTaskPool pool;
     unsigned int workers;
     int initialized;
@@ -129,7 +131,7 @@ static int parse_key_spec(const char *text, SortOptions *options) {
     if (*text) return -1;
     /* All fields share the same modifiers; a repeated comparison cannot break a tie. */
     if (options->fields.count) {
-        const SortField *last = tool_array_get_const(&options->fields, options->fields.count - 1U);
+        const SortField *last = (const SortField *)options->fields.data + options->fields.count - 1U;
         if (field.start == last->start && field.end == last->end) return 0;
     }
     SortField *slot = tool_array_append(&options->fields);
@@ -205,11 +207,6 @@ static unsigned int suffix_scale(char ch) {
 static int prepare_number(SortKey *key, int human, RtArena *arena) {
     const char *text = key->text;
     size_t length = key->length;
-    if (!human && length && digit(text[0]) && (length == 1U || blank(text[1]))) {
-        key->length = text[0] != '0';
-        key->rank = key->length ? 2 : 0;
-        return 0;
-    }
     int negative = length && text[0] == '-';
     size_t i = negative || (length && text[0] == '+');
     while (i < length && text[i] == '0') ++i;
@@ -353,10 +350,6 @@ static int prepare_version(SortKey *key, RtArena *arena) {
 }
 
 static int prepare_line(SortLine *line, const SortOptions *options, RtArena *arena, SortKey *keys) {
-    if (!options->key_count) {
-        line->prefix = text_prefix(line->text, line->length);
-        return 0;
-    }
     line->keys = keys ? keys : rt_arena_alloc_array(arena, options->key_count, sizeof(SortKey));
     if (!line->keys) return -1;
     FieldCursor cursor = {1, 0};
@@ -396,10 +389,8 @@ static int compare_lines(const SortLine *a, const SortLine *b, const SortOptions
         b = tmp;
     }
     if (a->prefix != b->prefix) return a->prefix < b->prefix ? -1 : 1;
-    if (!options->key_count) {
-        if (a->length <= 8U || b->length <= 8U) return (a->length > b->length) - (a->length < b->length);
-        return compare_bytes(a->text + 8U, a->length - 8U, b->text + 8U, b->length - 8U);
-    }
+    if (!options->key_count && options->mode == SORT_TEXT)
+        return compare_bytes(a->text, a->length, b->text, b->length);
     for (size_t i = 0; i < options->key_count; ++i) {
         const SortKey *left = &a->keys[i], *right = &b->keys[i];
         if (left->rank != right->rank) return left->rank < right->rank ? -1 : 1;
@@ -464,10 +455,9 @@ static int read_line(SortInput *input, const SortOptions *options, SortRecord *p
         size_t length = input->pos - start;
         int complete = input->pos < input->length;
         if (complete) ++input->pos;
-        if ((!options || previous || (!options->unique && !options->check_only)) && complete && !storage->size) {
+        if (complete && !storage->size && (!options || previous || (!options->unique && !options->check_only))) {
             record->line.text = length ? input->buffer + start : "";
             record->line.length = length;
-            if (!options || previous) return 1;
             goto prepare;
         }
         if (length > storage->capacity - storage->size && tool_byte_buffer_reserve_extra(storage, length) != 0) goto failed;
@@ -480,10 +470,11 @@ static int read_line(SortInput *input, const SortOptions *options, SortRecord *p
     record->line.text = storage->size ? (const char *)storage->data : "";
     record->line.length = storage->size;
 prepare:
-    if (options && options->key_count) {
+    if (!options) return 1;
+    if (options->key_count) {
         rt_arena_reset(&record->keys);
         if (prepare_line(&record->line, options, &record->keys, 0) != 0) goto failed;
-    } else if (options && !previous) {
+    } else {
         record->line.prefix = text_prefix(record->line.text, record->line.length);
     }
     return 1;
@@ -511,13 +502,7 @@ static int check_sorted(int count, char **paths, const SortOptions *options) {
         while ((status = read_line(&input, options, options->key_count ? 0 : &previous)) > 0) {
             const SortLine *line = &input.current.line;
             if (previous.line.text) {
-                int cmp;
-                if (!options->key_count) {
-                    cmp = compare_bytes(previous.line.text, previous.line.length, line->text, line->length);
-                    if (options->reverse) cmp = -cmp;
-                } else {
-                    cmp = compare_lines(&previous.line, line, options);
-                }
+                int cmp = compare_lines(&previous.line, line, options);
                 if (cmp > 0 || (!cmp && options->unique)) {
                     if (!options->quiet_check) {
                         rt_write_cstr(2, "sort: disorder: ");
@@ -719,17 +704,19 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     for (size_t i = 0; i < length; ++i) {
         SortLine *line = &lines[i];
         line->text = (const char *)collection->storage.data + line->offset;
-        if (prepare_line(line, options, arena, keys) != 0) return -1;
-        if (radix && options->mode == SORT_NUMERIC) {
-            for (size_t k = 0; k < options->key_count; ++k) {
-                if (keys[k].length > 7U) {
-                    radix = 0;
-                    break;
+        if (keys) {
+            if (prepare_line(line, options, arena, keys) != 0) return -1;
+            if (radix && options->mode == SORT_NUMERIC) {
+                for (size_t k = 0; k < options->key_count; ++k) {
+                    if (keys[k].length > 7U) {
+                        radix = 0;
+                        break;
+                    }
                 }
             }
-        }
+            keys += options->key_count;
+        } else if (options->mode == SORT_TEXT) line->prefix = text_prefix(line->text, line->length);
         if (radix) varying |= line->prefix ^ lines[0].prefix;
-        if (keys) keys += options->key_count;
         order[i] = line;
         if (i && (ascending || descending)) {
             if (compare_lines(order[i - 1U], line, options) > 0) ascending = 0;
@@ -752,11 +739,11 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
             offset = lines[0].length;
             for (size_t i = 1; i < length && offset; ++i) {
                 if (lines[i].length < offset) offset = lines[i].length;
-                size_t j = 0;
-                while (offset - j >= 8U &&
-                       tool_read_u64_be((const unsigned char *)lines[0].text + j) ==
-                       tool_read_u64_be((const unsigned char *)lines[i].text + j)) j += 8U;
-                offset = j;
+                if (memcmp(lines[0].text, lines[i].text, offset)) {
+                    size_t j = 0;
+                    while (j < offset && lines[0].text[j] == lines[i].text[j]) ++j;
+                    offset = j;
+                }
             }
             if (offset) {
                 for (size_t i = 0; i < length; ++i) {
@@ -775,10 +762,10 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
         if (offset) {
             for (size_t i = 0; i < length; ++i) lines[i].prefix = original;
         }
-    } else if (radix && options->mode == SORT_NUMERIC) {
+    } else if (radix) {
         /* Stable passes from the last field to the first leave the primary
            prefix in place for cross-worker merges and unique comparisons. */
-        for (size_t k = options->key_count; k > 0; --k) {
+        for (size_t k = options->key_count ? options->key_count : 1; k > 0; --k) {
             if (options->key_count > 1) {
                 varying = 0;
                 for (size_t i = 0; i < length; ++i) {
@@ -886,7 +873,8 @@ static int close_output(int fd, int status) {
     return status;
 }
 
-static int flush_run(SortCollection *collection, const SortOptions *options, ToolArray *runs) {
+static int flush_run(SortCollection *collection, ToolArray *runs) {
+    const SortOptions *options = collection->active;
     if (sort_lines(collection, options) != 0) return 2;
     int fd = create_run(runs);
     if (fd < 0) return 2;
@@ -902,7 +890,7 @@ static int flush_run(SortCollection *collection, const SortOptions *options, Too
     return result;
 }
 
-static int store_line(SortCollection *collection, const SortLine *line) {
+static int store_line(SortCollection *collection, const SortLine *line, size_t cost) {
     ToolArray *lines = &collection->lines;
     ToolByteBuffer *storage = &collection->storage;
     if (line->length >= (size_t)-1 - storage->size) return -1;
@@ -910,7 +898,7 @@ static int store_line(SortCollection *collection, const SortLine *line) {
     /* Avoid repeated reallocations on large runs without reserving the full
        chunk for small inputs. Offsets remain valid if storage moves. */
     if (lines->count == lines->capacity &&
-        tool_array_reserve(lines, lines->count ? SORT_RUN_BYTES / collection->row_cost : 4096U) != 0) return -1;
+        tool_array_reserve(lines, lines->count ? SORT_RUN_BYTES / cost : 4096U) != 0) return -1;
     if (needed > storage->capacity) {
         size_t capacity = needed <= 65536U ? 65536U : SORT_STORAGE_RESERVE;
         if (tool_byte_buffer_reserve(storage, needed > capacity ? needed : capacity) != 0) return -1;
@@ -918,51 +906,47 @@ static int store_line(SortCollection *collection, const SortLine *line) {
     SortLine *stored = (SortLine *)lines->data + lines->count++;
     stored->offset = storage->size;
     stored->length = line->length;
+    stored->prefix = line->prefix;
     memcpy(storage->data + storage->size, line->text, line->length);
     storage->data[needed - 1U] = '\n';
     storage->size = needed;
     return 0;
 }
 
-/* Only discard exact integer duplicates here. Bias the signed value so
-   zero remains an empty slot. Other keys use the normal stable -u merge. */
-static int seen_number(SortCollection *collection, const SortOptions *options, const SortLine *line) {
-    const char *text = line->text;
-    size_t length = line->length;
-    if (options->fields.count) {
-        FieldCursor cursor = {1, 0};
-        SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options, &cursor);
-        text = key.text;
-        length = key.length;
-    }
+/* Bias exact signed integer prefixes so zero signals an unrepresentable
+   key and also serves as the empty hash slot. */
+static unsigned int integer_key(const char *text, size_t length) {
     size_t i = 0;
     while (i < length && blank(text[i])) ++i;
     int negative = i < length && text[i] == '-';
     if (negative || (i < length && text[i] == '+')) ++i;
     unsigned int magnitude = 0;
     while (i < length && digit(text[i])) {
-        if (magnitude >= 100000000U) goto disable;
+        if (magnitude >= 100000000U) return 0;
         magnitude = magnitude * 10U + (unsigned int)(text[i++] - '0');
     }
     if (i < length && text[i] == '.') {
         ++i;
         while (i < length && text[i] == '0') ++i;
-        if (i < length && digit(text[i])) goto disable;
+        if (i < length && digit(text[i])) return 0;
     }
-    unsigned int value = negative ? 1000000000U - magnitude : 1000000000U + magnitude;
-    size_t slot = (size_t)((value * 2654435761ULL) >> 16U) % SORT_SEEN_SLOTS;
-    for (size_t n = 0; n < 16U; ++n) {
-        unsigned int *entry = &collection->seen[(slot + n) % SORT_SEEN_SLOTS];
-        if (*entry == value) return 1;
-        if (!*entry) {
-            *entry = value;
-            return 0;
-        }
+    return negative ? 1000000000U - magnitude : 1000000000U + magnitude;
+}
+
+static unsigned long long packed_number(const SortOptions *options, const SortLine *line) {
+    const SortField *fields = (const SortField *)options->fields.data;
+    if (!fields && line->length && digit(line->text[0]) && (line->length == 1U || blank(line->text[1])))
+        return 1000000000U + (unsigned int)(line->text[0] - '0');
+    FieldCursor cursor = {1, 0};
+    unsigned long long value = 0;
+    for (size_t i = 0; i < options->key_count; ++i) {
+        SortKey key = {line->text, line->length, 0};
+        if (fields) key = extract_key(line, fields + i, options, &cursor);
+        unsigned int part = integer_key(key.text, key.length);
+        if (!part) return 0;
+        value = (value << 32) | part;
     }
-disable:
-    rt_free(collection->seen);
-    collection->seen = 0;
-    return 0;
+    return value;
 }
 
 static int collect_input(const char *path, SortCollection *collection, const SortOptions *options, ToolArray *runs) {
@@ -971,19 +955,34 @@ static int collect_input(const char *path, SortCollection *collection, const Sor
     int status;
     while ((status = read_line(&input, 0, 0)) > 0) {
         SortLine *line = &input.current.line;
-        if (collection->seen && seen_number(collection, options, line)) continue;
+        const SortOptions *active = collection->active;
+        if (active != options) {
+            line->prefix = packed_number(options, line);
+            if (!line->prefix) active = options;
+            else if (collection->seen) {
+                /* Collisions only evict a hint. The final stable -u pass
+                   still checks every retained row. */
+                size_t slot = (line->prefix * 11400714819323198485ULL) >> (64U - SORT_SEEN_BITS);
+                if (collection->seen[slot] == line->prefix) continue;
+                collection->seen[slot] = line->prefix;
+            }
+        }
         size_t rows = collection->lines.count + 1U;
-        size_t room = rows > SORT_RUN_BYTES / collection->row_cost ? 0 :
-                      (SORT_RUN_BYTES - rows * collection->row_cost) / collection->byte_cost;
+        size_t cost = active == options ? collection->row_cost : sizeof(SortLine) + 2U * sizeof(SortLine *);
+        size_t room = rows > SORT_RUN_BYTES / cost ? 0 : SORT_RUN_BYTES - rows * cost;
+        if (active == options) room /= collection->byte_cost;
         if (collection->lines.count && (collection->storage.size >= room ||
             line->length >= room - collection->storage.size)) {
-            if (flush_run(collection, options, runs) != 0) {
+            if (flush_run(collection, runs) != 0) {
                 status = -1;
                 break;
             }
+            /* Disk runs and their final in-memory tail use full comparison keys. */
+            active = options;
         }
+        collection->active = active;
         /* A lone oversized record gets its own run instead of being rejected. */
-        if (store_line(collection, line) != 0) {
+        if (store_line(collection, line, cost) != 0) {
             memory_error();
             status = -1;
             break;
@@ -1075,10 +1074,18 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
     if (options->key_count > SORT_RUN_BYTES / per_key) return memory_error();
     collection.row_cost = sizeof(SortLine) + 2U * sizeof(SortLine *) + options->key_count * per_key;
     collection.byte_cost = 1U + options->key_count * expanded;
-    if (options->unique && options->mode == SORT_NUMERIC && options->key_count == 1) {
-        collection.seen = rt_malloc_array(SORT_SEEN_SLOTS, sizeof(*collection.seen));
-        if (!collection.seen) return memory_error();
-        rt_memset(collection.seen, 0, SORT_SEEN_SLOTS * sizeof(*collection.seen));
+    /* One or two small integers fit exactly in the radix prefix. If a
+       fraction or large integer occurs, reprepare the run from its text. */
+    SortOptions packed = *options;
+    packed.key_count = 0;
+    collection.active = options;
+    if (options->mode == SORT_NUMERIC && options->key_count <= 2) {
+        collection.active = &packed;
+        if (options->unique) {
+            collection.seen = rt_malloc_array(SORT_SEEN_SLOTS, sizeof(*collection.seen));
+            if (!collection.seen) return memory_error();
+            rt_memset(collection.seen, 0, SORT_SEEN_SLOTS * sizeof(*collection.seen));
+        }
     }
     tool_array_init(&runs, sizeof(SortRun));
     tool_array_init(&collection.lines, sizeof(SortLine));
@@ -1087,14 +1094,13 @@ static int sort_inputs(int count, char **paths, const SortOptions *options) {
     for (int i = 0; i < count; ++i) {
         if (collect_input(paths[i], &collection, options, &runs) != 0) goto done;
     }
+    if (sort_lines(&collection, collection.active) != 0) goto done;
     if (runs.count) {
-        if (sort_lines(&collection, options) != 0) goto done;
         result = merge_output(count, paths, &runs, options, &collection);
     } else {
-        if (sort_lines(&collection, options) != 0) goto done;
         int fd = options->output_path ? open_output(options->output_path) : 1;
         if (fd < 0) goto done;
-        result = write_sorted(fd, &collection, options);
+        result = write_sorted(fd, &collection, collection.active);
         if (options->output_path) result = close_output(fd, result);
     }
 done:

@@ -18,6 +18,10 @@ offset, 16 bytes of hexadecimal values, and a printable ASCII representation
 with non-printable bytes replaced by `.`. Alternate 16-bit word views are also
 available.
 
+Input is grouped into 16-byte rows even across short pipe reads. Only the
+last row of a file or a length-limited slice may be partial. In word modes
+an unpaired final byte is the low byte of a zero-extended word.
+
 ## CURRENT CAPABILITIES
 
 - Reads from standard input when no files are given

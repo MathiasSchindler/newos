@@ -3,23 +3,7 @@
 
 #include "runtime.h"
 #include "tool_util.h"
-
-static int is_echo_option(const char *arg) {
-    size_t i = 1;
-
-    if (arg == 0 || arg[0] != '-' || arg[1] == '\0') {
-        return 0;
-    }
-
-    while (arg[i] != '\0') {
-        if (arg[i] != 'n' && arg[i] != 'e' && arg[i] != 'E') {
-            return 0;
-        }
-        i += 1;
-    }
-
-    return 1;
-}
+#include "../platform/common/string_scan.h"
 
 static int write_escaped_text(const char *text, ToolOutputBuffer *output, int *stop_output) {
     size_t i = 0;
@@ -28,10 +12,14 @@ static int write_escaped_text(const char *text, ToolOutputBuffer *output, int *s
         char ch = text[i];
 
         if (ch != '\\') {
-            if (tool_output_buffer_write_char(output, ch) != 0) {
-                return -1;
+            if (!text[i + 1] || text[i + 1] == '\\') {
+                if (tool_output_buffer_write_char(output, ch)) return -1;
+                ++i;
+                continue;
             }
-            i += 1;
+            size_t span = 1 + platform_string_span(text + i + 1, (size_t)-1, '\\');
+            if (tool_output_buffer_write(output, text + i, span)) return -1;
+            i += span;
             continue;
         }
 
@@ -108,29 +96,32 @@ static int write_escaped_text(const char *text, ToolOutputBuffer *output, int *s
 }
 
 static int tool_echo(int fd, int argc, char **argv) {
-    ToolOutputBuffer output;
-    tool_output_buffer_init(&output, fd);
     int i = 1;
     int trailing_newline = 1;
     int interpret_escapes = 0;
     int first_argument = 1;
     int stop_output = 0;
 
-    while (i < argc && is_echo_option(argv[i])) {
-        size_t j = 1;
-        while (argv[i][j] != '\0') {
-            if (argv[i][j] == 'n') {
-                trailing_newline = 0;
-            } else if (argv[i][j] == 'e') {
-                interpret_escapes = 1;
-            } else if (argv[i][j] == 'E') {
-                interpret_escapes = 0;
-            }
-            j += 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        int newline = trailing_newline, escapes = interpret_escapes;
+        const char *p = argv[i] + 1;
+        while (*p) {
+            if (*p == 'n') newline = 0;
+            else if (*p == 'e' || *p == 'E') escapes = *p == 'e';
+            else break;
+            ++p;
         }
-        i += 1;
+        if (*p) break;
+        trailing_newline = newline;
+        interpret_escapes = escapes;
+        ++i;
     }
 
+    if (i == argc) return trailing_newline && rt_write_char(fd, '\n') != 0;
+    if (!interpret_escapes && !trailing_newline && argc - i == 1) return rt_write_cstr(fd, argv[i]) != 0;
+
+    ToolOutputBuffer output;
+    tool_output_buffer_init(&output, fd);
     for (; i < argc && !stop_output; ++i) {
         if (!first_argument && tool_output_buffer_write_char(&output, ' ') != 0) {
             return 1;

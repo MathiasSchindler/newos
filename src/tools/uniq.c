@@ -2,7 +2,7 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define UNIQ_LINE_CAPACITY 4096
+#define UNIQ_READ_SIZE 65536U
 
 typedef struct {
     int count_only;
@@ -31,187 +31,106 @@ static int should_print_group(unsigned long long count, const UniqOptions *optio
     return 1;
 }
 
-static int write_uint_buffered(ToolOutputBuffer *output, unsigned long long value) {
-    char digits[32];
-    size_t count = 0U;
-
-    if (value == 0ULL) {
-        return tool_output_buffer_write_char(output, '0');
-    }
-    while (value > 0ULL && count < sizeof(digits)) {
-        digits[count++] = (char)('0' + (value % 10ULL));
-        value /= 10ULL;
-    }
-    while (count > 0U) {
-        count -= 1U;
-        if (tool_output_buffer_write_char(output, digits[count]) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int emit_group(ToolOutputBuffer *output, const char *line, unsigned long long count, const UniqOptions *options) {
-    char terminator = options->zero_terminated ? '\0' : '\n';
-
+static int emit_group(ToolOutputBuffer *output, const char *line, size_t length,
+                      unsigned long long count, const UniqOptions *options) {
     if (!should_print_group(count, options)) {
         return 0;
     }
 
     if (options->count_only) {
-        if (write_uint_buffered(output, count) != 0 || tool_output_buffer_write_char(output, ' ') != 0) {
+        if (tool_output_buffer_write_uint(output, count) != 0 || tool_output_buffer_write_char(output, ' ') != 0) {
             return -1;
         }
     }
 
-    if (tool_output_buffer_write_cstr(output, line) != 0) {
-        return -1;
-    }
-    return tool_output_buffer_write_char(output, terminator);
+    return tool_output_buffer_write(output, line, length + 1U);
 }
 
-
-static const char *skip_compare_prefix(const char *line, const UniqOptions *options) {
+static size_t skip_compare_prefix(const char *line, size_t length, const UniqOptions *options) {
+    size_t i = 0;
     unsigned long long fields = options->skip_fields;
-    unsigned long long chars = options->skip_chars;
-
-    while (fields > 0ULL) {
-        while (*line != '\0' && rt_is_space(*line)) {
-            line += 1;
-        }
-        while (*line != '\0' && !rt_is_space(*line)) {
-            line += 1;
-        }
-        fields -= 1ULL;
+    while (fields && i < length) {
+        while (i < length && rt_is_space(line[i])) ++i;
+        while (i < length && !rt_is_space(line[i])) ++i;
+        --fields;
     }
-
-    while (chars > 0ULL && *line != '\0') {
-        line += 1;
-        chars -= 1ULL;
-    }
-
-    return line;
+    return options->skip_chars >= length - i ? length : i + (size_t)options->skip_chars;
 }
 
-static int lines_match(const char *left, const char *right, const UniqOptions *options) {
-    const char *lhs = skip_compare_prefix(left, options);
-    const char *rhs = skip_compare_prefix(right, options);
-    unsigned long long compared = 0ULL;
-
-    while (*lhs != '\0' || *rhs != '\0') {
-        char lhs_char;
-        char rhs_char;
-
-        if (options->max_chars != 0ULL && compared >= options->max_chars) {
-            return 1;
-        }
-
-        lhs_char = options->ignore_case ? tool_ascii_tolower(*lhs) : *lhs;
-        rhs_char = options->ignore_case ? tool_ascii_tolower(*rhs) : *rhs;
-        if (lhs_char != rhs_char) {
-            return 0;
-        }
-
-        if (*lhs == '\0') {
-            break;
-        }
-
-        lhs += 1;
-        rhs += 1;
-        compared += 1ULL;
+static int keys_match(const char *a, const char *b, size_t length, int fold) {
+    if (!fold) return !memcmp(a, b, length);
+    for (size_t i = 0; i < length; ++i) {
+        if (a[i] != b[i] && tool_ascii_tolower(a[i]) != tool_ascii_tolower(b[i])) return 0;
     }
-
     return 1;
 }
 
-static int uniq_stream(int fd, const UniqOptions *options) {
-    char chunk[4096];
-    char previous[UNIQ_LINE_CAPACITY];
-    char current[UNIQ_LINE_CAPACITY];
-    size_t current_len = 0;
-    unsigned long long repeat_count = 0;
-    int have_previous = 0;
-    char record_terminator = options->zero_terminated ? '\0' : '\n';
-    long bytes_read;
+static int uniq_stream(int fd, const char *path, const UniqOptions *options) {
+    ToolByteBuffer input = {0};
     ToolOutputBuffer output;
-
+    unsigned char delimiter = options->zero_terminated ? 0 : '\n';
+    size_t previous = 0, previous_len = 0, key = 0, key_len = 0, start = 0;
+    unsigned long long count = 0;
+    int result = -1;
     tool_output_buffer_init(&output, 1);
-
-    while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        size_t index = 0U;
-
-        while (index < (size_t)bytes_read) {
-            size_t start = index;
-            size_t span;
-
-            while (index < (size_t)bytes_read && chunk[index] != record_terminator) {
-                index += 1U;
+    for (;;) {
+        if (input.capacity == input.size && tool_byte_buffer_reserve_extra(&input, UNIQ_READ_SIZE)) {
+            tool_write_error("uniq", "cannot grow record buffer", 0);
+            goto done;
+        }
+        char *data = (char *)input.data;
+        size_t pos = input.size;
+        size_t available = input.capacity - pos;
+        long n = platform_read(fd, data + pos, available < UNIQ_READ_SIZE ? available : UNIQ_READ_SIZE);
+        if (n < 0) {
+            tool_write_error("uniq", "read error on ", path);
+            goto done;
+        }
+        input.size += (size_t)n;
+        if (!n && start < pos) data[input.size++] = (char)delimiter;
+        while (pos < input.size) {
+            pos += rt_find_byte(data + pos, input.size - pos, delimiter);
+            if (pos == input.size) break;
+            size_t length = pos - start;
+            size_t offset = start + skip_compare_prefix(data + start, length, options);
+            size_t width = pos - offset;
+            if (options->max_chars && width > options->max_chars) width = (size_t)options->max_chars;
+            if (count && width == key_len && keys_match(data + key, data + offset, width, options->ignore_case)) {
+                ++count;
+            } else {
+                if (count && emit_group(&output, data + previous, previous_len, count, options)) goto write_error;
+                previous = start;
+                previous_len = length;
+                key = offset;
+                key_len = width;
+                count = 1;
             }
-
-            span = index - start;
-            if (span > 0U) {
-                size_t available = (sizeof(current) - 1U) - current_len;
-                if (span > available) {
-                    span = available;
-                }
-                if (span > 0U) {
-                    memcpy(current + current_len, chunk + start, span);
-                    current_len += span;
-                }
-            }
-
-            if (index < (size_t)bytes_read && chunk[index] == record_terminator) {
-                current[current_len] = '\0';
-
-                if (!have_previous) {
-                    rt_copy_string(previous, sizeof(previous), current);
-                    repeat_count = 1ULL;
-                    have_previous = 1;
-                } else if (lines_match(previous, current, options)) {
-                    repeat_count += 1ULL;
-                } else {
-                    if (emit_group(&output, previous, repeat_count, options) != 0) {
-                        return -1;
-                    }
-                    rt_copy_string(previous, sizeof(previous), current);
-                    repeat_count = 1ULL;
-                }
-
-                current_len = 0;
-                index += 1U;
-            }
+            start = ++pos;
+        }
+        if (!n) {
+            if (count && emit_group(&output, data + previous, previous_len, count, options)) goto write_error;
+            if (tool_output_buffer_flush(&output)) goto write_error;
+            result = 0;
+            break;
+        }
+        /* Retain only the first record of the group and the unfinished tail.
+           Offsets stay valid across a buffer reallocation. */
+        if (count) {
+            size_t keep = previous_len + 1U;
+            if (previous) memmove(data, data + previous, keep);
+            key -= previous;
+            previous = 0;
+            if (start != keep) memmove(data + keep, data + start, input.size - start);
+            input.size -= start - keep;
+            start = keep;
         }
     }
-
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    if (current_len > 0U) {
-        current[current_len] = '\0';
-
-        if (!have_previous) {
-            rt_copy_string(previous, sizeof(previous), current);
-            repeat_count = 1ULL;
-            have_previous = 1;
-        } else if (lines_match(previous, current, options)) {
-            repeat_count += 1ULL;
-        } else {
-            if (emit_group(&output, previous, repeat_count, options) != 0) {
-                return -1;
-            }
-            rt_copy_string(previous, sizeof(previous), current);
-            repeat_count = 1ULL;
-        }
-    }
-
-    if (have_previous) {
-        if (emit_group(&output, previous, repeat_count, options) != 0) {
-            return -1;
-        }
-    }
-
-    return tool_output_buffer_flush(&output);
+    goto done;
+write_error:
+    tool_write_error("uniq", "write error", 0);
+done:
+    tool_byte_buffer_free(&input);
+    return result;
 }
 
 int main(int argc, char **argv) {
@@ -273,7 +192,7 @@ int main(int argc, char **argv) {
     }
 
     if (argi == argc) {
-        return uniq_stream(0, &options) == 0 ? 0 : 1;
+        return uniq_stream(0, "stdin", &options) == 0 ? 0 : 1;
     }
 
     {
@@ -285,10 +204,7 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        if (uniq_stream(fd, &options) != 0) {
-            tool_write_error("uniq", "read error on ", argv[argi]);
-            exit_code = 1;
-        }
+        if (uniq_stream(fd, argv[argi], &options) != 0) exit_code = 1;
 
         tool_close_input(fd, should_close);
     }

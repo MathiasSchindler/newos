@@ -7,7 +7,7 @@ echo - write arguments to standard output
 ## SYNOPSIS
 
 ```
-echo [ARG ...]
+echo [-neE] [ARG ...]
 ```
 
 ## DESCRIPTION
@@ -18,23 +18,23 @@ output with a newline. It is intended for simple shell-friendly text output.
 ## CURRENT CAPABILITIES
 
 - print arguments separated by single spaces
-- always terminate output with a newline
-- preserve arguments literally instead of interpreting backslash escapes
+- terminate output with a newline unless suppressed
+- preserve arguments literally by default, or interpret backslash escapes
 - shell-friendly use in scripts and pipelines for simple status output
 
 ## OPTIONS
 
-The current implementation is intentionally minimal and centers on positional
-arguments rather than a large option surface. Tokens such as `-n`, `-e`, and
-`--` are printed as ordinary arguments instead of being treated specially.
+- `-n` suppresses the trailing newline.
+- `-e` enables escapes including `\n`, `\t`, `\\`, `\xHH`, octal bytes
+  and `\c` (stop without a newline).
+- `-E` disables escape processing. The last `e` or `E` wins.
+
+Leading options can be combined. A token containing any other option
+letter, or `--`, is printed literally and ends option processing.
 
 ## LIMITATIONS
 
-- there is no option to suppress the trailing newline
-- backslash escapes are not interpreted; use `printf` when exact formatting or portability matters
-- `-n`, `-e`, and `-E` are treated as ordinary text rather than options.
-- Behavior is intentionally simpler than shell builtins whose `echo` semantics
-  vary across POSIX, BSD, GNU, and historical systems.
+- Use `printf` when portable escape handling or exact formatting matters.
 
 ## EXAMPLES
 
