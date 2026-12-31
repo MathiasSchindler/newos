@@ -5,30 +5,29 @@ set -eu
 
 phase1_math_setup bc
 
-bc_large_add=$("${TEST_BIN_DIR}/bc" '12345678901234567890 + 98765432109876543210' | tr -d '\r\n')
-assert_text_equals "$bc_large_add" '111111111011111111100' "bc large addition failed"
+cr=$(printf '\r')
+assert_bc_result() {
+    result=$("${TEST_BIN_DIR}/bc" "$1") || fail "$3: bc exited unsuccessfully"
+    assert_text_equals "${result%"$cr"}" "$2" "$3"
+}
+
+assert_bc_result '12345678901234567890 + 98765432109876543210' '111111111011111111100' "bc large addition failed"
 
 "${TEST_BIN_DIR}/bc" --json '1+2; scale=4; 1/2' > "$WORK_DIR/bc_json.out"
-assert_file_contains "$WORK_DIR/bc_json.out" '"schema":"newos.tool.v1"' "bc --json did not use the shared JSON envelope"
-assert_file_contains "$WORK_DIR/bc_json.out" '"event":"bc_result"' "bc --json did not emit bc_result events"
-assert_file_contains "$WORK_DIR/bc_json.out" '"text":"3"' "bc --json did not report the first result"
-assert_file_contains "$WORK_DIR/bc_json.out" '"text":"0.5000"' "bc --json did not preserve formatted scale output"
-assert_file_contains "$WORK_DIR/bc_json.out" '"obase":10' "bc --json did not report the output base"
+cat > "$WORK_DIR/bc_json.expected" <<'EOF'
+{"schema":"newos.tool.v1","tool":"bc","stream":"stdout","event":"bc_result","seq":1,"data":{"text":"3","scale":0,"obase":10}}
+{"schema":"newos.tool.v1","tool":"bc","stream":"stdout","event":"bc_result","seq":2,"data":{"text":"0.5000","scale":4,"obase":10}}
+EOF
+assert_files_equal "$WORK_DIR/bc_json.expected" "$WORK_DIR/bc_json.out" "bc --json result envelopes, scale or output base changed"
 
-bc_pow_64=$("${TEST_BIN_DIR}/bc" '2^64' | tr -d '\r\n')
-assert_text_equals "$bc_pow_64" '18446744073709551616' "bc 2^64 failed"
-
-bc_pow_100=$("${TEST_BIN_DIR}/bc" '2^100' | tr -d '\r\n')
-assert_text_equals "$bc_pow_100" '1267650600228229401496703205376' "bc 2^100 failed"
+assert_bc_result '2^64' '18446744073709551616' "bc 2^64 failed"
+assert_bc_result '2^100' '1267650600228229401496703205376' "bc 2^100 failed"
 
 bc_pow_tower_size=$("${TEST_BIN_DIR}/bc" '2^2^2^2^2' | wc -c | tr -d '[:space:]')
 assert_text_equals "$bc_pow_tower_size" '19730' "bc larger power tower exceeded the bignum range"
 
-bc_large_mul=$("${TEST_BIN_DIR}/bc" '999999999999 * 888888888888' | tr -d '\r\n')
-assert_text_equals "$bc_large_mul" '888888888887111111111112' "bc large multiplication failed"
-
-bc_abs=$("${TEST_BIN_DIR}/bc" 'abs(-42.5)' | tr -d '\r\n')
-assert_text_equals "$bc_abs" '42.5' "bc abs() failed"
+assert_bc_result '999999999999 * 888888888888' '888888888887111111111112' "bc large multiplication failed"
+assert_bc_result 'abs(-42.5)' '42.5' "bc abs() failed"
 
 bc_integer_helpers=$("${TEST_BIN_DIR}/bc" 'gcd(48, 18); gcd(-48, 18); lcm(21, 6); lcm(0, 99); fact(10); factorial(0)' | tr -d '\r')
 cat > "$WORK_DIR/bc_integer_helpers.expected" <<'EOF'
@@ -42,20 +41,14 @@ EOF
 printf '%s\n' "$bc_integer_helpers" > "$WORK_DIR/bc_integer_helpers.out"
 assert_files_equal "$WORK_DIR/bc_integer_helpers.expected" "$WORK_DIR/bc_integer_helpers.out" "bc integer helper functions failed"
 
-bc_large_length=$("${TEST_BIN_DIR}/bc" 'length(12345678901234567890123456789012345678901234567890123456789012345678901234567890)' | tr -d '\r\n')
-assert_text_equals "$bc_large_length" '80' "bc large length() failed"
-
-bc_high_scale=$("${TEST_BIN_DIR}/bc" 'scale=30; 1/7' | tr -d '\r\n')
-assert_text_equals "$bc_high_scale" '0.142857142857142857142857142857' "bc high-scale division failed"
+assert_bc_result 'length(12345678901234567890123456789012345678901234567890123456789012345678901234567890)' '80' "bc large length() failed"
+assert_bc_result 'scale=30; 1/7' '0.142857142857142857142857142857' "bc high-scale division failed"
 
 bc_extended_scale_size=$("${TEST_BIN_DIR}/bc" 'scale=128; 1/3' | wc -c | tr -d '[:space:]')
 assert_text_equals "$bc_extended_scale_size" '131' "bc extended scale division failed"
 
-bc_decimal_mod=$("${TEST_BIN_DIR}/bc" '5.5 % 2' | tr -d '\r\n')
-assert_text_equals "$bc_decimal_mod" '1.5' "bc decimal remainder failed"
-
-bc_loop_control=$("${TEST_BIN_DIR}/bc" 'sum=0; for(i=0;i<10;i=i+1){ if(i==3) continue; if(i==6) break; sum=sum+i }; sum' | tr -d '\r\n')
-assert_text_equals "$bc_loop_control" '12' "bc break/continue flow control failed"
+assert_bc_result '5.5 % 2' '1.5' "bc decimal remainder failed"
+assert_bc_result 'sum=0; for(i=0;i<10;i=i+1){ if(i==3) continue; if(i==6) break; sum=sum+i }; sum' '12' "bc break/continue flow control failed"
 
 bc_special_vars=$("${TEST_BIN_DIR}/bc" 'scale=9; scale; 1/8; obase=16; obase; ibase=16; A' | tr -d '\r')
 cat > "$WORK_DIR/bc_special_vars.expected" <<'EOF'

@@ -110,11 +110,19 @@ The exact classes should continue to be benchmarked. The current behavior is:
 
 - `rt_malloc` rounds small requests to a size class and pops a slot from that
   class free list
-- when a class is empty, the allocator obtains a page run from the platform and
-  carves it into slots
+- if no freed slot is available, the allocator takes the next unused slot
+  from that class's current page run. It maps a new run only when another
+  complete slot will not fit
 - `rt_free` of a small allocation pushes the slot back onto the class free list
 - large allocations are page-backed directly rather than stored in small bins
 - large freed allocations enter a bounded cache or return pages to the platform
+
+Small runs reserve space for 64 slots, rounded up to whole pages. The runtime
+initializes each header on first use instead of writing a free list across
+the whole mapping. This avoids touching unused pages in short-lived tools
+without adding extra mappings to bursts. It does not reduce the virtual
+address space reserved per run. The same allocator lock protects both the
+free list and the next unused slot when thread safety is enabled.
 
 The release defaults bound the large-allocation cache to 8 MiB and 128 mappings.
 Both limits apply. The byte limit includes headers and page rounding. The

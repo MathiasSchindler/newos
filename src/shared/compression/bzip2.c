@@ -66,6 +66,7 @@ typedef struct {
 } Bzip2MemoryOutput;
 
 typedef struct {
+    RtTaskPool *pool;
     size_t bit_offset;
     unsigned int block_crc;
     unsigned int block_size;
@@ -656,14 +657,17 @@ static int bzip2_parallel_block_task(unsigned int worker_index, void *arg) {
     unsigned int block_crc = 0U;
     int result = -1;
 
-    (void)worker_index;
+    RtArena *scratch = rt_task_pool_worker_arena(job->pool, worker_index);
+    if (!scratch) return -1;
+    rt_arena_reset(scratch);
     rt_memset(&input, 0, sizeof(input));
     rt_memset(&output, 0, sizeof(output));
     rt_memset(&reader, 0, sizeof(reader));
     rt_memset(&decoder, 0, sizeof(decoder));
     decoder.block_size = job->block_size;
-    decoder.ll8 = (unsigned char *)rt_malloc(decoder.block_size);
-    decoder.tt = (unsigned int *)rt_malloc_array(decoder.block_size, sizeof(decoder.tt[0]));
+    decoder.tt = rt_arena_alloc_array(scratch, decoder.block_size, sizeof(decoder.tt[0]));
+    decoder.ll8 = rt_arena_alloc(scratch, decoder.block_size);
+    /* The caller emits the decoded blocks in order after destroying the pool. */
     output.data = (unsigned char *)rt_malloc(decoder.block_size == 0U ? 1U : decoder.block_size);
     output.capacity = decoder.block_size;
     if (decoder.ll8 == 0 || decoder.tt == 0 || output.data == 0) goto done;
@@ -679,8 +683,6 @@ static int bzip2_parallel_block_task(unsigned int worker_index, void *arg) {
 
 done:
     rt_free(output.data);
-    rt_free(decoder.ll8);
-    rt_free(decoder.tt);
     job->result = result;
     return result;
 }
@@ -716,6 +718,7 @@ int compression_bzip2_decompress_buffer_parallel(const void *src, size_t src_siz
     }
     for (index = 0U; index < block_count; ++index) {
         rt_memset(jobs + index, 0, sizeof(jobs[index]));
+        jobs[index].pool = &pool;
         jobs[index].src = bytes;
         jobs[index].src_size = src_size;
         jobs[index].bit_offset = block_offsets[index];

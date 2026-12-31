@@ -62,8 +62,9 @@ struct RtLargeBlock {
 struct RtArenaBlock {
     RtArenaBlock *next;
     size_t used;
-    size_t size;
+    /* Keep the frequently updated offset out of a paired load with size. */
     size_t mapping_size;
+    size_t size;
     unsigned char data[];
 };
 
@@ -72,6 +73,8 @@ static const size_t rt_small_classes[RT_SMALL_CLASS_COUNT] = {
 };
 
 static RtSmallBlock *rt_small_free[RT_SMALL_CLASS_COUNT];
+static unsigned char *rt_small_next[RT_SMALL_CLASS_COUNT];
+static size_t rt_small_remaining[RT_SMALL_CLASS_COUNT];
 static RtLargeBlock *rt_large_cache;
 static size_t rt_large_cache_bytes;
 static size_t rt_large_cache_count;
@@ -140,30 +143,24 @@ static unsigned int rt_class_for_size(size_t size) {
     return RT_SMALL_CLASS_COUNT;
 }
 
-static int rt_fill_small_class(unsigned int class_index) {
-    size_t payload_size = rt_small_classes[class_index];
-    size_t block_size = sizeof(RtSmallBlock) + payload_size;
-    size_t mapping_size = rt_page_align(block_size * 64U);
-    unsigned char *cursor;
-    unsigned char *end;
-
-    if (mapping_size < block_size) return 0;
-    cursor = (unsigned char *)platform_allocate_pages(mapping_size);
-    if (cursor == 0) return 0;
-    end = cursor + mapping_size;
-
-    while (cursor + block_size <= end) {
-        RtSmallBlock *block = (RtSmallBlock *)cursor;
-        block->requested = 0U;
-        block->reserved = 0U;
-        block->class_index = class_index;
-        block->magic = RT_SMALL_MAGIC;
-        block->next = rt_small_free[class_index];
-        rt_small_free[class_index] = block;
-        cursor += block_size;
+/* Reserve a full run, but only touch new slots as demand exceeds the free list. */
+static RtSmallBlock *rt_new_small_block(unsigned int index) {
+    size_t stride = sizeof(RtSmallBlock) + rt_small_classes[index];
+    if (rt_small_remaining[index] < stride) {
+        size_t bytes = rt_page_align(stride * 64U);
+        if (bytes < stride) return 0;
+        unsigned char *base = platform_allocate_pages(bytes);
+        if (!base) return 0;
+        rt_small_next[index] = base;
+        rt_small_remaining[index] = bytes;
     }
-
-    return 1;
+    RtSmallBlock *block = (RtSmallBlock *)rt_small_next[index];
+    rt_small_next[index] += stride;
+    rt_small_remaining[index] -= stride;
+    block->reserved = 0U;
+    block->class_index = index;
+    block->magic = RT_SMALL_MAGIC;
+    return block;
 }
 
 static RtLargeBlock *rt_large_cache_take(size_t mapping_size) {
@@ -356,10 +353,13 @@ static void *rt_malloc_unlocked(size_t size) {
     if (size == 0U) return 0;
     class_index = rt_class_for_size(size);
     if (class_index < RT_SMALL_CLASS_COUNT) {
-        RtSmallBlock *block;
-        if (rt_small_free[class_index] == 0 && !rt_fill_small_class(class_index)) return 0;
-        block = rt_small_free[class_index];
-        rt_small_free[class_index] = block->next;
+        RtSmallBlock *block = rt_small_free[class_index];
+        if (block) {
+            rt_small_free[class_index] = block->next;
+        } else {
+            block = rt_new_small_block(class_index);
+            if (!block) return 0;
+        }
         block->next = 0;
         block->requested = size;
         return (void *)(block + 1);

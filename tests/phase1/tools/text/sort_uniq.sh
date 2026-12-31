@@ -7,6 +7,12 @@ WORK_DIR=$(phase1_text_workdir sort_uniq)
 
 note "phase1 text: sort/uniq"
 
+assert_sequence() {
+    awk -v start="$2" -v end="$3" -v fmt="$4" \
+        'BEGIN { for (i = start; i <= end; ++i) printf fmt "\n", i }' > "$WORK_DIR/sequence.expected"
+    assert_files_equal "$WORK_DIR/sequence.expected" "$1" "$5"
+}
+
 cat > "$WORK_DIR/input.txt" <<'EOF'
 pear
 apple
@@ -37,9 +43,8 @@ printf '10\n2\n1\n' > "$WORK_DIR/numeric.expected"
 assert_files_equal "$WORK_DIR/numeric.expected" "$WORK_DIR/numeric.out" "sort -nru did not preserve numeric reverse unique ordering"
 
 "${TEST_BIN_DIR}/uniq" -c "$WORK_DIR/sorted.out" > "$WORK_DIR/uniq.out"
-assert_file_contains "$WORK_DIR/uniq.out" '^2 apple$' "uniq -c did not count duplicate lines correctly"
-assert_file_contains "$WORK_DIR/uniq.out" '^1 banana$' "uniq -c lost a unique line"
-assert_file_contains "$WORK_DIR/uniq.out" '^1 pear$' "uniq -c lost the final unique line"
+printf '2 apple\n1 banana\n1 pear\n' > "$WORK_DIR/uniq.expected"
+assert_files_equal "$WORK_DIR/uniq.expected" "$WORK_DIR/uniq.out" "uniq -c counts or order changed"
 
 printf 'tag Alpha\nTAG alpha\nkeep beta\nKEEP beta\n' > "$WORK_DIR/uniq_controls.txt"
 "${TEST_BIN_DIR}/uniq" -i -f 1 -w 5 "$WORK_DIR/uniq_controls.txt" > "$WORK_DIR/uniq_controls.out"
@@ -48,35 +53,25 @@ assert_files_equal "$WORK_DIR/uniq_controls.expected" "$WORK_DIR/uniq_controls.o
 
 awk 'BEGIN { for (value = 1500; value >= 1; --value) print value }' > "$WORK_DIR/large_numbers.txt"
 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/large_numbers.txt" > "$WORK_DIR/large_sorted.out"
-first_sorted=$(head -n 1 "$WORK_DIR/large_sorted.out" | tr -d '\r\n')
-last_sorted=$(tail -n 1 "$WORK_DIR/large_sorted.out" | tr -d '\r\n')
-assert_text_equals "$first_sorted" '1' "sort -n did not place the lowest value first on a large input"
-assert_text_equals "$last_sorted" '1500' "sort -n did not place the highest value last on a large input"
+assert_sequence "$WORK_DIR/large_sorted.out" 1 1500 '%d' "sort -n misordered a large input"
 
 awk 'BEGIN { for (value = 3005; value >= 1; --value) print value }' > "$WORK_DIR/huge_numbers.txt"
 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/huge_numbers.txt" > "$WORK_DIR/huge_sorted.out"
-huge_first=$(head -n 1 "$WORK_DIR/huge_sorted.out" | tr -d '\r\n')
-huge_last=$(tail -n 1 "$WORK_DIR/huge_sorted.out" | tr -d '\r\n')
-huge_count=$(wc -l < "$WORK_DIR/huge_sorted.out" | tr -d ' \r\n')
-assert_text_equals "$huge_first" '1' "sort lost numeric ordering on >2048 lines"
-assert_text_equals "$huge_last" '3005' "sort lost the high end of a >2048 line input"
-assert_text_equals "$huge_count" '3005' "sort dropped lines on a >2048 line input"
+assert_sequence "$WORK_DIR/huge_sorted.out" 1 3005 '%d' "sort lost or misordered lines on a >2048 line input"
 
 awk 'BEGIN { for (value = 20000; value >= 1; --value) printf "%05d key-%05d\n", (value * 1103515245 + 12345) % 100000, value }' > "$WORK_DIR/parallel_numbers.txt"
-env NEWOS_SORT_WORKERS=1 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/parallel_numbers.txt" > "$WORK_DIR/parallel_numbers_w1.out"
-env NEWOS_SORT_WORKERS=4 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/parallel_numbers.txt" > "$WORK_DIR/parallel_numbers_w4.out"
+NEWOS_SORT_WORKERS=1 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/parallel_numbers.txt" > "$WORK_DIR/parallel_numbers_w1.out"
+NEWOS_SORT_WORKERS=4 "${TEST_BIN_DIR}/sort" -n "$WORK_DIR/parallel_numbers.txt" > "$WORK_DIR/parallel_numbers_w4.out"
 assert_files_equal "$WORK_DIR/parallel_numbers_w1.out" "$WORK_DIR/parallel_numbers_w4.out" "sort produced different output at different worker counts"
 
 awk 'BEGIN { printf "b"; for (i = 0; i < 700; ++i) printf "x"; printf "\n"; printf "a"; for (i = 0; i < 700; ++i) printf "y"; printf "\n"; }' > "$WORK_DIR/sort_long_lines.txt"
 "${TEST_BIN_DIR}/sort" "$WORK_DIR/sort_long_lines.txt" > "$WORK_DIR/sort_long_lines.out"
-long_first=$(head -n 1 "$WORK_DIR/sort_long_lines.out" | cut -c 1 | tr -d '\r\n')
-long_first_len=$(awk 'NR == 1 { print length($0) }' "$WORK_DIR/sort_long_lines.out" | tr -d ' \r\n')
-assert_text_equals "$long_first" 'a' "sort failed lexical ordering on long lines"
-assert_text_equals "$long_first_len" '701' "sort truncated a long input line"
+awk 'BEGIN { printf "a"; for (i = 0; i < 700; ++i) printf "y"; printf "\nb"; for (i = 0; i < 700; ++i) printf "x"; print "" }' > "$WORK_DIR/sort_long_lines.expected"
+assert_files_equal "$WORK_DIR/sort_long_lines.expected" "$WORK_DIR/sort_long_lines.out" "sort misordered or truncated long lines"
 
 awk 'BEGIN { printf "b"; for (i = 0; i < 70000; ++i) printf "x"; printf "\n"; printf "a\n"; }' > "$WORK_DIR/sort_very_long_lines.txt"
 "${TEST_BIN_DIR}/sort" "$WORK_DIR/sort_very_long_lines.txt" > "$WORK_DIR/sort_very_long_lines.out"
-very_long_last_len=$(awk 'END { print length($0) }' "$WORK_DIR/sort_very_long_lines.out" | tr -d ' \r\n')
+very_long_last_len=$(awk 'END { print length($0) }' "$WORK_DIR/sort_very_long_lines.out")
 assert_text_equals "$very_long_last_len" '70001' "sort retained the old fixed line-size limit"
 
 printf 'banana\nApple\ncarrot\n' > "$WORK_DIR/casefold.txt"
@@ -273,12 +268,7 @@ assert_file_contains "$WORK_DIR/sort_key.err" '^Usage: sort ' "sort did not reje
 
 awk 'BEGIN { for (value = 8192; value >= 1; --value) printf "%04d\n", value }' > "$WORK_DIR/max_lines.txt"
 "${TEST_BIN_DIR}/sort" "$WORK_DIR/max_lines.txt" > "$WORK_DIR/max_lines.out"
-max_lines_count=$(wc -l < "$WORK_DIR/max_lines.out" | tr -d ' \r\n')
-max_lines_first=$(head -n 1 "$WORK_DIR/max_lines.out" | tr -d '\r\n')
-max_lines_last=$(tail -n 1 "$WORK_DIR/max_lines.out" | tr -d '\r\n')
-assert_text_equals "$max_lines_count" '8192' "sort dropped lines at its maximum buffered line count"
-assert_text_equals "$max_lines_first" '0001' "sort did not order the first line at its maximum buffered line count"
-assert_text_equals "$max_lines_last" '8192' "sort did not order the final line at its maximum buffered line count"
+assert_sequence "$WORK_DIR/max_lines.out" 1 8192 '%04d' "sort dropped or misordered buffered lines"
 
 cat > "$WORK_DIR/default_prefix.txt" <<'EOF'
 aa
@@ -295,28 +285,15 @@ assert_files_equal "$WORK_DIR/default_prefix.expected" "$WORK_DIR/default_prefix
 
 awk 'BEGIN { for (value = 20000; value >= 1; --value) printf "%05d\n", value }' > "$WORK_DIR/external_lines.txt"
 "${TEST_BIN_DIR}/sort" "$WORK_DIR/external_lines.txt" > "$WORK_DIR/external_lines.out"
-external_lines_count=$(wc -l < "$WORK_DIR/external_lines.out" | tr -d ' \r\n')
-external_lines_first=$(head -n 1 "$WORK_DIR/external_lines.out" | tr -d '\r\n')
-external_lines_last=$(tail -n 1 "$WORK_DIR/external_lines.out" | tr -d '\r\n')
-assert_text_equals "$external_lines_count" '20000' "sort dropped lines while using external temporary runs"
-assert_text_equals "$external_lines_first" '00001' "sort did not order the first external-sort line"
-assert_text_equals "$external_lines_last" '20000' "sort did not order the final external-sort line"
+assert_sequence "$WORK_DIR/external_lines.out" 1 20000 '%05d' "sort dropped or misordered external runs"
 
 awk 'BEGIN { for (value = 12000; value >= 1; --value) printf "%04d\n", value % 300 }' > "$WORK_DIR/external_duplicates.txt"
 "${TEST_BIN_DIR}/sort" -nu "$WORK_DIR/external_duplicates.txt" > "$WORK_DIR/external_duplicates.out"
-external_unique_count=$(wc -l < "$WORK_DIR/external_duplicates.out" | tr -d ' \r\n')
-external_unique_first=$(head -n 1 "$WORK_DIR/external_duplicates.out" | tr -d '\r\n')
-external_unique_last=$(tail -n 1 "$WORK_DIR/external_duplicates.out" | tr -d '\r\n')
-assert_text_equals "$external_unique_count" '300' "sort -u did not deduplicate across external temporary runs"
-assert_text_equals "$external_unique_first" '0000' "sort -nu lost the lowest external duplicate key"
-assert_text_equals "$external_unique_last" '0299' "sort -nu lost the highest external duplicate key"
+assert_sequence "$WORK_DIR/external_duplicates.out" 0 299 '%04d' "sort -nu lost or repeated an external key"
 
 cp "$WORK_DIR/external_lines.txt" "$WORK_DIR/external_in_place.txt"
 "${TEST_BIN_DIR}/sort" -o "$WORK_DIR/external_in_place.txt" "$WORK_DIR/external_in_place.txt"
-external_in_place_first=$(head -n 1 "$WORK_DIR/external_in_place.txt" | tr -d '\r\n')
-external_in_place_last=$(tail -n 1 "$WORK_DIR/external_in_place.txt" | tr -d '\r\n')
-assert_text_equals "$external_in_place_first" '00001' "sort -o did not safely rewrite a large input file"
-assert_text_equals "$external_in_place_last" '20000' "sort -o truncated a large input file before external sorting"
+assert_files_equal "$WORK_DIR/external_lines.out" "$WORK_DIR/external_in_place.txt" "sort -o changed the external sort result"
 
 merge_args=""
 value=1
@@ -326,10 +303,7 @@ while [ "$value" -le 12 ]; do
     value=$((value + 1))
 done
 "${TEST_BIN_DIR}/sort" -m -n $merge_args > "$WORK_DIR/merge_limit.out"
-merge_many_count=$(wc -l < "$WORK_DIR/merge_limit.out" | tr -d ' \r\n')
-merge_many_last=$(tail -n 1 "$WORK_DIR/merge_limit.out" | tr -d '\r\n')
-assert_text_equals "$merge_many_count" '12' "sort -m retained the old fixed input limit"
-assert_text_equals "$merge_many_last" '12' "sort -m misordered dynamically stored inputs"
+assert_sequence "$WORK_DIR/merge_limit.out" 1 12 '%d' "sort -m lost or misordered dynamically stored inputs"
 
 sort_bin="$TEST_BIN_DIR/sort"
 printf '11x\n2 first\n10\n02 second\nno number\n+2.0 third\n-0\n-0.001\n' > "$WORK_DIR/prefix_numbers"

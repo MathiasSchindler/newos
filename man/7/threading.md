@@ -166,6 +166,11 @@ The allocator coupling is the part most threading designs get wrong, so this des
 
 A pool optionally owns one arena per worker, indexed by `worker_index`. Inside a parallel region, a worker allocates from its own arena, which no other worker can touch, so the common parallel allocation path takes no lock and suffers no contention. Results are merged after the join by the caller, on the main thread, using the normal heap. This makes the fast path lock-free by construction instead of by discipline.
 
+For example, the parallel bzip2 decoder resets the worker arena at the start
+of each block and reuses it for the inverse-transform tables. The decoded
+bytes stay on the heap: the caller checks the combined CRC and emits the
+blocks in order after the pool and its arenas are destroyed.
+
 For the rarer case where workers genuinely share one allocation domain, the runtime still offers the opt-in global allocator lock mode. The ordering of preference is deliberate: pass preallocated per-worker state first, use per-worker arenas second, and only enable the shared global lock when a benchmark shows the merge-after-join structure cannot express the workload. A design that forces global allocator locking to get any parallelism is considered a regression even if it is faster on one tool.
 
 The current macOS project-linked threading bring-up uses the platform-mutex allocator lock for the build path that exercises native workers. That is a safety bridge discovered from `zip` and `threadread`, not the final preferred shape for migrated tools. New conversions should still try to keep worker bodies allocation-light or per-worker allocated so the global lock is not the scalability limit.

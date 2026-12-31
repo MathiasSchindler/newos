@@ -17,6 +17,12 @@ changes.
 ## STRUCTURE
 
 - `tests/phase1/` — primary per-tool correctness suite, grouped by tool area
+- `make test-phase1` — run Phase 1 against an already built tree in place.
+  For example, after `make freestanding`, use
+  `make test-phase1 PHASE1_FILTER='tools/math/bc tools/text/sort_uniq'`.
+  `NEWOS_TEST_BUILD_DIR` selects a different tree. This target does not
+  copy, update, or relink the commands; rebuild first when sources change.
+  Individual groups may still build their own test fixtures.
 - `tests/run_smoke_tests.sh` — smoke runner for the higher-level integration and
   shell suites; it also includes Phase 1 unless explicitly skipped
 - `tests/lib/assert.sh` — shared assertion helpers
@@ -35,8 +41,9 @@ changes.
   checks runtime primitives and workload results. `make benchmark-runtime`
   measures them in-process in freestanding, hosted and separate libc builds.
   See the [measured audit](../../tests/runtime/audit.md) for interpretation.
-- `sh tests/benchmarks/startup.sh` — warm spawn-to-exit times and page faults
-  for freestanding Linux commands, plus optional fixed-input linker replay;
+- `make benchmark-startup` — first observed and warm spawn-to-exit times
+  for prebuilt commands. `make benchmark-startup-cold` separately links
+  and measures a fresh freestanding probe. Both use the selected tree's `time`;
   see the [benchmark instructions](../../tests/benchmarks/README.md)
 - `make benchmark-expack` — Linux x86-64 compression size, packing time and
   raw versus packed compiler workloads, with byte-for-byte object checks.

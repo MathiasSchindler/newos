@@ -5,6 +5,10 @@ from command startup. See the [baseline audit](audit.md) and the
 [optimization results](optimization-results.md) for worked examples.
 This is an opt-in performance suite, not a timing gate.
 
+Use the separate [startup benchmarks](../benchmarks/README.md#startup-and-linking)
+to distinguish new-image launch cost from warm execution. `process.fork_wait`
+does not execute a new image.
+
 From the repository root on native Linux or Apple Silicon macOS:
 
 ```sh
@@ -95,7 +99,7 @@ inputs. `size` means bytes unless noted.
 | --- | --- |
 | `copy`, `fill`, `compare`, `scan`, `move` | Revisit a span from 0 B to 16 MiB, with 64-byte-aligned bases. `offset1` shifts the destination, second comparison operand or scan start. `first`/`last` name the mismatch or hit. `move.left1` and `right1` shift by one byte. `copy.pages4K` walks 16 MiB in 4 KiB copies; `copy.mixed` issues 256 varying copies. |
 | `strlen`, `strcmp`, `strncmp`, `copy_string`, `join_path` | Length excludes the terminator. `join_path` appends `/file` to a directory of the indicated length. `scan` compares the offset returned by `rt_find_byte` with a `memchr` wrapper. |
-| `alloc.pair`, `alloc.burstN`, `alloc.double` | Allocate/free with endpoint touches; N simultaneously live allocations with a byte touched per block and permuted frees; or grow from 32 B by doubling and free. `size` is request size or final capacity. Not a full payload fill. |
+| `alloc.pair`, `alloc.burstN`, `alloc.double` | Allocate/free with endpoint touches; N simultaneously live allocations with a byte touched per block and permuted frees; or grow from 32 B by doubling and free. `size` is request size or final capacity. These are warm measurements; they exclude first-use page provisioning. |
 | `arena.64B` | Reset a retained 16 KiB-default arena and allocate `size` 64-byte objects, touching each. First allocation of backing blocks is outside the measured batch. |
 | `sort` | Restore a deterministic array of `size` unsigned integers, then sort via `rt_sort` or `qsort`. Ties use eight distinct values. This is not the `sort` command's private sorter. |
 | `parse`, `format`, `render` | Decimal digit count or formatted length. `strtoull` with error/end checks and `snprintf` are general-purpose references, not identical API contracts. `render` uses project formatters without system writes. |

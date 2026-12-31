@@ -314,6 +314,15 @@ test: $(DEFAULT_ALL_TARGETS) $(TEST_MATH_TARGETS) $(TEST_RUNTIME_TARGETS)
 	NEWOS_TEST_BUILD_DIR="$(abspath $(TEST_FREESTANDING_BUILD_DIR))" PHASE1_JOBS=$(PHASE1_JOBS) sh ./tests/phase1/run_phase1_tests.sh
 	NEWOS_TEST_BUILD_DIR="$(abspath $(TEST_FREESTANDING_BUILD_DIR))" sh ./tests/suites/freestanding.sh
 
+# Run against the selected tree in place, including when benchmarking a frozen build.
+NEWOS_TEST_BUILD_DIR ?= $(TEST_FREESTANDING_BUILD_DIR)
+.PHONY: test-phase1 benchmark-startup benchmark-startup-cold
+test-phase1:
+	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" PHASE1_JOBS=$(PHASE1_JOBS) sh tests/phase1/run_phase1_tests.sh $(PHASE1_FILTER)
+
+benchmark-startup:
+	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" sh tests/benchmarks/startup.sh
+
 test-selfhost: selfhost
 	NEWOS_INCEPTION_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" sh ./tests/suites/inception.sh
 	NEWOS_TEST_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" PHASE1_JOBS=1 sh ./tests/phase1/run_phase1_tests.sh tools/compiler/native
@@ -594,6 +603,20 @@ $(BUILD_DIR)/runtimebench-libc: tests/runtime/bench.c tests/runtime/bench.h | $(
 .PHONY: benchmark-runtime test-runtime
 benchmark-runtime test-runtime: $(RUNTIME_BENCH_BINS)
 	python3 tests/runtime/run.py $^ $(if $(filter test-runtime,$@),--check) $(RUNTIME_BENCH_ARGS)
+
+ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+benchmark-startup-cold: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_COMMON_OBJECTS)
+BUILD_STARTUP_PROBE = $(MACOS_FREESTANDING_CC) $(MACOS_CFLAGS) -DPROBE_ID=\"$$work\" -c tests/benchmarks/startup_probe.c -o "$$work/probe.o"; \
+	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) --lto-cc="$(MACOS_FREESTANDING_CC)" -o "$$work/probe" "$$work/probe.o" $(filter %.o,$^)
+else
+benchmark-startup-cold: $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT)
+BUILD_STARTUP_PROBE = $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) -DPROBE_ID=\"$$work\" tests/benchmarks/startup_probe.c $^ $(TARGET_LDFLAGS) -o "$$work/probe"
+endif
+benchmark-startup-cold:
+	@set -eu; mkdir -p tests/tmp/benchmarks; work=$$(mktemp -d tests/tmp/benchmarks/startup.XXXXXXXX); \
+	trap 'rm -f "$$work/probe" "$$work/probe.o"; rmdir "$$work"' EXIT; \
+	$(BUILD_STARTUP_PROBE); \
+	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" sh tests/benchmarks/startup.sh "$$work/probe"
 
 $(addprefix $(MACOS_BUILD_DIR)/,fonttest fontrendertest): $(MACOS_BUILD_DIR)/%: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/tests/fixtures/fontrender/%.lto.o $(MACOS_FONTRENDER_OBJECTS) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/tests/fixtures/fontrender/$*.lto.o $(MACOS_FONTRENDER_OBJECTS) $(MACOS_COMMON_OBJECTS)

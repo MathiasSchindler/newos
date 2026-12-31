@@ -339,6 +339,25 @@ static int worker_cases(void) {
     return 0;
 }
 
+static int small_heap_checks(void) {
+    /* Interleave reused slots with previously untouched slots across page runs. */
+    unsigned char *slots[192];
+    for (size_t i = 0; i < COUNT(slots); ++i) {
+        slots[i] = rt_malloc(2048);
+        CHECK(slots[i] && !((uintptr_t)slots[i] & 15U));
+        slots[i][0] = slots[i][2047] = (unsigned char)i;
+        if (i == 95) {
+            for (size_t j = 0; j <= i; j += 2) rt_free(slots[j]);
+        }
+    }
+    for (size_t i = 0; i < COUNT(slots); ++i) {
+        if (i < 96 && !(i & 1U)) continue;
+        CHECK(slots[i][0] == i && slots[i][2047] == i);
+        rt_free(slots[i]);
+    }
+    return 0;
+}
+
 int runtime_workloads(void) {
-    return text_cases() || regex_cases() || storage_cases() || io_cases() || worker_cases();
+    return text_cases() || regex_cases() || storage_cases() || io_cases() || worker_cases() || small_heap_checks();
 }

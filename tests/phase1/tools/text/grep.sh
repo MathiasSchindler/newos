@@ -14,8 +14,8 @@ alpha beta
 EOF
 
 "${TEST_BIN_DIR}/grep" -n 'alpha' "$WORK_DIR/input.txt" > "$WORK_DIR/out.txt"
-assert_file_contains "$WORK_DIR/out.txt" '^1:alpha$' "grep -n missed the first matching line"
-assert_file_contains "$WORK_DIR/out.txt" '^3:alpha beta$' "grep -n missed the later matching line"
+printf '1:alpha\n3:alpha beta\n' > "$WORK_DIR/numbered.expected"
+assert_files_equal "$WORK_DIR/numbered.expected" "$WORK_DIR/out.txt" "grep -n returned incorrect numbered matches"
 
 "${TEST_BIN_DIR}/grep" -v 'skip' "$WORK_DIR/input.txt" > "$WORK_DIR/invert.out"
 printf 'alpha\nalpha beta\n' > "$WORK_DIR/invert.expected"
@@ -50,17 +50,14 @@ printf 'cat\n' > "$WORK_DIR/ascii_word.expected"
 assert_files_equal "$WORK_DIR/ascii_word.expected" "$WORK_DIR/ascii_word.out" "grep -Fw did not respect ASCII word boundaries"
 
 printf 'Hello\nNope\nHello\n' > "$WORK_DIR/count.txt"
-grep_count=$("${TEST_BIN_DIR}/grep" -c Hello "$WORK_DIR/count.txt" | tr -d '\r\n')
+grep_count=$("${TEST_BIN_DIR}/grep" -c Hello "$WORK_DIR/count.txt")
 assert_text_equals "$grep_count" '2' "grep -c reported the wrong match count"
 assert_command_succeeds "${TEST_BIN_DIR}/grep" -q Hello "$WORK_DIR/count.txt"
 
 printf 'X("src/shared/runtime/memory.c")\nX("src/shared/tool_io.c")\nX("src/shared/archive_util.c")\nX("src/shared/math/bignum.c")\nX("src/shared/xml/xml.c")\n' > "$WORK_DIR/manifest.txt"
 "${TEST_BIN_DIR}/grep" -oE '"src/shared/(runtime/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util)\.c"' "$WORK_DIR/manifest.txt" > "$WORK_DIR/manifest.out"
-assert_file_contains "$WORK_DIR/manifest.out" '^"src/shared/runtime/memory.c"$' "grep -oE did not extract the runtime manifest entry"
-assert_file_contains "$WORK_DIR/manifest.out" '^"src/shared/tool_io.c"$' "grep -oE did not extract the tool manifest entry"
-assert_file_contains "$WORK_DIR/manifest.out" '^"src/shared/archive_util.c"$' "grep -oE did not extract the archive manifest entry"
-assert_file_contains "$WORK_DIR/manifest.out" '^"src/shared/math/bignum.c"$' "grep -oE did not extract the math manifest entry"
-assert_file_contains "$WORK_DIR/manifest.out" '^"src/shared/xml/xml.c"$' "grep -oE did not extract the XML manifest entry"
+printf '"src/shared/%s"\n' runtime/memory.c tool_io.c archive_util.c math/bignum.c xml/xml.c > "$WORK_DIR/manifest.expected"
+assert_files_equal "$WORK_DIR/manifest.expected" "$WORK_DIR/manifest.out" "grep -oE did not extract the exact manifest entries"
 
 printf 'abc123\nplain\n' > "$WORK_DIR/posix-ere.txt"
 "${TEST_BIN_DIR}/grep" -E '^[[:alpha:]]+[[:digit:]]+$' "$WORK_DIR/posix-ere.txt" > "$WORK_DIR/posix-ere.out"
@@ -73,7 +70,7 @@ assert_file_contains "$WORK_DIR/bre-group.out" '^abc123$' "basic grep did not su
 
 awk 'BEGIN { for (i = 0; i < 7000; ++i) printf "A"; printf "MARKER\n"; }' > "$WORK_DIR/long.txt"
 "${TEST_BIN_DIR}/grep" 'MARKER' "$WORK_DIR/long.txt" > "$WORK_DIR/long.out"
-assert_file_contains "$WORK_DIR/long.out" 'MARKER' "grep failed to match text at the end of a long input line"
+assert_files_equal "$WORK_DIR/long.txt" "$WORK_DIR/long.out" "grep failed to return the complete long matching line"
 
 "${TEST_BIN_DIR}/grep" --color=always 'alpha' "$WORK_DIR/input.txt" > "$WORK_DIR/color.out"
 if ! LC_ALL=C grep -q "$(printf '\033')\\[" "$WORK_DIR/color.out"; then
