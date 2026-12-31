@@ -21,10 +21,14 @@ int rt_write_cstr(int fd, const char *text) {
 }
 
 int rt_write_line(int fd, const char *text) {
-    if (rt_write_cstr(fd, text) != 0) {
-        return -1;
+    char line[256];
+    size_t n = rt_strlen(text);
+    if (n < sizeof(line)) {
+        memcpy(line, text, n);
+        line[n] = '\n';
+        return rt_write_all(fd, line, n + 1);
     }
-
+    if (rt_write_all(fd, text, n)) return -1;
     return rt_write_char(fd, '\n');
 }
 

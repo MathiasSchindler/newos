@@ -16,6 +16,7 @@ void tool_write_error(const char *tool_name, const char *message, const char *de
 int tool_write_visible(int fd, const char *text, size_t length);
 int tool_write_visible_line(int fd, const char *text);
 int tool_write_record_text(int fd, const char *text, int zero_terminated);
+int tool_print_environment(int names_only, int nul_delimited);
 int tool_write_file_all(const char *path, const unsigned char *data, size_t size);
 int tool_write_file_all_report(const char *path, const unsigned char *data, size_t size, const char *tool_name);
 int tool_store_fixed_record_text(char *records, size_t record_size, size_t max_records, size_t *count_io, const char *text, size_t text_length);
@@ -346,10 +347,13 @@ typedef struct {
     int literal;
     int simple_dot;
     int ignore_case;
+    int line_start;
+    unsigned int split, shift, retained;
 } ToolRegexPattern;
 
 /* The pattern bytes must remain unchanged for the lifetime of the prepared search. */
 int tool_regex_prepare(ToolRegexPattern *prepared, const char *pattern);
+int tool_regex_prepare_literal(ToolRegexPattern *prepared, const char *pattern, size_t length, int ignore_case);
 /* Keep normalized storage alive for the prepared BRE. */
 int tool_regex_prepare_ex(ToolRegexPattern *prepared, const char *pattern, int ignore_case, int extended, ToolByteBuffer *normalized);
 /* Returns 1 for a match, 0 for no match, or -1 on error or work limit exhaustion. */

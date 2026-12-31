@@ -116,7 +116,10 @@ The exact classes should continue to be benchmarked. The current behavior is:
 - large allocations are page-backed directly rather than stored in small bins
 - large freed allocations enter a bounded cache or return pages to the platform
 
-The release defaults bound the large-allocation cache to 8 MiB and 32 mappings.
+The release defaults bound the large-allocation cache to 8 MiB and 128 mappings.
+Both limits apply. The byte limit includes headers and page rounding. The
+best-fit search stops on an exact mapping-size match; a nonexact request can
+still scan the whole cache.
 These are implementation defaults, not API guarantees, and can be overridden at
 compile time with `RT_LARGE_CACHE_MAX_BYTES` and
 `RT_LARGE_CACHE_MAX_COUNT`. A public cache-trim operation has not been added;
@@ -213,6 +216,9 @@ is:
     typedef struct RtArenaBlock RtArenaBlock;
     typedef struct {
         RtArenaBlock *blocks;
+        RtArenaBlock *current;
+        RtArenaBlock *unvisited;
+        size_t largest_gap;
         size_t default_block_size;
     } RtArena;
 
@@ -222,11 +228,14 @@ is:
     void rt_arena_reset(RtArena *arena);
     void rt_arena_destroy(RtArena *arena);
 
-Arena allocation should be a bump-pointer fast path inside page-backed blocks.
+Allocation bumps the offset in the current page-backed block. On overflow,
+the arena continues at the first unvisited block unless a previously skipped
+gap may fit. A new block goes at the head of the list without restarting
+the scan. This avoids repeatedly walking exhausted blocks for uniform sizes.
 Passing `0` as `default_block_size` selects the runtime default. `rt_arena_reset`
 rewinds all allocations in existing backing blocks as a group. Subsequent
-allocations scan those reset blocks before obtaining more pages, so a repeated
-phase with the same high-water mark reuses its mappings. Blocks remain attached
+allocations start at the newest block and reuse retained space before obtaining
+more pages. Blocks remain attached
 until `rt_arena_destroy` returns their backing pages to the platform.
 
 The font renderer uses one arena per font for sample-event and scanline scratch.

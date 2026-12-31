@@ -19,6 +19,9 @@ typedef struct RtArenaBlock RtArenaBlock;
 
 typedef struct {
 	RtArenaBlock *blocks;
+	RtArenaBlock *current;
+	RtArenaBlock *unvisited;
+	size_t largest_gap;
 	size_t default_block_size;
 } RtArena;
 

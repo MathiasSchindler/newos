@@ -257,16 +257,21 @@ static int prepare_payload_range(size_t begin, size_t end, unsigned int worker_i
     return 0;
 }
 
-static int prepare_pending_batch(ZipContext *context, size_t begin, size_t end) {
+static int prepare_pending_batch(ZipContext *context, size_t begin, size_t end, unsigned long long bytes) {
     ZipPrepareBatch batch;
 
     if (begin >= end) return 0;
     batch.context = context;
     batch.entries = context->pending + begin;
-    if (context->pool_initialized && end - begin > 1U) {
-        return rt_parallel_for(&context->pool, end - begin, 1U, prepare_payload_range, &batch);
+    size_t count = end - begin;
+    size_t grain = rt_parallel_grain(count, bytes);
+    if (grain < count && !context->pool_initialized) {
+        unsigned int width = tool_worker_count_from_env("NEWOS_ZIP_WORKERS", ZIP_DEFAULT_MAX_WORKERS);
+        if (rt_task_pool_init(&context->pool, width)) rt_task_pool_init(&context->pool, 1);
+        context->pool_initialized = 1;
     }
-    return prepare_payload_range(0U, end - begin, 0U, &batch);
+    if (grain == count) return prepare_payload_range(0U, count, 0U, &batch);
+    return rt_parallel_for(&context->pool, count, grain, prepare_payload_range, &batch);
 }
 
 static int write_prepared_entry(ZipContext *context, ZipPendingEntry *pending) {
@@ -315,7 +320,7 @@ static int write_pending_entries(ZipContext *context) {
             bytes += entry_bytes;
             end += 1U;
         }
-        if (prepare_pending_batch(context, begin, end) != 0) return -1;
+        if (prepare_pending_batch(context, begin, end, bytes) != 0) return -1;
         for (index = begin; index < end; ++index) {
             if (write_prepared_entry(context, &context->pending[index]) != 0) return -1;
             release_pending_payload(&context->pending[index]);
@@ -476,13 +481,6 @@ int main(int argc, char **argv) {
     }
     for (i = argi; i < argc; ++i) {
         if (collect_path(&context, argv[i], 0) != 0) context.status = 1;
-    }
-    if (context.status == 0 && context.pending_count > 1U) {
-        if (rt_task_pool_init(&context.pool, tool_worker_count_from_env("NEWOS_ZIP_WORKERS", ZIP_DEFAULT_MAX_WORKERS)) == 0) {
-            context.pool_initialized = 1;
-        } else {
-            rt_task_pool_destroy(&context.pool);
-        }
     }
     if (context.status == 0 && write_pending_entries(&context) != 0) {
         context.status = 1;

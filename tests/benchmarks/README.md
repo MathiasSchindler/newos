@@ -2,6 +2,9 @@
 
 This directory contains host-side performance comparisons for selected newos tools against the standard utilities available on the development machine.
 
+For in-process measurements of the shared runtime rather than whole-command
+times, use [the runtime suite](../runtime/README.md).
+
 ## Scope
 
 The benchmarks currently cover:

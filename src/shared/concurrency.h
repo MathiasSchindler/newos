@@ -103,6 +103,8 @@ unsigned int rt_task_pool_width(const RtTaskPool *pool);
 RtArena *rt_task_pool_worker_arena(RtTaskPool *pool, unsigned int worker_index);
 void rt_task_pool_reset_stats(RtTaskPool *pool);
 void rt_task_pool_get_stats(const RtTaskPool *pool, RtTaskPoolStats *stats_out);
+/* Minimum chunk for batches whose work scales with the estimated byte volume. */
+size_t rt_parallel_grain(size_t count, unsigned long long bytes);
 int rt_parallel_for(RtTaskPool *pool, size_t count, size_t min_chunk, RtParallelBody body, void *arg);
 int rt_task_group_begin(RtTaskPool *pool, RtTaskGroup *group);
 int rt_task_group_reserve(RtTaskGroup *group, size_t capacity);

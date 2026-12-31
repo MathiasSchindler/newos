@@ -53,10 +53,24 @@ int tool_write_visible_line(int fd, const char *text) {
 }
 
 int tool_write_record_text(int fd, const char *text, int zero_terminated) {
-    if (zero_terminated) {
-        return rt_write_all(fd, text, rt_strlen(text)) == 0 && rt_write_char(fd, '\0') == 0 ? 0 : -1;
-    }
+    if (zero_terminated) return rt_write_all(fd, text, rt_strlen(text) + 1);
     return rt_write_line(fd, text);
+}
+
+int tool_print_environment(int names_only, int nul_delimited) {
+    ToolOutputBuffer out;
+    tool_output_buffer_init(&out, 1);
+    for (size_t i = 0;; ++i) {
+        const char *entry = platform_getenv_entry(i);
+        if (!entry) break;
+        size_t n = 0;
+        if (names_only) {
+            while (entry[n] && entry[n] != '=') ++n;
+        } else n = rt_strlen(entry);
+        if (tool_output_buffer_write(&out, entry, n) ||
+            tool_output_buffer_write_char(&out, nul_delimited ? '\0' : '\n')) return -1;
+    }
+    return tool_output_buffer_flush(&out);
 }
 
 void tool_output_buffer_init(ToolOutputBuffer *output, int fd) {
@@ -72,26 +86,23 @@ int tool_output_buffer_flush(ToolOutputBuffer *output) {
 }
 
 int tool_output_buffer_write(ToolOutputBuffer *output, const char *text, size_t length) {
-    size_t copied = 0U;
     if (length == 0U) return 0;
     if (text == 0) return -1;
+    if (length == 1) return tool_output_buffer_write_char(output, *text);
     if (length >= sizeof(output->buffer)) {
         if (tool_output_buffer_flush(output) != 0) return -1;
         return rt_write_all(output->fd, text, length);
     }
-    while (copied < length) {
-        size_t available = sizeof(output->buffer) - output->length;
-        size_t chunk;
-        if (available == 0U) {
-            if (tool_output_buffer_flush(output) != 0) return -1;
-            available = sizeof(output->buffer);
-        }
-        chunk = length - copied;
-        if (chunk > available) chunk = available;
-        memcpy(output->buffer + output->length, text + copied, chunk);
-        output->length += chunk;
-        copied += chunk;
+    size_t available = sizeof(output->buffer) - output->length;
+    if (length > available) {
+        if (available) memcpy(output->buffer + output->length, text, available);
+        output->length += available;
+        if (tool_output_buffer_flush(output)) return -1;
+        text += available;
+        length -= available;
     }
+    memcpy(output->buffer + output->length, text, length);
+    output->length += length;
     return 0;
 }
 

@@ -183,7 +183,8 @@ COMPILER_IMPL_INCLUDES := \
 	src/compiler/parser_internal.h \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
-SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h
+STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h
+SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS)
 IMAGE_SOURCES := $(shell grep -oE '"src/shared/(image/[^"]+|crypto/(sha256|p256))\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 IMAGE_TOOLS := imginfo imgcheck imgmeta c2pa
 PDF_SOURCES := $(shell grep -oE '"src/shared/pdf(_writer)?\.c"' src/compiler/source_manifest.h | tr -d '"')
@@ -572,6 +573,28 @@ $(call macos_objects,$(MACOS_FREESTANDING_AWK_SOURCES)): src/tools/awk/awk_impl.
 $(MACOS_BUILD_DIR)/toolsharedtest: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS)
 
+RUNTIME_BENCH_SRC := tests/runtime/bench.c tests/runtime/workloads.c
+RUNTIME_BENCH_DEPS := tests/runtime/bench.h src/shared/concurrency.h
+RUNTIME_BENCH_BINS := $(TEST_FREESTANDING_BUILD_DIR)/runtimebench $(BUILD_DIR)/runtimebench-host $(BUILD_DIR)/runtimebench-libc
+$(call macos_objects,$(RUNTIME_BENCH_SRC)): $(RUNTIME_BENCH_DEPS)
+
+$(MACOS_BUILD_DIR)/runtimebench: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(call macos_objects,$(RUNTIME_BENCH_SRC)) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
+	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(filter %.o,$^)
+
+$(TARGET_BUILD_DIR)/runtimebench: $(RUNTIME_BENCH_SRC) $(RUNTIME_BENCH_DEPS) $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) | $(TARGET_BUILD_DIR)
+	$(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $(RUNTIME_BENCH_SRC) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
+
+$(BUILD_DIR)/runtimebench-host: $(RUNTIME_BENCH_SRC) $(RUNTIME_BENCH_DEPS) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) src/shared/runtime.h src/shared/tool_util.h src/shared/platform.h | $(BUILD_DIR)
+	$(CC) $(HOST_CFLAGS) -fno-builtin $(RUNTIME_BENCH_SRC) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
+
+# A separate executable prevents our memcpy etc. from interposing on libc.
+$(BUILD_DIR)/runtimebench-libc: tests/runtime/bench.c tests/runtime/bench.h | $(BUILD_DIR)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Wpedantic -fno-builtin -DLIBC_BASELINE $< -o $@
+
+.PHONY: benchmark-runtime test-runtime
+benchmark-runtime test-runtime: $(RUNTIME_BENCH_BINS)
+	python3 tests/runtime/run.py $^ $(if $(filter test-runtime,$@),--check) $(RUNTIME_BENCH_ARGS)
+
 $(addprefix $(MACOS_BUILD_DIR)/,fonttest fontrendertest): $(MACOS_BUILD_DIR)/%: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/tests/fixtures/fontrender/%.lto.o $(MACOS_FONTRENDER_OBJECTS) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/tests/fixtures/fontrender/$*.lto.o $(MACOS_FONTRENDER_OBJECTS) $(MACOS_COMMON_OBJECTS)
 
@@ -851,7 +874,9 @@ $(addprefix $(INCEPTION_BUILD_DIR)/,$(INCEPTION_UNICODE_TOOLS)): $(INCEPTION_BUI
 
 $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/base64 $(MACOS_BUILD_DIR)/.obj/src/tools/base64.lto.o): src/platform/common/base64.h src/arch/aarch64/base64.h
 $(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o): src/platform/common/wc.h src/arch/aarch64/wc.h
-$(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h
+$(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)
 $(sort $(BUILD_DIR)/tr $(TARGET_BUILD_DIR)/tr $(INCEPTION_BUILD_DIR)/tr $(MACOS_BUILD_DIR)/.obj/src/tools/tr.lto.o): src/platform/common/tr.h src/arch/aarch64/tr.h
 $(sort $(BUILD_DIR)/objdump $(TARGET_BUILD_DIR)/objdump $(INCEPTION_BUILD_DIR)/objdump $(MACOS_BUILD_DIR)/.obj/src/tools/objdump.lto.o): src/arch/aarch64/disasm.h src/arch/x86_64/disasm.h src/shared/object_util.h
 $(MACOS_BUILD_DIR)/.obj/src/shared/object_util.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/nm.lto.o: src/shared/object_util.h

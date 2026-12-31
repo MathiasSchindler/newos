@@ -1,0 +1,136 @@
+# Runtime optimization results
+
+31 December 2026 · Apple M4 Max · macOS arm64 · Apple Clang 21 · 16 KiB pages
+
+The [baseline audit](audit.md) identified eight runtime priorities. The
+largest application wins were in AWK literal search, normalization of long
+disordered combining sequences, formatted output and sorting in `stats`.
+The gains do **not** translate to a uniform speedup across commands.
+
+## Method
+
+The baseline was the freestanding runtime at `79002d4` with the original
+audit probes. Keep both binaries: rebuilding only the benchmark driver is
+not enough to compare statically linked runtimes.
+
+- Ran the [suite](README.md) before and after with `--rounds 6 --ms 4`.
+  The final run covered 340 native, 334 hosted and 264 independent libc
+  cases (5,628 measured batches). All correctness preflights passed.
+- The tables below use a separate **interleaved native** comparison. Ran
+  each probe with `4 ''` in a private directory, alternating which revision
+  ran first in six pairs. Matched 337 cases by name, size and byte count;
+  three new scheduling rows have no baseline. Each number is the median of
+  six elapsed-time/iteration ratios. Calibration is excluded. No call or
+  timer overhead was subtracted.
+- Retained the full case order, especially for allocator comparisons. A
+  filtered allocator run can inherit a very different cache state. These
+  ratios are workload examples, not a weighted average of runtime use.
+
+## In-process results
+
+| Priority and workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| 1. Prepared literal miss, 80 KiB | 120.74 us | 2.59 us | 46.6x |
+| 1. Adversarial 256-byte near-match, 4 KiB subject | 1,291.72 us | 0.227 us | 5,702x |
+| 2. Overlapping 4 KiB move right by one byte | 1,034 ns | 70.9 ns | 14.6x |
+| 2. Same move left | 70.8 ns | 71.1 ns | 1.00x |
+| 3. Reset and allocate 65,536 objects of 64 bytes | 19.90 ms | 0.149 ms | 133.5x |
+| 3. Burst of 64 live 2,049-byte allocations | 58.97 us | 1.17 us | 50.3x |
+| 3. Burst of 64 live 16 KiB allocations | 120.19 us | 1.26 us | 95.6x |
+| 4. Length of 4 KiB string | 1,006 ns | 143 ns | 7.05x |
+| 4. Equal 4 KiB strings, unbounded / bounded | 1,054 / 1,061 ns | 212 / 202 ns | 4.98 / 5.26x |
+| 5. 1,024 short lines, direct | 1.716 ms | 0.872 ms | 1.97x |
+| 5. 64 KiB in single-byte buffered writes | 266 us | 118 us | 2.24x |
+| 6. Generic sort, 4,096 shuffled integers | 318 us | 163 us | 1.95x |
+| 6. Same, already sorted / reverse | 320 / 295 us | 4.26 / 4.89 us | 75.0 / 60.3x |
+| 6. Same, eight distinct keys | 284 us | 33.6 us | 8.45x |
+| 7. Reorder 1,024 combining marks | 338 us | 18.6 us | 18.1x |
+
+The extreme search case is `a` repeated 255 times followed by `b`, searched
+in 4,096 copies of `a`. The critical-byte scan can reject that subject
+without repeating the shared prefix at every position. It is not general
+regex throughput: the seven-byte anchored regex took 128 vs 131 ns.
+The generic sort is not the `sort` command's stable, private ordering engine.
+
+### 8. Scheduling policy, not a change to explicit worker requests
+
+These are **three controls in the revised build**. Each sums 256-byte
+blocks with an initialized pool. The sized policy targets 16 KiB chunks,
+avoiding wake/join overhead for less than two chunks.
+
+| Total work | Serial | Four workers, explicit grain 1 | Four-worker pool, sized grain |
+| --- | ---: | ---: | ---: |
+| 1 KiB | 0.301 us | 8.200 us | 0.295 us |
+| 16 KiB | 4.60 us | 5.93 us | 4.50 us |
+| 256 KiB | 71.72 us | 31.38 us | 31.00 us |
+
+That is 27.8x faster than requesting parallel dispatch at 1 KiB, not
+27.8x faster than serial execution. `zip` and `unzip -t` also delay pool
+creation. Real compression cost varies with the data and per-entry overhead.
+
+## Commands and Phase 1
+
+For each command, checked output and exit status before timing 11 pairs
+with randomized order and stdout discarded. Times include process startup;
+inputs were generated outside the timed interval. Used a controlled environment,
+`LC_ALL=C` and `NEWOS_SORT_WORKERS=1`. Values are median milliseconds.
+
+| Workload | Before | After | Speedup |
+| --- | ---: | ---: | ---: |
+| AWK, 256-byte near-match on 64 lines of 4,095 `a` bytes | 86.58 | 4.65 | 18.62x |
+| AWK, one-byte miss on the same lines | 3.48 | 3.21 | 1.08x |
+| `ed`, 32 front insertions in 16,384 lines | 6.59 | 3.95 | 1.67x |
+| `sort --normalize`, 256 keys with 1,024 disordered marks each | 89.43 | 7.91 | 11.31x |
+| `sort --normalize`, 17,000 mixed Latin/ASCII keys | 9.29 | 8.53 | 1.09x |
+| `stats -p 50`, 65,536 sorted / shuffled integers | 15.85 / 16.74 | 4.69 / 9.47 | 3.38 / 1.77x |
+| `seq 1 100000` | 236.71 | 77.66 | 3.05x |
+| `seq -f 'id=%+08.2f' 1 15000` | 65.25 | 15.02 | 4.34x |
+| `printenv -n`, 500 extra variables | 10.31 | 4.04 | 2.55x |
+| `env`, same environment | 4.10 | 3.42 | 1.20x |
+| `zip` / `unzip -t`, twelve 30-byte files | 4.21 / 3.34 | 4.16 / 2.90 | 1.01 / 1.15x |
+| Shell loop, 1,000 builtin `printf` calls | 5.56 | 5.75 | 0.97x |
+
+Ran the same 13 offline Phase 1 groups with each tree's `sh`, project-only
+`PATH`, and `NEWOS_TEST_BUILD_DIR` pointing at that tree. Four alternating
+pairs per worker count, including the first pair, all passed. One worker
+took **3.671 vs 3.328 s**; four workers took **0.720 vs 0.735 s**.
+The first serial pair was much slower on both trees (7.43 and 7.74 s).
+The four-worker ranges overlapped; no overall parallel harness win is evident.
+This sample covers bc, stats, awk, base64, column, cut, echo_printf, ed,
+grep, paste_join, shuf, sort_uniq and tac_rev, not all of Phase 1.
+
+## Costs and limits
+
+- Small retained arena batches regressed: 64 objects took 39 vs 120 ns,
+  256 took 138 vs 481 ns. At 1,024 objects it was 1.89 vs 1.94 us, and
+  at 4,096 it was 12.8 vs 9.4 us. The cursor avoids repeated scans on
+  larger batches but does not recover the old tiny single-block loop cost.
+- The large cache now retains up to 128 rather than 32 mappings with the
+  same 8 MiB cap. Instrumenting the allocator with 16 KiB page rounding,
+  a cold burst of 64 freed 2,049-byte requests retained 512 KiB vs 1 MiB;
+  for 16 KiB requests it retained 1 vs 2 MiB. These are cached mapping
+  bytes, not RSS. An 8 MiB request plus header still bypasses the cache.
+- An eight-byte bounded string copy took 4.47 vs 6.48 ns and an empty
+  length scan 1.45 vs 1.98 ns. An 84-byte mixed normalization key took
+  59.4 vs 66.0 ns. The Unicode repertoire itself was not expanded.
+- Across 50 matched compact Mach-O commands the text column grew from
+  821,909 to 856,043 bytes. File sizes totaled 1,204,268 vs 1,220,684
+  bytes (+1.36%). Only `seq` crossed a page boundary, 16,534 to 32,950 bytes.
+
+## Correctness checks
+
+In addition to `make test-runtime`, 14 focused groups passed with both
+freestanding and hosted tools, nine with sanitized command builds. The
+hosted runtime probe passed ASan/UBSan. Native task-generation reuse and
+shared helper fixtures passed. A temporary native test link rule included
+the LZSS object required by the shared fixture.
+
+Independent checks included protected-page string endpoints, 1,094,994
+literal searches against `strstr`, 10,000 overlapping moves, 3,000
+unaligned sorts against `qsort` and 60,000 mixed arena allocations per
+native, scalar and sanitized hosted build. Checked 1,200 strings against
+Unicode NFD within the supported subset, including exact and short buffers.
+One- and four-worker archives with 3, 64 and 145 entries matched byte for
+byte and decoded independently. Also compared substitutions, case folding,
+JSON and NUL output and checked write failures. ARM64 GCC and x86-64
+Linux/Windows Clang syntax checks are not execution tests on those targets.

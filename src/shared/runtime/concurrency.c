@@ -103,7 +103,7 @@ static size_t rt_task_pool_effective_min_chunk(const RtTaskPool *pool, size_t co
     if (target_chunks == 0U || count <= target_chunks) {
         return min_chunk;
     }
-    auto_chunk = (count + target_chunks - 1U) / target_chunks;
+    auto_chunk = 1U + (count - 1U) / target_chunks;
     return auto_chunk > min_chunk ? auto_chunk : min_chunk;
 }
 
@@ -117,7 +117,7 @@ static unsigned int rt_task_pool_active_for_units(const RtTaskPool *pool, size_t
     if (unit_size == 0U) {
         unit_size = 1U;
     }
-    units = (count + unit_size - 1U) / unit_size;
+    units = 1U + (count - 1U) / unit_size;
     if (units == 0U) {
         return 1U;
     }
@@ -536,6 +536,15 @@ static int rt_task_pool_dispatch(RtTaskPool *pool, unsigned int work_kind) {
     }
     __atomic_store_n(&pool->work_kind, RT_TASK_WORK_NONE, __ATOMIC_RELEASE);
     return pool->first_error;
+}
+
+size_t rt_parallel_grain(size_t count, unsigned long long bytes) {
+    /* Avoid a wake/join for less than two useful chunks. A caller with
+       expensive or unknown per-item work still sets min_chunk directly. */
+    unsigned long long chunks = bytes / 16384U;
+    if (count <= 1U || chunks >= count) return 1;
+    if (chunks < 2) return count;
+    return 1U + (count - 1U) / (size_t)chunks;
 }
 
 int rt_parallel_for(RtTaskPool *pool, size_t count, size_t min_chunk, RtParallelBody body, void *arg) {

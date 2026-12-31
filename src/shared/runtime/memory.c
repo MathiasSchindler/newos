@@ -37,7 +37,7 @@
 #endif
 
 #ifndef RT_LARGE_CACHE_MAX_COUNT
-#define RT_LARGE_CACHE_MAX_COUNT 32U
+#define RT_LARGE_CACHE_MAX_COUNT 128U
 #endif
 
 typedef struct RtSmallBlock RtSmallBlock;
@@ -176,6 +176,7 @@ static RtLargeBlock *rt_large_cache_take(size_t mapping_size) {
         if (block->mapping_size >= mapping_size && (best == 0 || block->mapping_size < best->mapping_size)) {
             best = block;
             best_prev = prev;
+            if (block->mapping_size == mapping_size) break;
         }
         prev = block;
         block = block->next;
@@ -221,7 +222,7 @@ typedef size_t RtWord __attribute__((__aligned__(1), __may_alias__));
 typedef unsigned char RtWord;
 #endif
 
-void *memcpy(void *dst, const void *src, size_t count) {
+static void *rt_copy_forward(void *dst, const void *src, size_t count) {
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
@@ -249,6 +250,10 @@ void *memcpy(void *dst, const void *src, size_t count) {
     }
 
     return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t count) {
+    return rt_copy_forward(dst, src, count);
 }
 
 int memcmp(const void *left, const void *right, size_t count) {
@@ -310,10 +315,29 @@ void *memmove(void *dst, const void *src, size_t count) {
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
     if (out == in || count == 0U) return dst;
-    if (out < in || out >= in + count) return memcpy(dst, src, count);
+    if ((uintptr_t)out - (uintptr_t)in >= count) return rt_copy_forward(dst, src, count);
 
     out += count;
     in += count;
+    /* Descending order is essential even within a block when the shift is
+       smaller than a word. RtWord permits unaligned, aliasing accesses. */
+    while (count >= 4U * sizeof(RtWord)) {
+        out -= 4U * sizeof(RtWord);
+        in -= 4U * sizeof(RtWord);
+        volatile RtWord *to = (volatile RtWord *)out;
+        const volatile RtWord *from = (const volatile RtWord *)in;
+        to[3] = from[3];
+        to[2] = from[2];
+        to[1] = from[1];
+        to[0] = from[0];
+        count -= 4U * sizeof(RtWord);
+    }
+    while (count >= sizeof(RtWord)) {
+        out -= sizeof(RtWord);
+        in -= sizeof(RtWord);
+        *(volatile RtWord *)out = *(const volatile RtWord *)in;
+        count -= sizeof(RtWord);
+    }
     while (count != 0U) {
         *--out = *--in;
         --count;
@@ -455,6 +479,9 @@ void rt_arena_init(RtArena *arena, size_t default_block_size) {
     size_t aligned_size;
     if (arena == 0) return;
     arena->blocks = 0;
+    arena->current = 0;
+    arena->unvisited = 0;
+    arena->largest_gap = 0;
     if (default_block_size == 0U) {
         arena->default_block_size = RT_ARENA_DEFAULT_BLOCK_SIZE;
         return;
@@ -467,6 +494,9 @@ void rt_arena_reset(RtArena *arena) {
     RtArenaBlock *block;
     if (arena == 0) return;
     block = arena->blocks;
+    arena->current = block;
+    arena->unvisited = block ? block->next : 0;
+    arena->largest_gap = 0;
     while (block != 0) {
         block->used = 0U;
         block = block->next;
@@ -483,6 +513,9 @@ void rt_arena_destroy(RtArena *arena) {
         block = next;
     }
     arena->blocks = 0;
+    arena->current = 0;
+    arena->unvisited = 0;
+    arena->largest_gap = 0;
 }
 
 static RtArenaBlock *rt_arena_new_block(size_t payload_size) {
@@ -503,29 +536,51 @@ static RtArenaBlock *rt_arena_new_block(size_t payload_size) {
     return block;
 }
 
-void *rt_arena_alloc(RtArena *arena, size_t size) {
-    RtArenaBlock *block;
-    size_t offset;
+static void *rt_arena_bump(RtArenaBlock *block, size_t size) {
+    size_t offset = block->used;
+    block->used += size;
+    return block->data + offset;
+}
 
-    if (arena == 0 || size == 0U) return 0;
-    size = rt_align_up(size, RT_ALIGN);
-    if (size == 0U) return 0;
-    block = arena->blocks;
-    while (block != 0 && (block->used + size < block->used || block->used + size > block->size)) {
+static void *rt_arena_advance(RtArena *arena, size_t size) {
+    RtArenaBlock *block = arena->unvisited;
+    /* Revisit earlier blocks only for a request that could use their tails. */
+    if (size <= arena->largest_gap) {
+        block = arena->blocks;
+        arena->largest_gap = 0;
+    } else if (arena->current) {
+        size_t gap = arena->current->size - arena->current->used;
+        if (gap > arena->largest_gap) arena->largest_gap = gap;
+    }
+    while (block && size > block->size - block->used) {
+        size_t gap = block->size - block->used;
+        if (gap > arena->largest_gap) arena->largest_gap = gap;
         block = block->next;
     }
+    /* A prepended new block has no unvisited successors this phase. */
+    arena->unvisited = block ? block->next : 0;
     if (block == 0) {
         size_t payload_size = size > arena->default_block_size ? size : arena->default_block_size;
         RtArenaBlock *next = rt_arena_new_block(payload_size);
-        if (next == 0) return 0;
+        if (next == 0) {
+            return 0;
+        }
         next->next = arena->blocks;
         arena->blocks = next;
         block = next;
     }
 
-    offset = block->used;
-    block->used += size;
-    return block->data + offset;
+    arena->current = block;
+    return rt_arena_bump(block, size);
+}
+
+void *rt_arena_alloc(RtArena *arena, size_t size) {
+    if (!arena || !size) return 0;
+    size = rt_align_up(size, RT_ALIGN);
+    if (!size) return 0;
+    RtArenaBlock *block = arena->current;
+    if (!block || size > block->size - block->used) return rt_arena_advance(arena, size);
+    return rt_arena_bump(block, size);
 }
 
 void *rt_arena_alloc_array(RtArena *arena, size_t count, size_t item_size) {
@@ -535,6 +590,24 @@ void *rt_arena_alloc_array(RtArena *arena, size_t count, size_t item_size) {
 }
 
 static void rt_sort_swap(unsigned char *left, unsigned char *right, size_t item_size) {
+    if (left == right) return;
+#if defined(__GNUC__) || defined(__clang__)
+    typedef uint32_t Word32 __attribute__((__aligned__(1), __may_alias__));
+    if (item_size == sizeof(Word32)) {
+        Word32 tmp = *(Word32 *)left;
+        *(Word32 *)left = *(Word32 *)right;
+        *(Word32 *)right = tmp;
+        return;
+    }
+#endif
+    while (item_size >= sizeof(RtWord)) {
+        RtWord tmp = *(RtWord *)left;
+        *(RtWord *)left = *(RtWord *)right;
+        *(RtWord *)right = tmp;
+        left += sizeof(RtWord);
+        right += sizeof(RtWord);
+        item_size -= sizeof(RtWord);
+    }
     size_t index;
     for (index = 0U; index < item_size; ++index) {
         unsigned char temp = left[index];
@@ -556,11 +629,9 @@ static void rt_sort_sift_down(unsigned char *base, size_t start, size_t end, siz
     }
 }
 
-void rt_sort(void *base_ptr, size_t count, size_t item_size, int (*compare)(const void *, const void *)) {
-    unsigned char *base = (unsigned char *)base_ptr;
+static void rt_heap_sort(unsigned char *base, size_t count, size_t item_size, int (*compare)(const void *, const void *)) {
     size_t start;
     size_t end;
-    if (base == 0 || count < 2U || item_size == 0U || compare == 0) return;
     start = (count - 2U) / 2U + 1U;
     while (start > 0U) {
         start -= 1U;
@@ -572,4 +643,66 @@ void rt_sort(void *base_ptr, size_t count, size_t item_size, int (*compare)(cons
         end -= 1U;
         rt_sort_sift_down(base, 0U, end, item_size, compare);
     }
+}
+
+static void rt_partition_sort(unsigned char *base, size_t n, size_t size, int (*cmp)(const void *, const void *),
+                              size_t depth) {
+    while (n > 12) {
+        if (!depth--) {
+            rt_heap_sort(base, n, size, cmp);
+            return;
+        }
+        unsigned char *middle = base + (n / 2) * size, *last = base + (n - 1) * size;
+        if (cmp(base, last) > 0) rt_sort_swap(base, last, size);
+        if (cmp(middle, last) > 0) rt_sort_swap(middle, last, size);
+        if (cmp(base, middle) < 0) rt_sort_swap(base, middle, size);
+
+        /* Keep the median pivot at index zero. Equal keys need no more work. */
+        size_t less = 0, i = 1, greater = n;
+        while (i < greater) {
+            int order = cmp(base + i * size, base);
+            if (order > 0)
+                rt_sort_swap(base + i * size, base + --greater * size, size);
+            else {
+                if (order < 0) rt_sort_swap(base + ++less * size, base + i * size, size);
+                ++i;
+            }
+        }
+        rt_sort_swap(base, base + less * size, size);
+        /* Only recurse into the smaller side to bound stack use. */
+        if (less < n - greater) {
+            rt_partition_sort(base, less, size, cmp, depth);
+            base += greater * size;
+            n -= greater;
+        } else {
+            rt_partition_sort(base + greater * size, n - greater, size, cmp, depth);
+            n = less;
+        }
+    }
+    for (size_t i = 1; i < n; ++i) {
+        unsigned char *p = base + i * size;
+        while (p != base && cmp(p - size, p) > 0) {
+            rt_sort_swap(p - size, p, size);
+            p -= size;
+        }
+    }
+}
+
+void rt_sort(void *ptr, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
+    unsigned char *base = ptr;
+    if (!base || n < 2 || !size || !cmp || n > (size_t)-1 / size) return;
+    int descending = cmp(base, base + size) > 0;
+    size_t i = 2;
+    for (; i < n; ++i) {
+        int order = cmp(base + (i - 1) * size, base + i * size);
+        if (descending ? order <= 0 : order > 0) break;
+    }
+    if (i == n) {
+        if (descending)
+            for (i = 0; i < n / 2; ++i) rt_sort_swap(base + i * size, base + (n - 1 - i) * size, size);
+        return;
+    }
+    size_t depth = 0;
+    for (i = n; i > 1; i >>= 1) depth += 2;
+    rt_partition_sort(base, n, size, cmp, depth);
 }

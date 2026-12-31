@@ -18,21 +18,32 @@ hosted and freestanding builds.
 - `memory.c` — freestanding memory primitives, bounded byte scanning
   (`rt_find_byte` returns the supplied length on a miss), size-class heap allocation,
   page-backed large allocations, checked array helpers, and arenas; see
-  [memory](memory.md) for the allocator design
+  [memory](memory.md) for the allocator design. `memmove` handles overlapping
+  shifts in the safe direction. The generic `rt_sort` recognizes ordered and
+  strictly descending inputs, partitions equal keys together, and falls back
+  to heapsort at its depth limit. It does not guarantee stable order.
 - `string.c` — string copying, comparison, parsing, and path joining helpers.
   `rt_unsigned_to_string` returns the number of digits written, excluding
   the terminator, so callers can append without scanning the result.
+  The little-endian AArch64 string scanner may load beyond a terminator
+  within one readable 4 KiB subpage, never beyond an explicit count. Other
+  targets, checked builds with address or memory sanitizers, memory-tagging
+  builds and `NEWOS_STRING_DISABLE_NEON` use scalar scans.
 - `parse.c` — numeric parsing used by command-line tools
 - `io.c` — descriptor writes, partial-write completion through `rt_write_all`,
   and text/integer output over the platform layer. Tools use `rt_write_all`
   directly for complete byte-buffer writes; record readers and buffered
-  streaming remain in `tool_io.c`.
+  streaming remain in `tool_io.c`. `rt_write_line` submits text shorter than
+  256 bytes together with its newline. This does not defer output; callers
+  using `ToolOutputBuffer` must explicitly flush and check the result.
 - `unicode_utf8.c` — UTF-8 lead-byte recognition, decoding/encoding and
   validation, UTF-16 conversion, and Latin-1/Windows-1252 transcoding.
   `rt_utf8_sequence_length` recognizes only the lead-byte shape; callers still
   use `rt_utf8_decode` to validate a sequence. `rt_windows_1252_decode` supplies
   the same byte-to-codepoint mapping to transcoding and `xmlrecode`, preserving
   the undefined Windows-1252 entries as their C1 control codepoints.
+  Normalization uses stable insertion for short combining runs and stable
+  counting by canonical class for long disordered runs, never across starters.
 - `unicode.c` — simple folding,
   whitespace/word classification, display width, and terminal text-segment scanning;
   common ASCII text is handled by fast paths before falling back to the Unicode
@@ -41,6 +52,10 @@ hosted and freestanding builds.
 ### Shared utilities (`src/shared`)
 
 - `tool_util.*` — common CLI parsing, error reporting, path, regex, and copy/remove helpers
+- `tool_regex.c` — prepared case-sensitive literals use Two-Way search for
+  patterns of at least three bytes. Use `tool_regex_prepare_literal` for fixed
+  strings, including bytes that would otherwise be regex metacharacters.
+  Keep the pattern bytes alive and unchanged while using a prepared search.
 - `simple_config.*` and `server_log.*` — small config parsing and escaped server logging used by daemon-style tools
 - `tui.*` — terminal UI helpers used by interactive tools such as `editor` and `mail`
 - `compression/` — reusable compression-adjacent primitives including CRC32,

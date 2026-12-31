@@ -134,6 +134,14 @@ provide them.
 
 The `min_chunk` argument is a lower bound, not an exact claim size. The pool may raise very small requested chunks to keep the total number of atomic chunk claims bounded relative to the worker count. That keeps accidental `min_chunk=1` calls from turning the shared queue index into the workload, while still leaving enough chunks per worker for ordinary load balance.
 
+For approximately byte-proportional work, `rt_parallel_grain(count, bytes)`
+converts an estimated batch size into a minimum number of items per chunk.
+It targets 16 KiB per chunk, keeping batches below 32 KiB inline. ZIP payload
+preparation and `unzip -t` use this estimate and defer worker creation until
+there is a parallel batch. It is not a global threshold: when items are
+expensive, have unknown cost or need parallel participants, supply an explicit
+`min_chunk` instead.
+
 The return values deliberately stop short of cancellation semantics. If a worker reports an error, the pool records the first nonzero result, lets already-started work reach the structured join boundary, and returns that result to the caller. That is enough for malformed input, allocation failure, and tool diagnostics without making every parallel region a cancellation-unwind problem.
 
 A typical use merges without any shared-state locking at all:

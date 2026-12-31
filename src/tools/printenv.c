@@ -4,19 +4,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-static int write_name_with_separator(const char *text, int zero_terminated) {
-    size_t index = 0;
-
-    while (text[index] != '\0' && text[index] != '=') {
-        if (rt_write_char(1, text[index]) != 0) {
-            return -1;
-        }
-        index += 1U;
-    }
-
-    return rt_write_char(1, zero_terminated ? '\0' : '\n');
-}
-
 int main(int argc, char **argv) {
     int zero_terminated = 0;
     int names_only = 0;
@@ -57,34 +44,24 @@ int main(int argc, char **argv) {
     }
 
     if (argi >= argc) {
-        size_t index = 0;
-        if (quiet) {
-            return 0;
-        }
-        for (;;) {
-            const char *current = platform_getenv_entry(index);
-            if (current == 0) {
-                break;
-            }
-            if ((names_only ? write_name_with_separator(current, zero_terminated) : tool_write_record_text(1, current, zero_terminated)) != 0) {
-                return 1;
-            }
-            index += 1;
-        }
-        return 0;
+        if (quiet || !tool_print_environment(names_only, zero_terminated)) return 0;
+        goto write_error;
     }
 
+    ToolOutputBuffer out;
+    tool_output_buffer_init(&out, 1);
     for (; argi < argc; ++argi) {
         const char *value = platform_getenv(argv[argi]);
         if (value != 0) {
-            if (!quiet &&
-                (names_only ? tool_write_record_text(1, argv[argi], zero_terminated) : tool_write_record_text(1, value, zero_terminated)) != 0) {
-                return 1;
-            }
+            if (!quiet && (tool_output_buffer_write_cstr(&out, names_only ? argv[argi] : value) ||
+                           tool_output_buffer_write_char(&out, zero_terminated ? '\0' : '\n'))) goto write_error;
         } else {
             exit_code = 1;
         }
     }
 
-    return exit_code;
+    if (!tool_output_buffer_flush(&out)) return exit_code;
+write_error:
+    tool_write_error("printenv", "write error", 0);
+    return 1;
 }

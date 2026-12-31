@@ -19,7 +19,7 @@ cat > "$WORK_DIR/runtime_io_test.c" <<'EOF'
     } \
 } while (0)
 
-static const char payload[] = "abcdef";
+static const char payload[] = "abcde\n";
 static long replies[3];
 static size_t calls;
 static size_t accepted;
@@ -46,6 +46,14 @@ static void reset(long first, long second, long third) {
 }
 
 int main(void) {
+    reset(6, 0, 0);
+    CHECK(rt_write_line(17, "abcde") == 0);
+    CHECK(calls == 1U && accepted == 6U);
+
+    reset(5, -1, 0);
+    CHECK(rt_write_line(17, "abcde") == -1);
+    CHECK(calls == 2U && accepted == 5U);
+
     reset(6, 0, 0);
     CHECK(rt_write_all(17, payload, 6U) == 0);
     CHECK(calls == 1U && accepted == 6U);

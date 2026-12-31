@@ -191,10 +191,10 @@ static int prepare_patterns(GrepOptions *options) {
         GrepPattern *pattern = tool_array_get(&options->patterns, i);
         const char *text = (const char *)pattern->text.data;
         if (options->fixed_strings) {
-            pattern->search.pattern = text;
-            pattern->search.length = pattern->text.size;
-            pattern->search.ignore_case = options->ignore_case;
-            pattern->search.literal = 1;
+            if (tool_regex_prepare_literal(&pattern->search, text, pattern->text.size, options->ignore_case)) {
+                tool_write_error("grep", "invalid literal pattern", 0);
+                return -1;
+            }
         } else if (tool_regex_prepare_ex(&pattern->search, text, options->ignore_case,
                                          options->extended_regex, &pattern->normalized) != 0) {
             tool_write_error("grep", "invalid regular expression: ", text);

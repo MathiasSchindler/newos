@@ -27,26 +27,6 @@ static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-i] [-0] [-u NAME] [NAME=VALUE ...] [COMMAND [ARG ...]]");
 }
 
-static int print_environment(int nul_delimited) {
-    size_t index = 0;
-
-    for (;;) {
-        const char *current = platform_getenv_entry(index);
-        if (current == 0) {
-            break;
-        }
-        if (nul_delimited) {
-            if (rt_write_cstr(1, current) != 0 || rt_write_char(1, '\0') != 0) {
-                return 1;
-            }
-        } else if (rt_write_line(1, current) != 0) {
-            return 1;
-        }
-        index += 1;
-    }
-    return 0;
-}
-
 int main(int argc, char **argv) {
     int argi = 1;
     int nul_delimited = 0;
@@ -105,7 +85,9 @@ int main(int argc, char **argv) {
     }
 
     if (argi >= argc) {
-        return print_environment(nul_delimited);
+        if (!tool_print_environment(0, nul_delimited)) return 0;
+        tool_write_error("env", "write error", 0);
+        return 1;
     }
 
     {

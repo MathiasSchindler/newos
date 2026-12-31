@@ -569,6 +569,9 @@ typedef struct {
     unsigned int *items;
     size_t count;
     size_t capacity;
+    size_t marks;
+    unsigned int last_class;
+    int unordered;
     unsigned int inline_items[RT_NORMALIZED_INLINE_CAPACITY];
 } RtNormalizedText;
 
@@ -582,6 +585,7 @@ static void rt_normalized_free(RtNormalizedText *text) {
 }
 
 static unsigned int rt_unicode_combining_class(unsigned int codepoint) {
+    if (codepoint < 0x0300U || codepoint > 0x036fU) return 0U;
     if ((codepoint >= 0x0300U && codepoint <= 0x0314U) ||
         (codepoint >= 0x033dU && codepoint <= 0x0344U) || codepoint == 0x0346U) return 230U;
     if ((codepoint >= 0x0316U && codepoint <= 0x0319U) ||
@@ -596,6 +600,32 @@ static unsigned int rt_unicode_combining_class(unsigned int codepoint) {
         case 0x0345U: return 240U;
         default: return 0U;
     }
+}
+
+/* Stable counting sort is only needed for a disordered, long sequence.
+   Starters are never included in the range being reordered. */
+static int rt_normalized_order(RtNormalizedText *text) {
+    if (text->unordered) {
+        size_t positions[256] = {0};
+        unsigned int *items = text->items + text->count - text->marks;
+        unsigned int *ordered = rt_malloc_array(text->marks, sizeof(*ordered));
+        if (!ordered) return -1;
+        for (size_t i = 0; i < text->marks; ++i) ++positions[rt_unicode_combining_class(items[i])];
+        size_t start = 0;
+        for (size_t i = 0; i < 256; ++i) {
+            size_t count = positions[i];
+            positions[i] = start;
+            start += count;
+        }
+        for (size_t i = 0; i < text->marks; ++i)
+            ordered[positions[rt_unicode_combining_class(items[i])]++] = items[i];
+        memcpy(items, ordered, text->marks * sizeof(*ordered));
+        rt_free(ordered);
+        text->unordered = 0;
+    }
+    text->marks = 0;
+    text->last_class = 0;
+    return 0;
 }
 
 static int rt_normalized_append(RtNormalizedText *text, unsigned int codepoint) {
@@ -618,13 +648,22 @@ static int rt_normalized_append(RtNormalizedText *text, unsigned int codepoint) 
         text->capacity = new_capacity;
     }
     index = text->count;
-    if (combining_class != 0U) {
-        while (index > 0U) {
-            unsigned int previous_class = rt_unicode_combining_class(text->items[index - 1U]);
-            if (previous_class == 0U || previous_class <= combining_class) break;
-            text->items[index] = text->items[index - 1U];
-            index -= 1U;
+    if (!combining_class) {
+        if (text->marks && rt_normalized_order(text)) return -1;
+    } else {
+        if (text->last_class > combining_class) {
+            if (text->marks >= 32U) text->unordered = 1;
+            else {
+                size_t start = index - text->marks;
+                while (index > start && rt_unicode_combining_class(text->items[index - 1U]) > combining_class) {
+                    text->items[index] = text->items[index - 1U];
+                    --index;
+                }
+            }
+        } else {
+            text->last_class = combining_class;
         }
+        ++text->marks;
     }
     text->items[index] = codepoint;
     text->count += 1U;
@@ -724,6 +763,9 @@ static int rt_normalized_decode(const char *source, size_t length, int ignore_ca
 
     text->items = text->inline_items;
     text->count = 0U;
+    text->marks = 0;
+    text->last_class = 0;
+    text->unordered = 0;
     text->capacity = RT_NORMALIZED_INLINE_CAPACITY;
     while (index < length) {
         unsigned int codepoint = rt_normalized_next(source, length, &index);
@@ -731,6 +773,10 @@ static int rt_normalized_decode(const char *source, size_t length, int ignore_ca
             rt_normalized_free(text);
             return -1;
         }
+    }
+    if (rt_normalized_order(text)) {
+        rt_normalized_free(text);
+        return -1;
     }
     return 0;
 }
@@ -743,6 +789,9 @@ int rt_unicode_normalized_key(const char *text, size_t length, int ignore_case, 
     if (!text || !key || !key_length) return -1;
     normalized.items = normalized.inline_items;
     normalized.capacity = RT_NORMALIZED_INLINE_CAPACITY;
+    normalized.marks = 0;
+    normalized.last_class = 0;
+    normalized.unordered = 0;
     while (pos < length) {
         /* ASCII starters cannot reorder with adjacent combining marks. */
         size_t start = pos;
@@ -758,12 +807,12 @@ int rt_unicode_normalized_key(const char *text, size_t length, int ignore_case, 
         if (pos == length) break;
         normalized.count = 0;
         do {
-            size_t next = pos;
-            unsigned int cp = rt_normalized_next(text, length, &next);
-            if (normalized.count && !rt_unicode_combining_class(cp)) break;
+            unsigned int cp = rt_normalized_next(text, length, &pos);
             if (rt_normalized_decompose(&normalized, cp, ignore_case)) goto failed;
-            pos = next;
-        } while (pos < length && (unsigned char)text[pos] >= 128U);
+            /* Only break a run early at a starter, never between marks. */
+        } while (pos < length && (unsigned char)text[pos] >= 128U &&
+                 (normalized.count <= RT_NORMALIZED_INLINE_CAPACITY - 3U || normalized.marks));
+        if (normalized.marks && rt_normalized_order(&normalized)) goto failed;
         for (size_t i = 0; i < normalized.count; ++i) {
             size_t size;
             if (rt_utf8_encode(normalized.items[i], key + used, capacity - used, &size)) goto failed;

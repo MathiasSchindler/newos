@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/string_scan.h"
 
 #define TOOL_REGEX_MAX_CAPTURES 32U
 #define TOOL_REGEX_MAX_PATTERN_BYTES (64U * 1024U)
@@ -61,24 +62,103 @@ static int tool_regex_literal_byte_equal(unsigned char pattern_ch, unsigned char
     return pattern_ch == text_ch;
 }
 
-static int tool_regex_search_literal(const char *pattern,
-                                     size_t pattern_len,
+/* Two-Way search: the larger maximal suffix under the two byte orders
+   gives a critical split. No per-pattern allocation or skip table. */
+static size_t maximal_suffix(const unsigned char *s, size_t n, int reverse, size_t *period) {
+    size_t split = 0, candidate = 1, k = 0, p = 1;
+    while (candidate + k < n) {
+        unsigned char a = s[split + k], b = s[candidate + k];
+        if (a == b) {
+            if (++k == p) { candidate += p; k = 0; }
+        } else if ((a > b) != reverse) {
+            candidate += k + 1;
+            k = 0;
+            p = candidate - split;
+        } else {
+            split = candidate++;
+            k = 0;
+            p = 1;
+        }
+    }
+    *period = p;
+    return split;
+}
+
+int tool_regex_prepare_literal(ToolRegexPattern *p, const char *pattern, size_t n, int ignore_case) {
+    if (!p || !pattern || n > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
+    *p = (ToolRegexPattern){.pattern = pattern, .length = n, .literal = 1, .ignore_case = ignore_case};
+    if (ignore_case || n < 3) return 0;
+    const unsigned char *s = (const unsigned char *)pattern;
+    size_t period, other;
+    size_t split = maximal_suffix(s, n, 0, &period);
+    size_t right = maximal_suffix(s, n, 1, &other);
+    if (right > split) { split = right; period = other; }
+    p->split = (unsigned int)split;
+    if (period <= n - split && !memcmp(s, s + period, split)) {
+        p->shift = (unsigned int)period;
+        p->retained = (unsigned int)(n - period);
+    } else {
+        p->shift = (unsigned int)(split > n - split ? split : n - split + 1);
+    }
+    return 0;
+}
+
+static const char *literal_find(const ToolRegexPattern *p, const char *text) {
+    const char *needle = p->pattern;
+    size_t n = p->length, split = p->split, memory = 0, known = 0;
+    if (n < 3) {
+        for (;;) {
+            text += platform_string_span(text, (size_t)-1, (unsigned char)*needle);
+            if (!*text) return 0;
+            if (n == 1 || text[1] == needle[1]) return text;
+            ++text;
+        }
+    }
+    for (;;) {
+        /* Check for NUL incrementally, not with strlen on every suffix. */
+        while (known < split) if (!text[known++]) return 0;
+        if (!memory && text[split] != needle[split]) {
+            text += platform_string_span(text + split, (size_t)-1, (unsigned char)needle[split]);
+            if (!text[split]) return 0;
+        }
+        size_t i = memory > split ? memory : split;
+        while (i < n && text[i] == needle[i]) ++i;
+        if (i < n) {
+            if (!text[i]) return 0;
+            text += i - split + 1;
+            known = split;
+            memory = 0;
+        } else {
+            i = split;
+            while (i > memory && text[i - 1] == needle[i - 1]) --i;
+            if (i <= memory) return text;
+            text += p->shift;
+            known = n - p->shift;
+            memory = p->retained;
+        }
+    }
+}
+
+static int tool_regex_search_literal(const ToolRegexPattern *prepared,
                                      const char *text,
                                      size_t search_start,
                                      int ignore_case,
                                      size_t *start_out,
                                      size_t *end_out,
                                      ToolRegexCaptures *captures_out) {
-    size_t pos = search_start;
+    const char *pattern = prepared->pattern;
+    size_t pattern_len = prepared->length, pos = search_start;
     unsigned char first;
 
-    if (pattern_len == 0U) {
-        *start_out = search_start;
-        *end_out = search_start;
+    if (!pattern_len || !ignore_case) {
+        const char *hit = pattern_len ? literal_find(prepared, text + pos) : text + pos;
+        if (!hit) return 0;
+        *start_out = (size_t)(hit - text);
+        *end_out = *start_out + pattern_len;
         if (captures_out != 0) {
             rt_memset(captures_out, 0, sizeof(*captures_out));
-            captures_out->starts[0] = text + search_start;
-            captures_out->ends[0] = text + search_start;
+            captures_out->starts[0] = hit;
+            captures_out->ends[0] = hit + pattern_len;
         }
         return 1;
     }
@@ -153,6 +233,10 @@ static int tool_regex_search_simple_dot(const char *pattern,
     while (text[pos] != '\0') {
         size_t end = 0U;
 
+        if (!ignore_case && *pattern != '.') {
+            pos += platform_string_span(text + pos, (size_t)-1, (unsigned char)*pattern);
+            if (!text[pos]) return 0;
+        }
         if (tool_regex_match_simple_dot_at(pattern, text, pos, ignore_case, &end)) {
             *start_out = pos;
             *end_out = end;
@@ -978,10 +1062,14 @@ static int tool_regex_describe(ToolRegexPattern *prepared, const char *pattern, 
     prepared->length = rt_strlen(pattern);
     if (prepared->length > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
     ToolRegexKind kind = tool_regex_classify(pattern);
+    if (kind == REGEX_LITERAL)
+        return tool_regex_prepare_literal(prepared, pattern, prepared->length, ignore_case);
     prepared->pattern = pattern;
-    prepared->literal = kind == REGEX_LITERAL;
+    prepared->literal = 0;
     prepared->simple_dot = kind == REGEX_SIMPLE_DOT;
     prepared->ignore_case = ignore_case;
+    prepared->line_start = *pattern == '^' && !tool_contains_char("*+?{", pattern[1]) &&
+                           !tool_contains_char(pattern, '|');
     return 0;
 }
 
@@ -1004,7 +1092,7 @@ static int tool_regex_match_prepared(const ToolRegexPattern *prepared,
 
     if (text == 0 || start_out == 0 || end_out == 0) return -1;
     if (prepared->literal) {
-        return tool_regex_search_literal(pattern, pattern_end, text, search_start, ignore_case, start_out, end_out, captures_out);
+        return tool_regex_search_literal(prepared, text, search_start, ignore_case, start_out, end_out, captures_out);
     }
     if (prepared->simple_dot) {
         return tool_regex_search_simple_dot(pattern, text, search_start, ignore_case, start_out, end_out, captures_out);
@@ -1028,6 +1116,12 @@ static int tool_regex_match_prepared(const ToolRegexPattern *prepared,
         }
 
         if (work_remaining == 0ULL) return -1;
+        if (prepared->line_start) {
+            pos += platform_string_span(text + pos, (size_t)-1, '\n');
+            if (!text[pos]) break;
+            ++pos;
+            continue;
+        }
         if (text[pos] == '\0') {
             break;
         }
@@ -1173,8 +1267,7 @@ static int tool_regex_append_text(char *buffer, size_t buffer_size, size_t *used
     return 0;
 }
 
-static int tool_regex_replace_literal(const char *pattern,
-                                      size_t pattern_len,
+static int tool_regex_replace_literal(const ToolRegexPattern *pattern,
                                       const char *replacement,
                                       size_t replacement_len,
                                       const char *input,
@@ -1191,7 +1284,7 @@ static int tool_regex_replace_literal(const char *pattern,
         size_t match_start = 0U;
         size_t match_end = 0U;
 
-        if (!tool_regex_search_literal(pattern, pattern_len, input, in_pos, 0, &match_start, &match_end, 0)) break;
+        if (!tool_regex_search_literal(pattern, input, in_pos, 0, &match_start, &match_end, 0)) break;
         if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, match_start - in_pos) != 0 ||
             tool_regex_append_text(output, output_size, &out_pos, replacement, replacement_len) != 0) {
             return -1;
@@ -1287,7 +1380,7 @@ int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *rep
         return tool_regex_append_text(output, output_size, &out_pos, input, rt_strlen(input)) ? TOOL_REGEX_OUTPUT_FULL : 0;
     }
     if (!pattern->ignore_case && pattern->literal && tool_regex_is_plain_replacement(replacement)) {
-        return tool_regex_replace_literal(pattern->pattern, pattern->length, replacement, rt_strlen(replacement),
+        return tool_regex_replace_literal(pattern, replacement, rt_strlen(replacement),
                                           input, global, output, output_size, changed_out) ? TOOL_REGEX_OUTPUT_FULL : 0;
     }
 

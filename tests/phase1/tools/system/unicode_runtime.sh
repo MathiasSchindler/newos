@@ -58,6 +58,30 @@ int main(void) {
     if (!rt_unicode_normalized_equal(marks_a, sizeof(marks_a) - 1U, marks_b, sizeof(marks_b) - 1U, 0)) return 2;
     if (!rt_unicode_normalized_equal(hangul, sizeof(hangul) - 1U, jamo, sizeof(jamo) - 1U, 0)) return 3;
 
+    /* Marks of class 230 must retain their relative order, and no mark
+       may cross the ASCII starter between two long sequences. */
+    {
+        char mixed[400], ordered[400], key[400];
+        size_t n = 0, m = 0;
+        for (int run = 0; run < 2; ++run) {
+            mixed[n++] = ordered[m++] = (char)('a' + run);
+            for (int i = 0; i < 40; ++i) {
+                memcpy(mixed + n, i % 2 ? "\314\201\314\243" : "\314\200\314\243", 4);
+                n += 4;
+                memcpy(ordered + m, "\314\243", 2);
+                m += 2;
+            }
+            for (int i = 0; i < 40; ++i) {
+                memcpy(ordered + m, i % 2 ? "\314\201" : "\314\200", 2);
+                m += 2;
+            }
+        }
+        if (!rt_unicode_normalized_equal(mixed, n, ordered, m, 0)) return 100;
+        if (rt_unicode_normalized_key(mixed, n, 0, key, m, &length) ||
+            !bytes_equal(key, length, ordered, m)) return 101;
+        if (!rt_unicode_normalized_key(mixed, n, 0, key, m - 1, &length)) return 102;
+    }
+
     if (rt_transcode_to_utf8(utf16le, sizeof(utf16le), RT_TEXT_ENCODING_UTF16, &utf8, &length) != 0) return 4;
     if (!bytes_equal(utf8, length, utf8_text, sizeof(utf8_text) - 1U)) return 5;
     rt_free(utf8);

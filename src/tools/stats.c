@@ -123,12 +123,13 @@ static void format_value(char text[40], double value) {
     } else text[used] = '\0';
 }
 
-static int write_value(const char *key, double value, int json) {
+static int write_value(ToolOutputBuffer *out, const char *key, double value, int json) {
     char text[40];
     format_value(text, value);
-    if (json && rt_write_cstr(1, ",\"")) return -1;
-    if (rt_write_cstr(1, key) || rt_write_cstr(1, json ? "\":" : " ")) return -1;
-    return json ? rt_write_cstr(1, text) : rt_write_line(1, text);
+    if (json && tool_output_buffer_write(out, ",\"", 2)) return -1;
+    if (tool_output_buffer_write_cstr(out, key) || tool_output_buffer_write_cstr(out, json ? "\":" : " ") ||
+        tool_output_buffer_write_cstr(out, text)) return -1;
+    return json ? 0 : tool_output_buffer_write_char(out, '\n');
 }
 
 static int report(const double *x, size_t n, int sample, const unsigned char *requested) {
@@ -139,18 +140,21 @@ static int report(const double *x, size_t n, int sample, const unsigned char *re
         return 1;
     }
     int json = tool_json_is_enabled();
+    ToolOutputBuffer out;
+    tool_output_buffer_init(&out, 1);
     if (json && tool_json_begin_event(1, "stats", "stdout", "summary")) return -1;
-    if (rt_write_cstr(1, json ? ",\"data\":{\"count\":" : "count ") || rt_write_uint(1, n)) return -1;
-    if (!json && rt_write_char(1, '\n')) return -1;
-    if (write_value("min", x[0], json) || write_value("max", x[n - 1U], json) ||
-        write_value("mean", mean, json) || write_value("median", percentile(x, n, 50), json)) return -1;
+    if (tool_output_buffer_write_cstr(&out, json ? ",\"data\":{\"count\":" : "count ") ||
+        tool_output_buffer_write_uint(&out, n)) return -1;
+    if (!json && tool_output_buffer_write_char(&out, '\n')) return -1;
+    if (write_value(&out, "min", x[0], json) || write_value(&out, "max", x[n - 1U], json) ||
+        write_value(&out, "mean", mean, json) || write_value(&out, "median", percentile(x, n, 50), json)) return -1;
     for (unsigned int i = 0; i <= 100; ++i) {
         if (!requested[i]) continue;
         char key[5] = "p";
         rt_unsigned_to_string(i, key + 1, sizeof(key) - 1U);
-        if (write_value(key, percentile(x, n, i), json)) return -1;
+        if (write_value(&out, key, percentile(x, n, i), json)) return -1;
     }
-    if (write_value("stddev", stddev, json)) return -1;
+    if (write_value(&out, "stddev", stddev, json) || tool_output_buffer_flush(&out)) return -1;
     if (json && (tool_json_field_bool(1, "sample", sample) || rt_write_char(1, '}') || tool_json_end_event(1))) return -1;
     return 0;
 }

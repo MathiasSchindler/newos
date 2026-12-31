@@ -1,53 +1,26 @@
 #include "runtime.h"
+#include "../../platform/common/string_scan.h"
 
 #include <limits.h>
 
 size_t rt_strlen(const char *text) {
-    size_t len = 0;
-
-    while (text[len] != '\0') {
-        len += 1;
-    }
-
-    return len;
+    return platform_string_length(text, (size_t)-1);
 }
 
 int rt_strcmp(const char *lhs, const char *rhs) {
-    while (*lhs != '\0' && *rhs != '\0' && *lhs == *rhs) {
-        lhs += 1;
-        rhs += 1;
-    }
-
-    return (unsigned char)*lhs - (unsigned char)*rhs;
+    if (!*lhs || *lhs != *rhs) return (unsigned char)*lhs - (unsigned char)*rhs;
+    return platform_string_compare(lhs + 1, rhs + 1, (size_t)-1);
 }
 
 int rt_strncmp(const char *lhs, const char *rhs, size_t count) {
-    size_t i = 0;
-
-    while (i < count && lhs[i] != '\0' && rhs[i] != '\0' && lhs[i] == rhs[i]) {
-        i += 1U;
-    }
-
-    if (i == count) {
-        return 0;
-    }
-
-    return (unsigned char)lhs[i] - (unsigned char)rhs[i];
+    return platform_string_compare(lhs, rhs, count);
 }
 
 void rt_copy_string(char *dst, size_t dst_size, const char *src) {
-    size_t i = 0;
-
-    if (dst_size == 0) {
-        return;
-    }
-
-    while (src[i] != '\0' && i + 1 < dst_size) {
-        dst[i] = src[i];
-        i += 1;
-    }
-
-    dst[i] = '\0';
+    if (!dst_size) return;
+    size_t n = platform_string_length(src, dst_size - 1);
+    if (n) memmove(dst, src, n);
+    dst[n] = '\0';
 }
 
 int rt_join_path(const char *dir_path, const char *name, char *buffer, size_t buffer_size) {

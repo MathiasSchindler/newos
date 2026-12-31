@@ -174,7 +174,17 @@ static void flush_test_batch(UnzipTestBatch *batch) {
     size_t index;
 
     if (batch->count == 0U) return;
-    if (rt_parallel_for(batch->pool, batch->count, 1U, test_entry_range, batch) != 0) {
+    unsigned long long bytes = 0;
+    for (index = 0; index < batch->count; ++index) {
+        unsigned long long n = batch->jobs[index].entry.uncompressed_size;
+        bytes += n > UNZIP_MAX_ENTRY_SIZE ? UNZIP_MAX_ENTRY_SIZE : n;
+    }
+    size_t grain = rt_parallel_grain(batch->count, bytes);
+    if (grain < batch->count && !batch->pool->width) {
+        unsigned int width = tool_worker_count_from_env("NEWOS_UNZIP_WORKERS", UNZIP_TEST_BATCH_CAPACITY);
+        if (rt_task_pool_init(batch->pool, width)) rt_task_pool_init(batch->pool, 1);
+    }
+    if (rt_parallel_for(batch->pool->width ? batch->pool : 0, batch->count, grain, test_entry_range, batch) != 0) {
         batch->context->failed = 1;
     }
     for (index = 0U; index < batch->count; ++index) {
@@ -309,8 +319,7 @@ int main(int argc, char **argv) {
         status = archive_zip_iterate_entries(fd, &info, list_entry, &context);
     } else if (options.test) {
         rt_memset(&pool, 0, sizeof(pool));
-        if (info.entry_count > 1ULL &&
-            rt_task_pool_init(&pool, tool_worker_count_from_env("NEWOS_UNZIP_WORKERS", UNZIP_TEST_BATCH_CAPACITY)) == 0) {
+        if (info.entry_count > 1ULL) {
             rt_memset(&batch, 0, sizeof(batch));
             batch.pool = &pool;
             batch.context = &context;

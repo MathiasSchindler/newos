@@ -1,0 +1,35 @@
+#ifndef NEWOS_PLATFORM_STRING_SCAN_H
+#define NEWOS_PLATFORM_STRING_SCAN_H
+
+#include <stddef.h>
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || __has_feature(memory_sanitizer)
+#define NEWOS_CHECKED_STRINGS 1
+#endif
+#endif
+
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && defined(__ARM_NEON) && \
+    !defined(__ARM_FEATURE_MEMORY_TAGGING) && !defined(__SANITIZE_ADDRESS__) && \
+    !defined(NEWOS_CHECKED_STRINGS) && !defined(NEWOS_STRING_DISABLE_NEON)
+#include "../../arch/aarch64/string_scan.h"
+#define platform_string_span aarch64_string_span
+#define platform_string_compare aarch64_string_compare
+#else
+static inline size_t platform_string_span(const char *s, size_t limit, unsigned char stop) {
+    size_t i = 0;
+    while (i < limit && s[i] && (unsigned char)s[i] != stop) ++i;
+    return i;
+}
+
+static inline int platform_string_compare(const char *a, const char *b, size_t limit) {
+    while (limit && *a && *a == *b) { ++a; ++b; --limit; }
+    return limit ? (unsigned char)*a - (unsigned char)*b : 0;
+}
+#endif
+
+static inline size_t platform_string_length(const char *s, size_t limit) {
+    return platform_string_span(s, limit, 0);
+}
+
+#endif

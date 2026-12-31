@@ -577,47 +577,25 @@ static int apply_sign_policy(char *number_text, size_t number_size, const Format
     return 0;
 }
 
-static int write_with_width(const char *number_text, const FormatSpec *format) {
+static int write_with_width(ToolOutputBuffer *out, const char *number_text, const FormatSpec *format) {
     int width = format->enabled ? format->min_width : 0;
     int length = (int)rt_strlen(number_text);
     int padding = width - length;
     int sign_prefix = (number_text[0] == '-' || number_text[0] == '+' || number_text[0] == ' ') ? 1 : 0;
-    int i;
-
-    if (padding < 0) {
-        padding = 0;
-    }
+    if (padding <= 0) return tool_output_buffer_write(out, number_text, (size_t)length);
     if (format->left_adjust) {
-        if (rt_write_cstr(1, number_text) != 0) {
-            return -1;
-        }
-        for (i = 0; i < padding; ++i) {
-            if (rt_write_char(1, ' ') != 0) {
-                return -1;
-            }
-        }
-        return 0;
+        if (tool_output_buffer_write(out, number_text, (size_t)length)) return -1;
+        return tool_format_pad(out, ' ', (size_t)padding);
     }
     if (format->zero_pad && sign_prefix) {
-        if (rt_write_char(1, number_text[0]) != 0) {
-            return -1;
-        }
-        for (i = 0; i < padding; ++i) {
-            if (rt_write_char(1, '0') != 0) {
-                return -1;
-            }
-        }
-        return rt_write_cstr(1, number_text + 1);
+        if (tool_output_buffer_write_char(out, *number_text++)) return -1;
+        --length;
     }
-    for (i = 0; i < padding; ++i) {
-        if (rt_write_char(1, format->zero_pad ? '0' : ' ') != 0) {
-            return -1;
-        }
-    }
-    return rt_write_cstr(1, number_text);
+    if (tool_format_pad(out, format->zero_pad ? '0' : ' ', (size_t)padding)) return -1;
+    return tool_output_buffer_write(out, number_text, (size_t)length);
 }
 
-static int write_formatted_value(const Bignum *value, unsigned int scale, int default_precision, int equal_width, int width, const FormatSpec *format) {
+static int write_formatted_value(ToolOutputBuffer *out, const Bignum *value, unsigned int scale, int default_precision, int equal_width, int width, const FormatSpec *format) {
     char number_text[SEQ_TEXT_CAPACITY];
     int precision = default_precision;
     char conversion = format->enabled ? format->conversion : 'f';
@@ -640,7 +618,8 @@ static int write_formatted_value(const Bignum *value, unsigned int scale, int de
         return -1;
     }
     if (format->enabled) {
-        if (rt_write_cstr(1, format->prefix) != 0 || write_with_width(number_text, format) != 0 || rt_write_cstr(1, format->suffix) != 0) {
+        if (tool_output_buffer_write_cstr(out, format->prefix) || write_with_width(out, number_text, format) ||
+            tool_output_buffer_write_cstr(out, format->suffix)) {
             return -1;
         }
         return 0;
@@ -650,9 +629,9 @@ static int write_formatted_value(const Bignum *value, unsigned int scale, int de
         rt_memset(&width_format, 0, sizeof(width_format));
         width_format.min_width = width;
         width_format.zero_pad = 1;
-        return write_with_width(number_text, &width_format);
+        return write_with_width(out, number_text, &width_format);
     }
-    return rt_write_cstr(1, number_text);
+    return tool_output_buffer_write_cstr(out, number_text);
 }
 
 static int should_continue(const Bignum *current, const Bignum *last, const Bignum *step) {
@@ -787,16 +766,16 @@ int main(int argc, char **argv) {
         }
     }
 
+    ToolOutputBuffer output;
+    tool_output_buffer_init(&output, 1);
+    size_t separator_length = rt_strlen(separator);
     current = first;
     while (should_continue(&current, &last, &step)) {
         Bignum next;
 
-        if (wrote_any && rt_write_cstr(1, separator) != 0) {
-            return 1;
-        }
-        if (write_formatted_value(&current, scale, default_precision, equal_width, width, &format) != 0) {
-            return 1;
-        }
+        if (wrote_any && tool_output_buffer_write(&output, separator, separator_length)) goto write_error;
+        if (write_formatted_value(&output, &current, scale, default_precision, equal_width, width, &format))
+            goto write_error;
         wrote_any = 1;
         if (decimal_compare_scaled(&current, &last) == 0) {
             break;
@@ -811,8 +790,10 @@ int main(int argc, char **argv) {
         current = next;
     }
 
-    if (wrote_any && rt_write_char(1, '\n') != 0) {
-        return 1;
-    }
+    if ((wrote_any && tool_output_buffer_write_char(&output, '\n')) ||
+        tool_output_buffer_flush(&output)) goto write_error;
     return 0;
+write_error:
+    tool_write_error("seq", "format or write error", 0);
+    return 1;
 }
