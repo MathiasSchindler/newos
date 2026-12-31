@@ -36,6 +36,8 @@ hosted and freestanding builds.
   streaming remain in `tool_io.c`. `rt_write_line` submits text shorter than
   256 bytes together with its newline. This does not defer output; callers
   using `ToolOutputBuffer` must explicitly flush and check the result.
+  Fixed and growable record readers search bounded chunks for the delimiter;
+  the growable reader reserves space for the terminator with each span.
 - `unicode_utf8.c` — UTF-8 lead-byte recognition, decoding/encoding and
   validation, UTF-16 conversion, and Latin-1/Windows-1252 transcoding.
   `rt_utf8_sequence_length` recognizes only the lead-byte shape; callers still
@@ -55,6 +57,9 @@ hosted and freestanding builds.
 - `tool_regex.c` — prepared case-sensitive literals use Two-Way search for
   patterns of at least three bytes. Use `tool_regex_prepare_literal` for fixed
   strings, including bytes that would otherwise be regex metacharacters.
+  General case-sensitive patterns starting with a mandatory ASCII literal
+  can skip to candidate starts. Optional starts and alternatives retain the
+  full search.
   Keep the pattern bytes alive and unchanged while using a prepared search.
 - `simple_config.*` and `server_log.*` — small config parsing and escaped server logging used by daemon-style tools
 - `tui.*` — terminal UI helpers used by interactive tools such as `editor` and `mail`

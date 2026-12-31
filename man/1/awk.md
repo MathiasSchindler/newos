@@ -36,7 +36,9 @@ covers common field-processing tasks without pulling in a heavyweight runtime.
   `%X`, `%f`, `%e`, `%g` and uppercase variants. Width and precision can
   be literals or `*`. Numeric flags include `-`, `+`, space, `#` and `0`.
   Literal formats are prepared once; `*` arguments and dynamic format
-  strings are evaluated each time the statement runs.
+  strings are evaluated each time the statement runs. Numeric self-updates
+  such as `i=i+1` check the current type on each iteration, including after
+  the loop body has reassigned the variable.
 - Inline programs or one/more `-f` program files
 
 Separate statements with newlines or semicolons. `#` starts a comment outside

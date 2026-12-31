@@ -110,6 +110,10 @@ keys. A final line without a newline is included and terminated on output.
   fits in seven digits. Secondary keys are sorted before primary keys;
   adjacent identical field specifications are redundant. Longer keys retain
   exact decimal comparison.
+- Large text runs can be partitioned by their cached byte prefixes. Equal
+  prefixes still require the full comparison, including secondary fields.
+  Plain records can skip a prefix shared by every line in a chunk; the
+  original prefixes are restored before merging independently sorted chunks.
 - With a single numeric key, `-nu` can discard repeated integer prefixes
   of magnitude below one billion during input. A bounded table preserves
   the first record and falls back to stable sorting and deduplication for

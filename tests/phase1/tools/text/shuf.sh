@@ -28,9 +28,9 @@ awk 'BEGIN { for (i=0; i<4200; ++i) printf "item-%d\n", i }' > "$WORK_DIR/large.
 "${TEST_BIN_DIR}/shuf" --random-source="$WORK_DIR/random.bin" "$WORK_DIR/large.in" > "$WORK_DIR/large.out"
 [ "$(wc -l < "$WORK_DIR/large.out")" -eq 4200 ] || fail "shuf retained the old fixed item limit"
 
-awk 'BEGIN { for (i = 0; i < 1500; ++i) printf "x"; printf "\n"; }' > "$WORK_DIR/long.in"
+printf '%01500d\n' 0 > "$WORK_DIR/long.in"
 "${TEST_BIN_DIR}/shuf" --random-source="$WORK_DIR/random.bin" "$WORK_DIR/long.in" > "$WORK_DIR/long.out"
-[ "$(wc -c < "$WORK_DIR/long.out")" -eq 1501 ] || fail "shuf truncated records at the old fixed line length"
+assert_files_equal "$WORK_DIR/long.in" "$WORK_DIR/long.out" "shuf truncated records at the old fixed line length"
 
 shuf="$TEST_BIN_DIR/shuf"
 cd "$WORK_DIR"
@@ -45,7 +45,7 @@ assert_files_equal sparse.expected sparse "sparse sampling repeated a displaced 
 printf '%s\n' -9223372036854775808 9223372036854775807 9223372036854775806 > bounds.expected
 assert_files_equal bounds.expected bounds "shuf overflowed at a signed endpoint"
 "$shuf" -i 1-1000000000000 -n 50 > small
-assert_text_equals "$(sort -u small | wc -l | tr -d ' ')" 50 "large range sample was not distinct"
+[ "$(sort -u small | wc -l)" -eq 50 ] || fail "large range sample was not distinct"
 "$shuf" -e -r --random-source=zero.seed a b c > repeat
 printf 'a\na\na\n' > repeat.expected
 assert_files_equal repeat.expected repeat "shuf -r should default to the input count"

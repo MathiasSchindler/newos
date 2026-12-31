@@ -448,29 +448,32 @@ int bn_multiply(const Bignum *a, const Bignum *b, Bignum *result) {
         return 0;
     }
 
-    result_length = a->length + b->length;
-    if (result_length > BN_MAX_DIGITS + 1U) return -1;
-    if (result_length > BN_MAX_DIGITS) result_length = BN_MAX_DIGITS;
-    memset(out.digits, 0, result_length * sizeof(*out.digits));
-    out.length = result_length;
-
-    for (unsigned int i = 0; i < a->length; ++i) {
-        unsigned long long carry = 0ULL;
-
-        for (unsigned int j = 0; j < b->length; ++j) {
-            unsigned int index = i + j;
-            unsigned long long product = (unsigned long long)a->digits[i] * b->digits[j] + out.digits[index] + carry;
-
-            out.digits[index] = (unsigned int)(product % BN_DIGIT_BASE);
-            carry = product / BN_DIGIT_BASE;
+    result_length = a->length + b->length - 1U;
+    if (result_length > BN_MAX_DIGITS) return -1;
+    unsigned long long carry = 0;
+    for (unsigned int k = 0; k < result_length; ++k) {
+        unsigned int i = k < b->length ? 0 : k + 1U - b->length;
+        unsigned int end = k < a->length ? k + 1U : a->length;
+        unsigned long long sum = carry;
+        carry = 0;
+        /* Sixteen base-10^9 products plus the incoming carry fit in
+           64 bits. Reduce once per batch instead of once per product. */
+        while (i < end) {
+            unsigned int stop = end - i > 16U ? i + 16U : end;
+            do {
+                sum += (unsigned long long)a->digits[i] * b->digits[k - i];
+                ++i;
+            } while (i < stop);
+            carry += sum / BN_DIGIT_BASE;
+            sum %= BN_DIGIT_BASE;
         }
-        if (carry != 0ULL) {
-            unsigned int index = i + b->length;
-            if (index >= BN_MAX_DIGITS) return -1;
-            out.digits[index] = (unsigned int)carry;
-        }
+        out.digits[k] = (unsigned int)sum;
     }
-
+    if (carry) {
+        if (result_length == BN_MAX_DIGITS) return -1;
+        out.digits[result_length++] = (unsigned int)carry;
+    }
+    out.length = result_length;
     out.is_negative = (a->is_negative != b->is_negative);
     bn_normalize(&out);
     bn_copy(result, &out);

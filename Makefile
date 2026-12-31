@@ -184,7 +184,8 @@ COMPILER_IMPL_INCLUDES := \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h
-SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS)
+MEMORY_HEADERS := src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h
+SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS) $(MEMORY_HEADERS)
 IMAGE_SOURCES := $(shell grep -oE '"src/shared/(image/[^"]+|crypto/(sha256|p256))\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 IMAGE_TOOLS := imginfo imgcheck imgmeta c2pa
 PDF_SOURCES := $(shell grep -oE '"src/shared/pdf(_writer)?\.c"' src/compiler/source_manifest.h | tr -d '"')
@@ -900,6 +901,8 @@ $(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_
 $(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/memory.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/memory.lto.o: $(MEMORY_HEADERS)
+$(BUILD_DIR)/time $(MACOS_BUILD_DIR)/.obj/src/platform/macos/freestanding.lto.o: src/platform/common/rusage.h
 $(sort $(BUILD_DIR)/tr $(TARGET_BUILD_DIR)/tr $(INCEPTION_BUILD_DIR)/tr $(MACOS_BUILD_DIR)/.obj/src/tools/tr.lto.o): src/platform/common/tr.h src/arch/aarch64/tr.h
 $(sort $(BUILD_DIR)/objdump $(TARGET_BUILD_DIR)/objdump $(INCEPTION_BUILD_DIR)/objdump $(MACOS_BUILD_DIR)/.obj/src/tools/objdump.lto.o): src/arch/aarch64/disasm.h src/arch/x86_64/disasm.h src/shared/object_util.h
 $(MACOS_BUILD_DIR)/.obj/src/shared/object_util.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/nm.lto.o: src/shared/object_util.h

@@ -19,7 +19,7 @@ assert_files_equal "$WORK_DIR/expected.txt" "$WORK_DIR/out.txt" "awk BEGIN/END, 
 
 printf 'eins\302\240zwei\n' > "$WORK_DIR/unicode_space.txt"
 "${TEST_BIN_DIR}/awk" '{ print NF }' "$WORK_DIR/unicode_space.txt" > "$WORK_DIR/unicode_nf.out"
-assert_file_contains "$WORK_DIR/unicode_nf.out" '^2$' "awk did not split fields on Unicode whitespace"
+assert_line_equals "$WORK_DIR/unicode_nf.out" '2' "awk did not split fields on Unicode whitespace"
 
 cat > "$WORK_DIR/script.awk" <<'INNER'
 FNR == 1 { print FILENAME }
@@ -41,7 +41,7 @@ EOF
 assert_files_equal "$WORK_DIR/script.expected" "$WORK_DIR/script.out" "awk -F/-v/-f or FNR/FILENAME handling regressed"
 
 "${TEST_BIN_DIR}/awk" 'BEGIN { print ARGC }' "$WORK_DIR/left.txt" "$WORK_DIR/right.txt" > "$WORK_DIR/argc.out"
-assert_file_contains "$WORK_DIR/argc.out" '^3$' "awk ARGC did not include awk plus input files"
+assert_line_equals "$WORK_DIR/argc.out" '3' "awk ARGC did not include awk plus input files"
 
 printf 'alpha--beta--gamma' > "$WORK_DIR/records.txt"
 "${TEST_BIN_DIR}/awk" -v RS='--' -v ORS='|' '{ print $0 }' "$WORK_DIR/records.txt" > "$WORK_DIR/records.out"
@@ -53,11 +53,11 @@ awk_bin="$TEST_BIN_DIR/awk"
 "$awk_bin" 'BEGIN { for(i=0;i<2048;++i) printf "%d::%d::1.25|", i%7, -i }' > "$WORK_DIR/numeric.expected"
 assert_files_equal "$WORK_DIR/numeric.expected" "$WORK_DIR/numeric.out" "numeric print lost bytes near a buffer boundary"
 "$awk_bin" 'BEGIN {print "ready"}' "$WORK_DIR/does-not-exist" > "$WORK_DIR/begin.out"
-assert_file_contains "$WORK_DIR/begin.out" '^ready$' "BEGIN alone should not open input files"
+assert_line_equals "$WORK_DIR/begin.out" 'ready' "BEGIN alone should not open input files"
 "$awk_bin" 'BEGIN {} /alpha/ {} END {}' "$WORK_DIR/input.txt" > "$WORK_DIR/empty.out"
 [ ! -s "$WORK_DIR/empty.out" ] || fail "empty actions should not imply print"
 "$awk_bin" '/beta/' "$WORK_DIR/input.txt" > "$WORK_DIR/default.out"
-assert_file_contains "$WORK_DIR/default.out" '^beta two three$' "missing action did not imply print"
+assert_line_equals "$WORK_DIR/default.out" 'beta two three' "missing action did not imply print"
 
 printf 'a b\nc:d:e' > "$WORK_DIR/change.txt"
 "$awk_bin" '{
@@ -68,11 +68,11 @@ printf 'a b\nc:d:e' > "$WORK_DIR/change.txt"
 printf 'a\nb\nc\ne\n2 2 3 c e c:d:e\n' > "$WORK_DIR/change.expected"
 assert_files_equal "$WORK_DIR/change.expected" "$WORK_DIR/change.out" "record fields or END state were lost"
 printf 'end:last\n' | "$awk_bin" -F: '{ FS="," } END { print NF, $1, $NF }' > "$WORK_DIR/end.out"
-assert_file_contains "$WORK_DIR/end.out" '^2 end last$' "END must use the separator in effect when the record was read"
+assert_line_equals "$WORK_DIR/end.out" '2 end last' "END must use the separator in effect when the record was read"
 
 for sep in '.' '|'; do
     printf 'a%sb%s\n' "$sep" "$sep" | "$awk_bin" -F "$sep" '{print NF,$1,$2,$NF}' > "$WORK_DIR/literal.out"
-    assert_file_contains "$WORK_DIR/literal.out" '^3 a b $' "single-character FS must be literal"
+    assert_line_equals "$WORK_DIR/literal.out" '3 a b ' "single-character FS must be literal"
 done
 printf 'abc\nabxxcd\n' | "$awk_bin" -F 'x*' '{print NF,$1,$2}' > "$WORK_DIR/regex.out"
 printf '1 abc \n2 ab cd\n' > "$WORK_DIR/regex.expected"
@@ -84,12 +84,12 @@ printf 'y\nz\n' > "$WORK_DIR/change_regex.expected"
 assert_files_equal "$WORK_DIR/change_regex.expected" "$WORK_DIR/change_regex.out" "FS retained a stale regex"
 
 printf 'one\ntwo\n' | "$awk_bin" 'NR == 1 {NR=20; FNR=10} END {print NR,FNR}' > "$WORK_DIR/counters.out"
-assert_file_contains "$WORK_DIR/counters.out" '^21 11$' "counter assignments did not update subsequent records"
+assert_line_equals "$WORK_DIR/counters.out" '21 11' "counter assignments did not update subsequent records"
 
 printf '%0256d' 0 | tr 0 , > "$WORK_DIR/fields.txt"
 printf 'last\n' >> "$WORK_DIR/fields.txt"
 "$awk_bin" -F, '{print NF,$257,$NF}' "$WORK_DIR/fields.txt" > "$WORK_DIR/fields.out"
-assert_file_contains "$WORK_DIR/fields.out" '^257 last last$' "fields after 256 were inaccessible"
+assert_line_equals "$WORK_DIR/fields.out" '257 last last' "fields after 256 were inaccessible"
 
 printf '%065535d\n%0131073d' 0 0 > "$WORK_DIR/long.txt"
 "$awk_bin" '{print}' "$WORK_DIR/long.txt" > "$WORK_DIR/long.out"
@@ -124,7 +124,7 @@ for invalid in '{print $1,}' 'BEGIN {printf "%d"}' 'BEGIN {printf "%q",1}' 'BEGI
     if "$awk_bin" "$invalid" < /dev/null > /dev/null 2> "$WORK_DIR/error"; then
         fail "awk accepted invalid statement: $invalid"
     fi
-    assert_file_contains "$WORK_DIR/error" '^awk:' "awk failed without a diagnostic"
+    assert_diagnostic "$WORK_DIR/error" awk "awk failed without a diagnostic"
 done
 if "$awk_bin" '{print}' < "$WORK_DIR/long.txt" 1<&0 2> "$WORK_DIR/error"; then
     fail "awk did not signal an output failure"
@@ -143,6 +143,10 @@ printf '005:002:003:000\nvalue=5\nvalue=4\nvalue=3\n' > "$WORK_DIR/loops.expecte
 assert_files_equal "$WORK_DIR/loops.expected" "$WORK_DIR/loops" "loop control, modulo, ternary or concatenation"
 "$awk_bin" 'BEGIN { for (i=0; i<5; ++i) { total+=i; if (i==2) i="3" }; print total, i }' > "$WORK_DIR/step"
 assert_text_equals "$(cat "$WORK_DIR/step")" '7 5' "awk reused a numeric step after reassignment to a string"
+"$awk_bin" 'BEGIN { x=1; for(i=0;i<4;i=i+1) { if(i==2) x="5"; x=x+i }; print x, i, i%3 }' > "$WORK_DIR/update"
+assert_line_equals "$WORK_DIR/update" '10 4 1' "awk self-update lost dynamic string conversion"
+printf 'abc\000invalid' | "$awk_bin" '{print $1}' >/dev/null 2>"$WORK_DIR/error" && fail "awk accepted a NUL in a record"
+assert_diagnostic "$WORK_DIR/error" awk "awk lost its binary-input diagnostic"
 
 printf 'ignore 99\nkeep 4 8\nkeep 3\nstop\nkeep 999\n' | "$awk_bin" '
     $1 == "ignore" {next}
@@ -150,7 +154,7 @@ printf 'ignore 99\nkeep 4 8\nkeep 3\nstop\nkeep 999\n' | "$awk_bin" '
     $1 != "keep" || NF < 2 {next}
     {for (i=2; i<=NF; i++) sum += $i; ++count}
     END {printf "%d %.2f %d\n",sum,sum/count,NR}' > "$WORK_DIR/aggregate"
-assert_file_contains "$WORK_DIR/aggregate" '^15 7\.50 4$' "dynamic fields, arithmetic or next/exit"
+assert_line_equals "$WORK_DIR/aggregate" '15 7.50 4' "dynamic fields, arithmetic or next/exit"
 assert_text_equals "$("$awk_bin" 'BEGIN {print 1+2*3, (1+2)*3, int(-7/2), 0 && 1/0, 1?42:1/0}')" \
     '7 9 -3 0 42' "awk precedence or short-circuit evaluation"
 assert_text_equals "$("$awk_bin" 'BEGIN {s="caf\303\251"; print s, length(s)}')" \
@@ -163,9 +167,9 @@ assert_text_equals "$(printf '%%d:%%s test\n' | "$awk_bin" '{printf $1, ($2 ~ /t
 rc=0
 "$awk_bin" 'BEGIN {exit 7} END {print "done"}' "$WORK_DIR/does-not-exist" > "$WORK_DIR/exit" || rc=$?
 assert_text_equals "$rc" 7 "awk explicit exit status"
-assert_file_contains "$WORK_DIR/exit" '^done$' "exit skipped END"
+assert_line_equals "$WORK_DIR/exit" 'done' "exit skipped END"
 for invalid in 'BEGIN {break}' 'BEGIN {continue}' 'END {next}' 'BEGIN {print 1/0}' \
     'BEGIN {for(i=0;i<2;++i print i}' 'BEGIN {printf "%d", -9223372036854775809}'; do
     if "$awk_bin" "$invalid" </dev/null >/dev/null 2> "$WORK_DIR/error"; then fail "awk accepted $invalid"; fi
-    assert_file_contains "$WORK_DIR/error" '^awk:' "awk missing control flow or numeric diagnostic"
+    assert_diagnostic "$WORK_DIR/error" awk "awk missing control flow or numeric diagnostic"
 done

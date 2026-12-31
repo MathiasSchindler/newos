@@ -16,7 +16,7 @@ static inline int grep_zero_byte(unsigned long long v) {
 static inline size_t platform_grep_skip(const char *data, size_t n, unsigned char a, unsigned char b) {
     const unsigned char *p = (const unsigned char *)data;
 #if defined(NEWOS_GREP_NEON)
-    if (n >= 16U) return aarch64_grep_skip(p, n, a, b);
+    if (n >= 16U) return aarch64_skip_pair(p, n, a, b);
     size_t i = 0;
 #else
     size_t i = 0;

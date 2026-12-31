@@ -20,7 +20,7 @@ the platform backend exposes them.
 ## OPTIONS
 
 - `-v`, `--verbose` - include CPU utilization, page faults, context switches,
-  and CPU migrations after the standard `real`, `user`, and `sys` lines.
+  CPU migrations and peak resident memory after the `real`, `user`, and `sys` lines.
 - `-h`, `--help` - show usage.
 
 ## CURRENT CAPABILITIES
@@ -51,10 +51,13 @@ major_faults COUNT
 voluntary_context_switches COUNT
 involuntary_context_switches COUNT
 migrations COUNT
+peak_rss_kb KIB
 ```
 
 `cpu` is computed from child user plus system CPU time divided by elapsed wall
-time, so multicore workloads can exceed 100%.
+time, so multicore workloads can exceed 100%. `peak_rss_kb` is the child's
+peak resident set in KiB. The macOS backend converts the byte count from
+`wait4`; Linux already supplies KiB.
 
 ## LIMITATIONS
 

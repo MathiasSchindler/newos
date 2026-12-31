@@ -15,7 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
-#include <sys/resource.h>
+#include "../common/rusage.h"
 #include <sys/socket.h>
 #include <sys/sockio.h>
 #include <sys/stat.h>
@@ -2435,10 +2435,6 @@ int platform_trace_syscalls(char *const argv[], PlatformSyscallTraceCallback cal
     return trace_result;
 }
 
-static unsigned long long macos_timeval_to_ns(const struct timeval *value) {
-    return ((unsigned long long)value->tv_sec * 1000000000ULL) + ((unsigned long long)value->tv_usec * 1000ULL);
-}
-
 int platform_wait_process_usage(int pid, int *exit_status_out, PlatformProcessUsage *usage_out) {
     int status = 0;
     struct rusage usage;
@@ -2450,10 +2446,7 @@ int platform_wait_process_usage(int pid, int *exit_status_out, PlatformProcessUs
         return -1;
     }
     *exit_status_out = decode_wait_status(status);
-    if (usage_out != 0) {
-        usage_out->user_time_ns = macos_timeval_to_ns(&usage.ru_utime);
-        usage_out->system_time_ns = macos_timeval_to_ns(&usage.ru_stime);
-    }
+    if (usage_out != 0) usage_from_rusage(usage_out, &usage);
     return 0;
 }
 

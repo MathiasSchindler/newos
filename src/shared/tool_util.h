@@ -349,6 +349,7 @@ typedef struct {
     int ignore_case;
     int line_start;
     unsigned int split, shift, retained;
+    unsigned char required_first;
 } ToolRegexPattern;
 
 /* The pattern bytes must remain unchanged for the lifetime of the prepared search. */

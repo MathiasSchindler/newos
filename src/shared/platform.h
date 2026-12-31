@@ -143,6 +143,7 @@ typedef struct {
     unsigned long long voluntary_context_switches;
     unsigned long long involuntary_context_switches;
     unsigned long long migrations;
+    unsigned long long peak_rss_kb;
 } PlatformProcessUsage;
 
 typedef struct {

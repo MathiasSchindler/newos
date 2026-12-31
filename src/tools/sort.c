@@ -146,12 +146,22 @@ static int digit(char ch) {
     return ch >= '0' && ch <= '9';
 }
 
-static SortKey extract_key(const SortLine *line, const SortField *field, const SortOptions *options) {
+typedef struct {
+    unsigned long long number;
+    size_t pos;
+} FieldCursor;
+
+static SortKey extract_key(const SortLine *line, const SortField *field, const SortOptions *options,
+                           FieldCursor *cursor) {
     size_t start = 0U, end = line->length;
     const char *text = line->text;
     if (field) {
-        unsigned long long number = 1ULL;
-        size_t pos = 0U;
+        unsigned long long number = cursor->number;
+        size_t pos = cursor->pos;
+        if (number > field->start) {
+            number = 1;
+            pos = 0;
+        }
         start = end;
         for (;;) {
             if (!options->separator) {
@@ -164,6 +174,8 @@ static SortKey extract_key(const SortLine *line, const SortField *field, const S
                 while (pos < end && !blank(text[pos])) ++pos;
             }
             if (pos == end || number == field->end) {
+                cursor->number = number + 1U;
+                cursor->pos = pos + (pos < end);
                 end = pos;
                 break;
             }
@@ -347,10 +359,11 @@ static int prepare_line(SortLine *line, const SortOptions *options, RtArena *are
     }
     line->keys = keys ? keys : rt_arena_alloc_array(arena, options->key_count, sizeof(SortKey));
     if (!line->keys) return -1;
+    FieldCursor cursor = {1, 0};
+    const SortField *fields = (const SortField *)options->fields.data;
     for (size_t i = 0; i < options->key_count; ++i) {
-        const SortField *field = tool_array_get_const(&options->fields, i);
         SortKey *key = &line->keys[i];
-        *key = extract_key(line, field, options);
+        *key = extract_key(line, fields ? fields + i : 0, options, &cursor);
         if (options->mode == SORT_NUMERIC || options->mode == SORT_HUMAN) {
             if (prepare_number(key, options->mode == SORT_HUMAN, arena) != 0) return -1;
         } else if (options->mode == SORT_MONTH) {
@@ -625,16 +638,22 @@ static void merge_order(SortLine **order, SortLine **scratch, size_t middle, siz
     if (left < middle) memcpy(order + out, scratch + left, (middle - left) * sizeof(*order));
 }
 
-/* For short decimal keys the rank and all significant digits fit in the
-   prefix. Stable byte passes preserve ties even for reverse ordering. */
+/* Count the next varying byte during scatter, while the prefix is hot.
+   Stable byte passes preserve ties even for reverse ordering. */
 static void radix_sort(SortLine **order, SortLine **scratch, size_t n,
                        unsigned long long varying, int reverse) {
+    if (!varying) return;
     SortLine **src = order, **dst = scratch;
     unsigned int mask = reverse ? 255U : 0U;
-    for (unsigned int shift = 0; varying; shift += 8, varying >>= 8) {
-        if (!(varying & 255U)) continue;
-        size_t bins[256] = {0};
-        for (size_t i = 0; i < n; ++i) ++bins[(unsigned char)(src[i]->prefix >> shift) ^ mask];
+    size_t counts[2][256] = {{0}};
+    unsigned int shift = 0, pass = 0;
+    while (!(varying & 255U)) { shift += 8; varying >>= 8; }
+    for (size_t i = 0; i < n; ++i) ++counts[0][(unsigned char)(src[i]->prefix >> shift) ^ mask];
+    while (varying) {
+        size_t *bins = counts[pass], *next = counts[pass ^ 1U];
+        unsigned int next_shift = shift;
+        do { next_shift += 8; varying >>= 8; } while (varying && !(varying & 255U));
+        if (varying) memset(next, 0, sizeof(counts[0]));
         size_t sum = 0;
         for (size_t i = 0; i < 256; ++i) {
             size_t length = bins[i];
@@ -642,9 +661,13 @@ static void radix_sort(SortLine **order, SortLine **scratch, size_t n,
             sum += length;
         }
         for (size_t i = 0; i < n; ++i) {
-            unsigned key = (unsigned char)(src[i]->prefix >> shift) ^ mask;
+            unsigned long long prefix = src[i]->prefix;
+            unsigned key = (unsigned char)(prefix >> shift) ^ mask;
             dst[bins[key]++] = src[i];
+            if (varying) ++next[(unsigned char)(prefix >> next_shift) ^ mask];
         }
+        pass ^= 1U;
+        shift = next_shift;
         SortLine **swap = src;
         src = dst;
         dst = swap;
@@ -685,7 +708,7 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     SortLine *lines = (SortLine *)collection->lines.data + start;
     SortKey *keys = 0;
     int ascending = 1, descending = 1;
-    int radix = options->mode == SORT_NUMERIC && length >= 1024U;
+    int radix = length >= 1024U && (options->mode == SORT_NUMERIC || options->mode == SORT_TEXT);
     unsigned long long varying = 0;
 
     if (options->key_count) {
@@ -697,15 +720,15 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
         SortLine *line = &lines[i];
         line->text = (const char *)collection->storage.data + line->offset;
         if (prepare_line(line, options, arena, keys) != 0) return -1;
-        if (radix) {
+        if (radix && options->mode == SORT_NUMERIC) {
             for (size_t k = 0; k < options->key_count; ++k) {
                 if (keys[k].length > 7U) {
                     radix = 0;
                     break;
                 }
             }
-            varying |= line->prefix ^ lines[0].prefix;
         }
+        if (radix) varying |= line->prefix ^ lines[0].prefix;
         if (keys) keys += options->key_count;
         order[i] = line;
         if (i && (ascending || descending)) {
@@ -717,7 +740,42 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     /* Reversing a run containing ties would destroy stable ordering. */
     if (descending) {
         for (size_t i = 0; i < length; ++i) order[i] = lines + length - 1U - i;
-    } else if (radix) {
+    } else if (radix && options->mode == SORT_TEXT) {
+        /* Prefix order is final except within ties, where the remaining
+           bytes, lengths and secondary keys still decide the order. */
+        SortLine **scratch = order + collection->lines.count;
+        unsigned long long original = lines[0].prefix;
+        size_t offset = 0;
+        if (!varying && !options->key_count) {
+            /* Plain records may share a long path or other fixed header.
+               Find a prefix common to the whole chunk, not just a sample. */
+            offset = lines[0].length;
+            for (size_t i = 1; i < length && offset; ++i) {
+                if (lines[i].length < offset) offset = lines[i].length;
+                size_t j = 0;
+                while (offset - j >= 8U &&
+                       tool_read_u64_be((const unsigned char *)lines[0].text + j) ==
+                       tool_read_u64_be((const unsigned char *)lines[i].text + j)) j += 8U;
+                offset = j;
+            }
+            if (offset) {
+                for (size_t i = 0; i < length; ++i) {
+                    lines[i].prefix = text_prefix(lines[i].text + offset, lines[i].length - offset);
+                    varying |= lines[i].prefix ^ lines[0].prefix;
+                }
+            }
+        }
+        radix_sort(order, scratch, length, varying, options->reverse);
+        for (size_t first = 0; first < length;) {
+            size_t end = first + 1U;
+            while (end < length && order[end]->prefix == order[first]->prefix) ++end;
+            if (end - first > 1U) sort_chunk(order + first, scratch, end - first, options);
+            first = end;
+        }
+        if (offset) {
+            for (size_t i = 0; i < length; ++i) lines[i].prefix = original;
+        }
+    } else if (radix && options->mode == SORT_NUMERIC) {
         /* Stable passes from the last field to the first leave the primary
            prefix in place for cross-worker merges and unique comparisons. */
         for (size_t k = options->key_count; k > 0; --k) {
@@ -872,7 +930,8 @@ static int seen_number(SortCollection *collection, const SortOptions *options, c
     const char *text = line->text;
     size_t length = line->length;
     if (options->fields.count) {
-        SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options);
+        FieldCursor cursor = {1, 0};
+        SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options, &cursor);
         text = key.text;
         length = key.length;
     }

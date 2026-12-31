@@ -20,8 +20,11 @@ conversion, and simple control flow.
 
 Each top-level statement is compiled and executed before reading the next.
 Loops reuse compiled expressions, but evaluate numeric literals under the
-current `ibase` on each iteration. Small integer operations promote to
-arbitrary precision when needed.
+current `ibase` on each iteration. Simple binary expressions can use bound
+variables and cached literals directly when their values fit inline.
+Small integer operations promote to arbitrary precision when needed.
+Large products accumulate up to sixteen base-10^9 digit products at a time
+before carrying into the next decimal position.
 
 Input is line-oriented. Separate expressions with newlines or semicolons; each
 non-assignment result is written on its own line. In stdin mode, `#`, `//`,

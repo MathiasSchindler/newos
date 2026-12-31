@@ -14,7 +14,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/resource.h>
+#include "../common/rusage.h"
 #include <time.h>
 #include <unistd.h>
 
@@ -280,13 +280,7 @@ int platform_get_current_process_usage(PlatformProcessUsage *usage_out) {
     if (getrusage(RUSAGE_SELF, &usage) != 0) {
         return -1;
     }
-    usage_out->user_time_ns = ((unsigned long long)usage.ru_utime.tv_sec * 1000000000ULL) + ((unsigned long long)usage.ru_utime.tv_usec * 1000ULL);
-    usage_out->system_time_ns = ((unsigned long long)usage.ru_stime.tv_sec * 1000000000ULL) + ((unsigned long long)usage.ru_stime.tv_usec * 1000ULL);
-    usage_out->minor_faults = usage.ru_minflt < 0 ? 0ULL : (unsigned long long)usage.ru_minflt;
-    usage_out->major_faults = usage.ru_majflt < 0 ? 0ULL : (unsigned long long)usage.ru_majflt;
-    usage_out->voluntary_context_switches = usage.ru_nvcsw < 0 ? 0ULL : (unsigned long long)usage.ru_nvcsw;
-    usage_out->involuntary_context_switches = usage.ru_nivcsw < 0 ? 0ULL : (unsigned long long)usage.ru_nivcsw;
-    usage_out->migrations = 0ULL;
+    usage_from_rusage(usage_out, &usage);
     return 0;
 }
 

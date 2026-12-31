@@ -14,18 +14,18 @@ assert_files_equal "$WORK_DIR/expected.txt" "$WORK_DIR/out.txt" "column -t did n
 
 printf '界 a\nxx bb\n' > "$WORK_DIR/unicode.txt"
 "${TEST_BIN_DIR}/column" -t "$WORK_DIR/unicode.txt" > "$WORK_DIR/unicode.out"
-assert_file_contains "$WORK_DIR/unicode.out" '^界  a$' "column did not align wide Unicode cells correctly"
-assert_file_contains "$WORK_DIR/unicode.out" '^xx  bb$' "column did not preserve aligned output for ASCII rows"
+printf '界  a\nxx  bb\n' > "$WORK_DIR/unicode.expected"
+assert_files_equal "$WORK_DIR/unicode.expected" "$WORK_DIR/unicode.out" "column did not align wide Unicode cells correctly"
 
 printf '· a\nxx b\n' > "$WORK_DIR/ambiguous.txt"
 NEWOS_AMBIGUOUS_WIDTH=2 "${TEST_BIN_DIR}/column" -t "$WORK_DIR/ambiguous.txt" > "$WORK_DIR/ambiguous.out"
-assert_file_contains "$WORK_DIR/ambiguous.out" '^·  a$' "column did not honor wide East Asian Ambiguous characters"
-assert_file_contains "$WORK_DIR/ambiguous.out" '^xx  b$' "column wide ambiguous mode misaligned ASCII cells"
+printf '·  a\nxx  b\n' > "$WORK_DIR/ambiguous.expected"
+assert_files_equal "$WORK_DIR/ambiguous.expected" "$WORK_DIR/ambiguous.out" "column did not honor wide East Asian Ambiguous characters"
 
 printf 'é a\nxx bb\n' > "$WORK_DIR/combining.txt"
 "${TEST_BIN_DIR}/column" -t "$WORK_DIR/combining.txt" > "$WORK_DIR/combining.out"
-assert_file_contains "$WORK_DIR/combining.out" '^é   a$' "column counted a combining mark as visible width"
-assert_file_contains "$WORK_DIR/combining.out" '^xx  bb$' "column did not preserve ASCII alignment with combining input"
+printf 'é   a\nxx  bb\n' > "$WORK_DIR/combining.expected"
+assert_files_equal "$WORK_DIR/combining.expected" "$WORK_DIR/combining.out" "column counted a combining mark as visible width"
 
 printf '\033[31mred\033[0m a\nplain bb\n' > "$WORK_DIR/ansi.txt"
 "${TEST_BIN_DIR}/column" -t "$WORK_DIR/ansi.txt" > "$WORK_DIR/ansi.out"

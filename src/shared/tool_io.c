@@ -150,17 +150,20 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
         long start = reader->chunk_pos;
         reader->chunk_pos += (long)rt_find_byte(reader->chunk + start, (size_t)(reader->chunk_len - start),
                                                 (unsigned char)reader->delimiter);
-        if (tool_byte_buffer_append(record, reader->chunk + start, (size_t)(reader->chunk_pos - start))) return -1;
+        size_t span = (size_t)(reader->chunk_pos - start);
+        if (record->capacity - record->size <= span && tool_byte_buffer_reserve_extra(record, span + 1U)) return -1;
+        if (span) memcpy(record->data + record->size, reader->chunk + start, span);
+        record->size += span;
         if (reader->chunk_pos < reader->chunk_len) {
             ++reader->chunk_pos;
-            if (tool_byte_buffer_terminate(record) != 0) return -1;
+            record->data[record->size] = 0;
             *has_record_out = 1;
             return 0;
         }
     }
 
     if (record->size != 0U) {
-        if (tool_byte_buffer_terminate(record) != 0) return -1;
+        record->data[record->size] = 0;
         *has_record_out = 1;
     }
     return 0;
@@ -186,17 +189,21 @@ int tool_record_reader_next(ToolRecordReader *reader, char *record, size_t recor
             }
         }
 
-        while (reader->chunk_pos < reader->chunk_len) {
-            char ch = reader->chunk[reader->chunk_pos++];
-            if (ch == reader->delimiter) {
-                record[length] = '\0';
-                *has_record_out = 1;
-                return 0;
-            }
-            if (length + 1U >= record_size) {
-                return -1;
-            }
-            record[length++] = ch;
+        size_t available = (size_t)(reader->chunk_len - reader->chunk_pos);
+        const char *start = reader->chunk + reader->chunk_pos;
+        size_t span = rt_find_byte(start, available, (unsigned char)reader->delimiter);
+        if (span >= record_size - length) {
+            reader->chunk_pos += (long)(record_size - length);
+            return -1;
+        }
+        if (span) memcpy(record + length, start, span);
+        reader->chunk_pos += (long)span;
+        length += span;
+        if (span < available) {
+            ++reader->chunk_pos;
+            record[length] = '\0';
+            *has_record_out = 1;
+            return 0;
         }
     }
 

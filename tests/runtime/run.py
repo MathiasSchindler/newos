@@ -44,7 +44,7 @@ def validate(batch):
         raise ValueError("native and libc cases or input sizes differ")
     # POSIX currently has no native worker backend. Never report serial
     # fallback as a four-worker measurement.
-    serial = {k: v for k, v in native.items() if k[0] not in ("pool.four", "pool.sized")}
+    serial = {k: v for k, v in native.items() if not k[0].startswith(("pool.four", "pool.sized"))}
     if shapes["hosted"] not in (native, serial):
         raise ValueError("native and hosted workloads differ")
     return shapes

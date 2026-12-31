@@ -3,6 +3,12 @@
 
 #include <stdint.h>
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(NEWOS_MEMORY_DISABLE_NEON)
+#include "../../arch/aarch64/memory.h"
+#define RT_VECTOR_MEMORY 1
+#endif
+
 #define NEWOS_RUNTIME_ALLOC_LOCK_NONE 0
 #define NEWOS_RUNTIME_ALLOC_LOCK_ATOMIC 1
 #define NEWOS_RUNTIME_ALLOC_LOCK_PTHREAD 2
@@ -223,6 +229,14 @@ static void *rt_copy_forward(void *dst, const void *src, size_t count) {
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
+#if defined(RT_VECTOR_MEMORY)
+    while (count >= 64U) {
+        aarch64_copy64(out, in);
+        out += 64U;
+        in += 64U;
+        count -= 64U;
+    }
+#endif
     while (count >= 4U * sizeof(RtWord)) {
         volatile RtWord *to = (volatile RtWord *)out;
         const volatile RtWord *from = (const volatile RtWord *)in;
@@ -256,6 +270,12 @@ void *memcpy(void *dst, const void *src, size_t count) {
 int memcmp(const void *left, const void *right, size_t count) {
     const unsigned char *left_bytes = (const unsigned char *)left;
     const unsigned char *right_bytes = (const unsigned char *)right;
+#if defined(RT_VECTOR_MEMORY)
+    if (count >= 16U) {
+        if (*left_bytes != *right_bytes) return (int)*left_bytes - (int)*right_bytes;
+        return aarch64_compare_bytes(left_bytes, right_bytes, count);
+    }
+#endif
     size_t index = 0;
     while (count - index >= sizeof(RtWord) &&
            *(const RtWord *)(left_bytes + index) == *(const RtWord *)(right_bytes + index))
@@ -270,6 +290,9 @@ int memcmp(const void *left, const void *right, size_t count) {
 
 size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
     const unsigned char *p = data;
+#if defined(RT_VECTOR_MEMORY)
+    if (length >= 16U) return aarch64_skip_pair(p, length, byte, byte);
+#endif
     const size_t ones = (size_t)-1 / 255U;
     size_t i = 0;
     while (length - i >= sizeof(RtWord)) {

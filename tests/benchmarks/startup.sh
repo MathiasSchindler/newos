@@ -42,16 +42,20 @@ measure() {
             return (a[int((n+1)/2)]+a[int((n+2)/2)])/2
         }
         /^real [0-9]+\.[0-9]+$/ { elapsed[r++]=$2*1000000 }
+        /^user [0-9]+\.[0-9]+$/ { user[u++]=$2*1000000 }
+        /^sys [0-9]+\.[0-9]+$/ { system_time[s++]=$2*1000000 }
+        /^peak_rss_kb [0-9]+$/ { rss[k++]=$2+0 }
         /^minor_faults [0-9]+$/ { faults[f++]=$2+0 }
         /^major_faults [0-9]+$/ { major[m++]=$2+0 }
         END {
-            if (r!=runs+1 || f!=r || m!=r) { print "missing timing records for " label > "/dev/stderr"; exit 1 }
-            print label ",first,1," elapsed[0] "," faults[0] "," major[0]
-            print label ",warm," runs "," median(elapsed,runs) "," median(faults,runs) "," median(major,runs)
+            if (r!=runs+1 || f!=r || m!=r || u!=r || s!=r || k!=r) { print "missing timing records for " label > "/dev/stderr"; exit 1 }
+            for (i=0; i<r; ++i) cpu[i]=user[i]+system_time[i]
+            print label ",first,1," elapsed[0] "," faults[0] "," major[0] "," cpu[0] "," rss[0]
+            print label ",warm," runs "," median(elapsed,runs) "," median(faults,runs) "," median(major,runs) "," median(cpu,runs) "," median(rss,runs)
         }' "$log"
 }
 
-echo 'command,phase,samples,median_us,median_minor_faults,median_major_faults'
+echo 'command,phase,samples,median_us,median_minor_faults,median_major_faults,median_cpu_us,median_peak_rss_kb'
 if [ "$#" -eq 1 ]; then
     measure fresh "$1"
     exit 0

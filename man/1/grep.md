@@ -87,6 +87,9 @@ disjoint groups. Before-context storage grows as lines are encountered.
   For literal searches without line numbers, inversion or context, the
   scanner can skip complete lines that lack a possible match start. It
   still checks for NUL and retains partial lines across input buffers.
+  For non-inverted `-c` and `-q` with nonempty case-sensitive literals of
+  at most 256 bytes, the scanner needs only a bounded overlap, even for
+  very long records. Multiple matches on one line still count only once.
 - Patterns are limited to 64 KiB, including the normalized form of a BRE.
   Nesting is limited to 64 groups. Each regex search has a bounded work
   budget and at most 192 active backtracking frames. Repetition of individual

@@ -1248,12 +1248,37 @@ static BcExpression bc_expression(BcParser *parser) {
     return expr;
 }
 
+static const BcValue *bc_cached_operand(const BcOp *op, int base) {
+    if (op->type == BC_TOKEN_IDENT && op->binding) return &op->binding->value;
+    if (op->type == BC_TOKEN_NUMBER && op->number.base == base) return &op->number.cached;
+    return 0;
+}
+
 static BcValue bc_evaluate(BcParser *parser, BcExpression expr) {
     BcEnv *env = parser->env;
     BcOp *code = (BcOp *)env->code.data;
     BcValue stack[BC_MAX_PARSE_DEPTH];
     size_t depth = 0;
     if (env->temporaries.blocks) rt_arena_reset(&env->temporaries);
+    /* Two already-bound operands have no side effects. A settings assignment
+       never gets a binding, and changing ibase invalidates cached literals. */
+    size_t count = expr.end - expr.begin;
+    if (!parser->error && (count == 3 || count == 4)) {
+        BcOp *ops = code + expr.begin;
+        if (ops[2].arity == 2 && ops[2].type != BC_CALL &&
+            (count == 3 || (ops[3].type == BC_TOKEN_ASSIGN && ops[3].binding))) {
+            const BcValue *x = bc_cached_operand(ops, env->ibase_setting);
+            const BcValue *y = bc_cached_operand(ops + 1, env->ibase_setting);
+            if (x && y && x->length <= 1U && y->length <= 1U) {
+                BcValue result = bc_binary(parser, ops[2].type, *x, *y);
+                if (count == 4 && !parser->error) {
+                    if (result.length <= 1U) ops[3].binding->value = result;
+                    else bc_store_var(parser, ops[3].name, result);
+                }
+                return result;
+            }
+        }
+    }
     for (size_t i = expr.begin; i < expr.end && !parser->error; ++i) {
         BcOp *op = code + i;
         if (op->arity > depth || (depth == BC_MAX_PARSE_DEPTH && !op->arity))

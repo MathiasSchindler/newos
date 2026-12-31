@@ -185,6 +185,20 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* (10^n - 1)^2 has a known carry pattern across several batches. */
+    memset(long_text, '9', 300);
+    long_text[300] = 0;
+    if (bn_from_string(&a, long_text) || bn_multiply(&a, &a, &a) ||
+        bn_to_string(&a, buffer, sizeof(buffer))) return 1;
+    long_text[299] = '8';
+    memset(long_text + 300, '0', 299);
+    long_text[599] = '1';
+    long_text[600] = 0;
+    if (strcmp(buffer, long_text)) {
+        rt_write_line(2, "FAIL: bn_multiply in-place carry propagation");
+        return 1;
+    }
+
     bn_from_string(&a, "100");
     bn_from_string(&b, "10");
     bn_divide(&a, &b, &result, &remainder);

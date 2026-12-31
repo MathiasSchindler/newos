@@ -23,11 +23,11 @@ assert_files_equal "$WORK_DIR/tac.expected" "$WORK_DIR/tac.out" "tac did not rev
 
 printf 'stressed\n' > "$WORK_DIR/rev.txt"
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/rev.txt" > "$WORK_DIR/rev.out"
-assert_file_contains "$WORK_DIR/rev.out" '^desserts$' "rev did not reverse the characters in the line"
+assert_line_equals "$WORK_DIR/rev.out" 'desserts' "rev did not reverse the characters in the line"
 
 printf 'äö🙂\n' > "$WORK_DIR/unicode_rev.txt"
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/unicode_rev.txt" > "$WORK_DIR/unicode_rev.out"
-assert_file_contains "$WORK_DIR/unicode_rev.out" '^🙂öä$' "rev did not preserve UTF-8 characters while reversing"
+assert_line_equals "$WORK_DIR/unicode_rev.out" '🙂öä' "rev did not preserve UTF-8 characters while reversing"
 
 printf 'AéB\nA👍🏽B\nA🇩🇪B\nA👩‍💻B\n' > "$WORK_DIR/grapheme_rev.txt"
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/grapheme_rev.txt" > "$WORK_DIR/grapheme_rev.out"
@@ -49,9 +49,10 @@ printf 'ab\0cd\0' > "$WORK_DIR/nul_rev.txt"
 printf 'ba\0dc\0' > "$WORK_DIR/nul_rev.expected"
 assert_files_equal "$WORK_DIR/nul_rev.expected" "$WORK_DIR/nul_rev.out" "rev -0 did not reverse NUL-delimited records"
 
-awk 'BEGIN { for (i = 0; i < 5000; ++i) printf "a"; printf "Z\n"; }' > "$WORK_DIR/long_rev.txt"
+printf '%05000dZ\n' 0 > "$WORK_DIR/long_rev.txt"
+printf 'Z%05000d\n' 0 > "$WORK_DIR/long_rev.expected"
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/long_rev.txt" > "$WORK_DIR/long_rev.out"
-assert_file_contains "$WORK_DIR/long_rev.out" '^Zaaaaaaaaaa' "rev did not handle records longer than the old 4096-byte buffer"
+assert_files_equal "$WORK_DIR/long_rev.expected" "$WORK_DIR/long_rev.out" "rev did not handle records longer than the old 4096-byte buffer"
 
 rev="$TEST_BIN_DIR/rev"
 printf 'A\033]0;title\033\\B\nC\033]8;;url\007D\n\nlast' | "$rev" > "$WORK_DIR/control.out"
@@ -70,5 +71,5 @@ if "$rev" < "$WORK_DIR/long_rev.txt" 1<&0 2> "$WORK_DIR/write.err"; then fail "r
 assert_file_contains "$WORK_DIR/write.err" 'write error' "rev misreported write failure"
 
 printf 'red::green::blue' | "${TEST_BIN_DIR}/tac" -s '::' > "$WORK_DIR/tac_sep.out"
-tac_sep_out=$(tr -d '\r\n' < "$WORK_DIR/tac_sep.out")
-assert_text_equals "$tac_sep_out" 'blue::green::red' "tac -s did not reverse custom-delimited records"
+printf 'blue::green::red' > "$WORK_DIR/tac_sep.expected"
+assert_files_equal "$WORK_DIR/tac_sep.expected" "$WORK_DIR/tac_sep.out" "tac -s did not reverse custom-delimited records"

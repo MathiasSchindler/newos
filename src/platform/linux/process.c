@@ -1409,6 +1409,7 @@ int platform_wait_process_usage(int pid, int *exit_status_out, PlatformProcessUs
         usage_out->voluntary_context_switches = usage.ru_nvcsw < 0 ? 0ULL : (unsigned long long)usage.ru_nvcsw;
         usage_out->involuntary_context_switches = usage.ru_nivcsw < 0 ? 0ULL : (unsigned long long)usage.ru_nivcsw;
         usage_out->migrations = 0ULL;
+        usage_out->peak_rss_kb = usage.ru_maxrss > 0 ? (unsigned long long)usage.ru_maxrss : 0;
     }
     return 0;
 }

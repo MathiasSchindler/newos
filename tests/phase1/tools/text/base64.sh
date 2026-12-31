@@ -57,7 +57,7 @@ expect_failure() {
     if "$tool" "$@" > "$WORK_DIR/out" 2> "$WORK_DIR/err"; then
         fail "base64 $* unexpectedly succeeded"
     fi
-    assert_file_contains "$WORK_DIR/err" '^base64:' "base64 $* failed without a diagnostic"
+    assert_diagnostic "$WORK_DIR/err" base64 "base64 $* failed without a diagnostic"
 }
 
 for invalid in 'Zg=' 'Zg===' 'Z=g=' 'Zg=A' 'Zg==Zm9v' 'Zm8=Zg==' '-_8=' 'A==='; do

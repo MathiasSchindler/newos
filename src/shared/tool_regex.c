@@ -1068,8 +1068,11 @@ static int tool_regex_describe(ToolRegexPattern *prepared, const char *pattern, 
     prepared->literal = 0;
     prepared->simple_dot = kind == REGEX_SIMPLE_DOT;
     prepared->ignore_case = ignore_case;
-    prepared->line_start = *pattern == '^' && !tool_contains_char("*+?{", pattern[1]) &&
-                           !tool_contains_char(pattern, '|');
+    int mandatory = !tool_contains_char("*+?{", pattern[1]) && !tool_contains_char(pattern, '|');
+    prepared->line_start = *pattern == '^' && mandatory;
+    /* Only skip to an unambiguous, mandatory ASCII atom. */
+    prepared->required_first = mandatory && (unsigned char)*pattern < 128U &&
+        !tool_contains_char("\\[](){}^$.*+?|", *pattern) ? (unsigned char)*pattern : 0;
     return 0;
 }
 
@@ -1102,6 +1105,10 @@ static int tool_regex_match_prepared(const ToolRegexPattern *prepared,
         ToolRegexCaptures captures;
         const char *end_ptr = 0;
 
+        if (!ignore_case && prepared->required_first && text[pos] != (char)prepared->required_first) {
+            pos += platform_string_span(text + pos, (size_t)-1, prepared->required_first);
+            if (!text[pos]) break;
+        }
         tool_regex_clear_captures(&captures);
         captures.work_remaining = &work_remaining;
         if (tool_regex_match_expression(pattern, 0U, pattern_end, text + pos, text, ignore_case, &captures, 0, &end_ptr)) {

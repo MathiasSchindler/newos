@@ -30,13 +30,13 @@ assert_file_contains "$WORK_DIR/recursive.out" 'b.txt:hello nested' "grep -ir mi
 
 printf 'Äpfel\nÖl\n' > "$WORK_DIR/unicode.txt"
 "${TEST_BIN_DIR}/grep" -i -F 'äpfel' "$WORK_DIR/unicode.txt" > "$WORK_DIR/unicode_fixed.out"
-assert_file_contains "$WORK_DIR/unicode_fixed.out" '^Äpfel$' "grep -i -F did not match Unicode text"
+assert_line_equals "$WORK_DIR/unicode_fixed.out" 'Äpfel' "grep -i -F did not match Unicode text"
 "${TEST_BIN_DIR}/grep" -iw 'öl' "$WORK_DIR/unicode.txt" > "$WORK_DIR/unicode_word.out"
-assert_file_contains "$WORK_DIR/unicode_word.out" '^Öl$' "grep -iw did not match a Unicode whole word"
+assert_line_equals "$WORK_DIR/unicode_word.out" 'Öl' "grep -iw did not match a Unicode whole word"
 
 printf 'مرحبا،عالم\ncafé noir\ncan\047t stop\n' > "$WORK_DIR/unicode_boundaries.txt"
 "${TEST_BIN_DIR}/grep" -w 'مرحبا' "$WORK_DIR/unicode_boundaries.txt" > "$WORK_DIR/arabic_word.out"
-assert_file_contains "$WORK_DIR/arabic_word.out" '^مرحبا،عالم$' "grep -w did not recognize Unicode punctuation as a word boundary"
+assert_line_equals "$WORK_DIR/arabic_word.out" 'مرحبا،عالم' "grep -w did not recognize Unicode punctuation as a word boundary"
 if "${TEST_BIN_DIR}/grep" -w 'cafe' "$WORK_DIR/unicode_boundaries.txt" > /dev/null; then
     fail "grep -w split a base letter from its combining mark"
 fi
@@ -61,14 +61,14 @@ assert_files_equal "$WORK_DIR/manifest.expected" "$WORK_DIR/manifest.out" "grep 
 
 printf 'abc123\nplain\n' > "$WORK_DIR/posix-ere.txt"
 "${TEST_BIN_DIR}/grep" -E '^[[:alpha:]]+[[:digit:]]+$' "$WORK_DIR/posix-ere.txt" > "$WORK_DIR/posix-ere.out"
-assert_file_contains "$WORK_DIR/posix-ere.out" '^abc123$' "grep -E did not support POSIX named classes"
+assert_line_equals "$WORK_DIR/posix-ere.out" 'abc123' "grep -E did not support POSIX named classes"
 if "${TEST_BIN_DIR}/grep" '^abc(123)$' "$WORK_DIR/posix-ere.txt" > "$WORK_DIR/bre-literal.out"; then
     fail "basic grep treated unescaped parentheses as a capture group"
 fi
 "${TEST_BIN_DIR}/grep" '^abc\(123\)$' "$WORK_DIR/posix-ere.txt" > "$WORK_DIR/bre-group.out"
-assert_file_contains "$WORK_DIR/bre-group.out" '^abc123$' "basic grep did not support escaped capture groups"
+assert_line_equals "$WORK_DIR/bre-group.out" 'abc123' "basic grep did not support escaped capture groups"
 
-awk 'BEGIN { for (i = 0; i < 7000; ++i) printf "A"; printf "MARKER\n"; }' > "$WORK_DIR/long.txt"
+printf '%07000dMARKER\n' 0 > "$WORK_DIR/long.txt"
 "${TEST_BIN_DIR}/grep" 'MARKER' "$WORK_DIR/long.txt" > "$WORK_DIR/long.out"
 assert_files_equal "$WORK_DIR/long.txt" "$WORK_DIR/long.out" "grep failed to return the complete long matching line"
 
@@ -96,7 +96,16 @@ printf '%0131072dTAIL\nTAIL\n' 0 > "$WORK_DIR/oversize.expected"
 "$grep_bin" TAIL "$WORK_DIR/oversize.txt" > "$WORK_DIR/oversize.out"
 assert_files_equal "$WORK_DIR/oversize.expected" "$WORK_DIR/oversize.out" "grep lost text across multiple input buffers"
 "$grep_bin" -Fnoc TAIL "$WORK_DIR/oversize.txt" > "$WORK_DIR/long-count.out"
-assert_file_contains "$WORK_DIR/long-count.out" '^2$' "grep -c missed long or unterminated lines"
+assert_line_equals "$WORK_DIR/long-count.out" '2' "grep -c missed long or unterminated lines"
+printf '%065534dneedle needle\nother\nneedle%0131072dneedle\nneedle' 0 0 |
+    "$grep_bin" -Fc -e needle -e other > "$WORK_DIR/split-count"
+assert_line_equals "$WORK_DIR/split-count" 4 "grep -Fc double counted or dropped a split record"
+status=0
+printf 'needle\nneedle\000bad\n' | "$grep_bin" -Fc needle > /dev/null 2> "$WORK_DIR/error" || status=$?
+assert_text_equals "$status" 2 "grep -Fc ignored NUL after a match"
+printf 'beta\nxxalpha23\nab\nb\n' | "$grep_bin" -Eo 'alpha[0-9]+|beta|a?b$' > "$WORK_DIR/optional"
+printf 'beta\nalpha23\nab\nb\n' > "$WORK_DIR/optional.expected"
+assert_files_equal "$WORK_DIR/optional.expected" "$WORK_DIR/optional" "grep skipped an alternative or optional start"
 "$grep_bin" -Eo '^.*TAIL$' "$WORK_DIR/oversize.txt" > "$WORK_DIR/long-fragments.out"
 assert_files_equal "$WORK_DIR/oversize.expected" "$WORK_DIR/long-fragments.out" "grep -o truncated a long match"
 
@@ -128,7 +137,7 @@ printf 'baac\n' | "$grep_bin" -o 'a*' > "$WORK_DIR/zero.out"
 printf 'aa\n' > "$WORK_DIR/zero.expected"
 assert_files_equal "$WORK_DIR/zero.expected" "$WORK_DIR/zero.out" "grep -o lost a nonempty match after an empty match"
 printf 'abc\n' | "$grep_bin" -l abc > "$WORK_DIR/stdin.out"
-assert_file_contains "$WORK_DIR/stdin.out" '^(standard input)$' "grep -l did not label stdin"
+assert_line_equals "$WORK_DIR/stdin.out" '(standard input)' "grep -l did not label stdin"
 
 printf '1\n2\n3\n4\nhit\n6\nhit\n8\n9\n10\n11\nhit\n' | "$grep_bin" -nC1 hit > "$WORK_DIR/context.out"
 printf '4-4\n5:hit\n6-6\n7:hit\n8-8\n--\n11-11\n12:hit\n' > "$WORK_DIR/context.expected"
@@ -146,8 +155,7 @@ for workers in 1 4; do
     NEWOS_GREP_WORKERS=$workers "$grep_bin" -c alpha "$WORK_DIR/input.txt" "$WORK_DIR/missing" \
         > "$WORK_DIR/partial.out" 2> "$WORK_DIR/partial.err" || status=$?
     assert_text_equals "$status" 2 "grep must distinguish file errors from no matches"
-    assert_file_contains "$WORK_DIR/partial.err" 'cannot open' "grep did not diagnose an open error"
-    if grep -q 'read error' "$WORK_DIR/partial.err"; then fail "grep also reported a spurious read error"; fi
+    assert_line_equals "$WORK_DIR/partial.err" "grep: cannot open $WORK_DIR/missing" "grep should report only the open error"
 done
 "$grep_bin" -q alpha "$WORK_DIR/input.txt" "$WORK_DIR/missing" 2> "$WORK_DIR/quiet.err"
 [ ! -s "$WORK_DIR/quiet.err" ] || fail "grep -q opened a later file after finding a match"
@@ -158,19 +166,19 @@ for invalid in '[' '(' 'a{3,2}' '[z-a]' '[[:bad:]]'; do
     status=0
     "$grep_bin" -E "$invalid" < /dev/null 2> "$WORK_DIR/regex.err" || status=$?
     assert_text_equals "$status" 2 "grep should reject invalid regex before reading input"
-    assert_file_contains "$WORK_DIR/regex.err" 'invalid regular expression' "missing grep regex diagnostic"
+    assert_line_equals "$WORK_DIR/regex.err" "grep: invalid regular expression: $invalid" "missing grep regex diagnostic"
 done
 status=0
 "$grep_bin" alpha < "$WORK_DIR/input.txt" 1<&0 2> "$WORK_DIR/write.err" || status=$?
 assert_text_equals "$status" 2 "grep should return 2 on output failure"
-assert_file_contains "$WORK_DIR/write.err" 'write error' "grep mislabeled an output failure"
+assert_line_equals "$WORK_DIR/write.err" 'grep: write error' "grep mislabeled an output failure"
 
 printf 'abc\nabcd\n' | "$grep_bin" -Eo '(a(b|bc)|ab)d' > "$WORK_DIR/nested.out"
 printf 'abcd\n' > "$WORK_DIR/nested.expected"
 assert_files_equal "$WORK_DIR/nested.expected" "$WORK_DIR/nested.out" "grep lost the enclosing expression after a nested group"
 printf 'foo foo\nmiss\n' | "$grep_bin" -Fn -e 'foo
 other' > "$WORK_DIR/newline.out"
-assert_file_contains "$WORK_DIR/newline.out" '^1:foo foo$' "grep did not separate newline-delimited patterns"
+assert_line_equals "$WORK_DIR/newline.out" '1:foo foo' "grep did not separate newline-delimited patterns"
 
 mkdir "$WORK_DIR/many"
 i=0
@@ -179,4 +187,4 @@ while [ "$i" -lt 70 ]; do
     i=$((i + 1))
 done
 "$grep_bin" -rl match "$WORK_DIR/many" > "$WORK_DIR/many.out"
-assert_text_equals "$(wc -l < "$WORK_DIR/many.out" | tr -d ' ')" 70 "recursive grep lost entries while growing its directory list"
+[ "$(wc -l < "$WORK_DIR/many.out")" -eq 70 ] || fail "recursive grep lost entries while growing its directory list"

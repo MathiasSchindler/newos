@@ -1731,10 +1731,7 @@ int platform_wait_any_process(int *exit_status_out) {
 }
 
 int platform_wait_process_usage(int pid, int *exit_status_out, PlatformProcessUsage *usage_out) {
-    if (usage_out != 0) {
-        usage_out->user_time_ns = 0ULL;
-        usage_out->system_time_ns = 0ULL;
-    }
+    if (usage_out != 0) rt_memset(usage_out, 0, sizeof(*usage_out));
     return platform_wait_process(pid, exit_status_out);
 }
 

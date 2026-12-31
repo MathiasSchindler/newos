@@ -129,7 +129,7 @@ static int split_fields(AwkState *s) {
             more = pos < line.length;
             if (more) pos += advance;
         } else if (fs.length == 1U) {
-            while (pos < line.length && line.data[pos] != fs.data[0]) ++pos;
+            pos += rt_find_byte(line.data + pos, line.length - pos, (unsigned char)fs.data[0]);
             end = pos;
             more = pos < line.length;
             if (more) ++pos;
@@ -240,11 +240,18 @@ static double calculate(AwkState *s, int op, double x, double y) {
 
 static AwkValue evaluate(AwkState *s, const AwkExpression *e);
 
+static int arithmetic_op(int op) {
+    return op == '+' || op == '-' || op == '*' || op == '/' || op == '%';
+}
+
 static AwkValue operand(AwkState *s, const AwkExpression *e) {
     if (e->op == CONSTANT) return number(e->number);
     if (e->op == VARIABLE) return e->variable->value;
     if (e->op == NR) return number((double)s->nr);
     if (e->op == FNR) return number((double)s->fnr);
+    if (arithmetic_op(e->op) && e->left->op == VARIABLE && e->right->op == CONSTANT &&
+        e->left->variable->value.kind == NUMBER)
+        return number(calculate(s, e->op, e->left->variable->value.number, e->right->number));
     return evaluate(s, e);
 }
 
@@ -460,6 +467,7 @@ static int print(AwkState *s, const AwkExpression *e) {
                 t = s->nf ? s->last_field : s->record;
                 break;
             case LITERAL: t = e->literal; break;
+            case VARIABLE: t = as_text(e->variable->value, numeric_text); break;
             case NF:
                 if (s->pending_fields && split_fields(s)) return -1;
                 t = (AwkText){numeric_text, rt_unsigned_to_string(s->nf, numeric_text, sizeof(digits))};
@@ -510,13 +518,23 @@ static void update(AwkState *s, const AwkExpression *e) {
             v->number += op == PRE_INC || op == POST_INC ? 1 : -1;
             return;
         }
-    } else if (op >= ADD_ASSIGN && op <= MOD_ASSIGN && e->left->op == VARIABLE) {
+    } else if ((op == '=' || (op >= ADD_ASSIGN && op <= MOD_ASSIGN)) && e->left->op == VARIABLE) {
         AwkValue *v = &e->left->variable->value;
         const AwkExpression *rhs = e->right;
+        int arithmetic;
+        if (op == '=') {
+            arithmetic = rhs->op;
+            if (!arithmetic_op(arithmetic) || rhs->left->op != VARIABLE ||
+                rhs->left->variable != e->left->variable) {
+                evaluate(s, e);
+                return;
+            }
+            rhs = rhs->right;
+        } else arithmetic = "+-*/%"[op - ADD_ASSIGN];
         if (v->kind == NUMBER && (rhs->op == CONSTANT ||
             (rhs->op == VARIABLE && rhs->variable->value.kind == NUMBER))) {
             double y = rhs->op == CONSTANT ? rhs->number : rhs->variable->value.number;
-            double result = calculate(s, "+-*/%"[op - ADD_ASSIGN], v->number, y);
+            double result = calculate(s, arithmetic, v->number, y);
             if (!s->error) v->number = result;
             return;
         }
@@ -594,8 +612,9 @@ static int copy_records(int fd, AwkState *s) {
     long n;
     char last = '\n';
     while ((n = platform_read(fd, data, sizeof(data))) > 0) {
-        for (long i = 0; i < n; ++i) {
-            if (!data[i]) { tool_write_error("awk", "NUL byte in input: ", s->filename); return -1; }
+        if (rt_find_byte(data, (size_t)n, 0) < (size_t)n) {
+            tool_write_error("awk", "NUL byte in input: ", s->filename);
+            return -1;
         }
         if (tool_output_buffer_write(&s->output, data, (size_t)n)) goto error;
         last = data[n - 1];
@@ -625,13 +644,16 @@ int awk_stream(int fd, const AwkProgram *program, AwkState *s) {
         if (bytes < 0) { tool_write_error("awk", "read error on ", s->filename); return -1; }
         if (!bytes) return input->size ? emit_record(program, s, data, input->size) : 0;
         size_t start = 0, end = input->size + (size_t)bytes;
+        size_t valid = input->size + rt_find_byte(data + input->size, (size_t)bytes, 0);
         for (size_t i = input->size; i < end;) {
             size_t size = s->rs.size ? s->rs.size : 1U;
             char last = s->rs.size ? (char)s->rs.data[size - 1U] : '\n';
             while (i < end) {
-                char ch = data[i++];
-                if (!ch) { tool_write_error("awk", "NUL byte in input: ", s->filename); return -1; }
-                if (ch != last || i - start < size ||
+                i += rt_find_byte(data + i, valid - i, (unsigned char)last);
+                if (i == end) break;
+                if (i == valid) { tool_write_error("awk", "NUL byte in input: ", s->filename); return -1; }
+                ++i;
+                if (i - start < size ||
                     (size > 1U && memcmp(data + i - size, s->rs.data, size - 1U))) continue;
                 if (emit_record(program, s, data + start, i - start - size)) return -1;
                 if (s->exiting) return 0;

@@ -120,6 +120,11 @@ static int regex_cases(void) {
           start == 6 && end == 9);
     CHECK(!tool_regex_prepare(&pattern, "^foo|bar"));
     CHECK(tool_regex_search_prepared(&pattern, "xxbar", 0, &start, &end) == 1 && start == 2);
+    CHECK(!tool_regex_prepare(&pattern, "a{0,2}b"));
+    CHECK(tool_regex_search_prepared(&pattern, "xxb", 1, &start, &end) == 1 && start == 2);
+    CHECK(!tool_regex_prepare(&pattern, "hit[0-9]+"));
+    CHECK(tool_regex_search_prepared(&pattern, "hit1 \xc3\xa9hit23", 4, &start, &end) == 1 &&
+          start == 7 && end == 12);
     for (size_t n = 80; n <= 81920; n *= 32) {
         repeat("a", n);
         CHECK(!tool_regex_prepare(&pattern, "TAIL"));
@@ -275,6 +280,15 @@ static int io_cases(void) {
         input = platform_open_read(path);
         CHECK(!platform_remove_file(path) && input >= 0 && !error);
         RUN("record.stride", stride, length, read_records, (length + stride - 1) / stride);
+        if (stride == block + 1U) {
+            ToolRecordReader fixed;
+            int present;
+            CHECK(!platform_seek(input, 0, PLATFORM_SEEK_SET));
+            tool_record_reader_init(&fixed, input, '\n');
+            CHECK(!tool_record_reader_next(&fixed, key, block + 1U, &present) && present);
+            CHECK(!memcmp(key, text, block) && !key[block]);
+            CHECK(tool_record_reader_next(&fixed, key, block, &present) == -1);
+        }
         CHECK(!platform_close(input));
     }
     sink = platform_open_write_mode("/dev/null", 0600, 0);
@@ -323,6 +337,34 @@ static Result dispatch_sized(size_t n) {
     return dispatch_grain(n, rt_parallel_grain(n, n * 256));
 }
 
+/* Hold the same 64 live objects per batch in both allocation modes. */
+static int allocate_range(size_t first, size_t end, unsigned int worker, void *use_arena) {
+    RtArena *local = use_arena ? rt_task_pool_worker_arena(&pool, worker) : 0;
+    if (use_arena && !local) return -1;
+    for (size_t i = first; i < end; ++i) {
+        unsigned char *slots[64];
+        if (local) rt_arena_reset(local);
+        for (size_t j = 0; j < COUNT(slots); ++j) {
+            slots[j] = local ? rt_arena_alloc(local, 64) : rt_malloc(64);
+            if (!slots[j]) return -1;
+            slots[j][0] = (unsigned char)j;
+        }
+        for (size_t j = 0; j < COUNT(slots); ++j) {
+            if (slots[j][0] != j) return -1;
+            if (!local) rt_free(slots[j]);
+        }
+    }
+    return 0;
+}
+
+static Result shared_heap(size_t n) {
+    return !rt_parallel_for(&pool, n / 64, 1, allocate_range, 0);
+}
+
+static Result worker_arena(size_t n) {
+    return !rt_parallel_for(&pool, n / 64, 1, allocate_range, &pool);
+}
+
 static int worker_cases(void) {
     CHECK(rt_parallel_grain(1024, 1024) == 1024);
     CHECK(rt_parallel_grain(2, 1048576) == 1);
@@ -334,6 +376,8 @@ static int worker_cases(void) {
             RUN(workers == 1 ? "pool.serial" : "pool.four", n, n * 256, dispatch, n * 256);
             if (workers == 4) RUN("pool.sized", n, n * 256, dispatch_sized, n * 256);
         }
+        RUN(workers == 1 ? "pool.serial.heap" : "pool.four.heap", 32768, 0, shared_heap, 1);
+        RUN(workers == 1 ? "pool.serial.arena" : "pool.four.arena", 32768, 0, worker_arena, 1);
         rt_task_pool_destroy(&pool);
     }
     return 0;

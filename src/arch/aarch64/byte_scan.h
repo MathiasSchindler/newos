@@ -10,4 +10,29 @@ static inline size_t aarch64_first_hit(uint8x16_t hit) {
     return bits ? (size_t)__builtin_ctzll(bits) / 4U : 16U;
 }
 
+static inline uint8x16_t aarch64_byte_hits(const unsigned char *p, unsigned char a, unsigned char b) {
+    uint8x16_t v = vld1q_u8(p);
+    return vorrq_u8(vceqq_u8(v, vdupq_n_u8(a)), vceqq_u8(v, vdupq_n_u8(b)));
+}
+
+/* At least one complete vector is available. */
+static inline size_t aarch64_skip_pair(const unsigned char *p, size_t n, unsigned char a, unsigned char b) {
+    size_t i = aarch64_first_hit(aarch64_byte_hits(p, a, b));
+    if (i != 16U) return i;
+    while (n - i >= 64U) {
+        uint8x16_t lo = vorrq_u8(aarch64_byte_hits(p + i, a, b), aarch64_byte_hits(p + i + 16, a, b));
+        uint8x16_t hi = vorrq_u8(aarch64_byte_hits(p + i + 32, a, b), aarch64_byte_hits(p + i + 48, a, b));
+        if (vmaxvq_u8(vorrq_u8(lo, hi))) break;
+        i += 64U;
+    }
+    while (n - i >= 16U) {
+        size_t first = aarch64_first_hit(aarch64_byte_hits(p + i, a, b));
+        if (first != 16U) return i + first;
+        i += 16U;
+    }
+    /* The overlap has already been checked; no load crosses the end. */
+    if (i < n) return n - 16U + aarch64_first_hit(aarch64_byte_hits(p + n - 16U, a, b));
+    return i;
+}
+
 #endif

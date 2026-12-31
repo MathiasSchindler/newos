@@ -128,8 +128,11 @@ then removes it. Repeat the target for independent first-execution samples.
 Only the child launch through wait is timed, not compilation or linking.
 This tests first execution of a new image, not a flushed system disk cache.
 
-Both use the project `time -v` and report microseconds and minor/major faults.
-The macOS backend currently reports zero for unavailable fault counters.
+Both use the project `time -v` and report wall microseconds, minor/major
+faults, child CPU microseconds (user plus system) and peak RSS in KiB.
+Each warm column is a separate median. Child CPU does not account for all
+system-side work or time waiting to enter a newly loaded image. When timing
+an older tree, set `STARTUP_TIME` to a current timer with the RSS counter.
 `NEWOS_TEST_BUILD_DIR` selects the existing binary tree, and `STARTUP_TIME`
 overrides its timer. The fresh probe is built using the current project's
 build settings, not the selected timer tree's settings.

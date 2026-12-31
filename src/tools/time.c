@@ -101,6 +101,7 @@ int main(int argc, char **argv) {
         write_usage_uint_line("voluntary_context_switches", usage.voluntary_context_switches);
         write_usage_uint_line("involuntary_context_switches", usage.involuntary_context_switches);
         write_usage_uint_line("migrations", usage.migrations);
+        write_usage_uint_line("peak_rss_kb", usage.peak_rss_kb);
     }
 
     return status;

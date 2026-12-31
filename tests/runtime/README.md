@@ -46,7 +46,7 @@ unselected timed batches, not all fixture setup or safety checks. Filtering
 changes allocator and cache history. Compare runs with **identical filters**.
 `pool.four` and `pool.sized` require platform worker support. Unsupported
 worker rows are omitted, not substituted with serial results. With native
-workers and a serial hosted backend the matrix is 340 native, 334 hosted
+workers and a serial hosted backend the matrix is 344 native, 336 hosted
 and 264 libc cases.
 
 ## Measurement protocol
@@ -109,6 +109,7 @@ inputs. `size` means bytes unless noted.
 | `record.stride` | Rewind and read 256 KiB via the growable reader, checking record lengths and termination. Stride includes newline. Stride 1 means empty records; 262,145 means one unterminated record. |
 | `write`, `line` | Send 64 KiB in chunks of `size` to `/dev/null`, or emit `size` copies of a 13-byte line. Buffered versions include the final flush. The libc direct reference uses `write`. |
 | `pool.serial`, `pool.four`, `pool.sized` | Reuse an initialized pool to sum `size` 256-byte blocks, including dispatch, joining and reducing the subtotals. Compare `pool.sized` (byte-aware grain) with `pool.four` (explicit grain 1) on the same four-worker pool. Width is not a guarantee all workers ran. |
+| `pool.serial.heap`, `pool.four.heap`, `pool.serial.arena`, `pool.four.arena` | Allocate and check `size` 64-byte objects in batches of 64. Compare individual frees on the shared heap with resets in the worker's private arena. Each timing covers 32,768 objects, not one allocation. The arena alternative requires a shared lifetime within each batch. |
 
 When extending the suite, give the case a stable name and size, specify the
 logical byte count (zero when not meaningful), provide an independent

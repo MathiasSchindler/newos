@@ -90,9 +90,12 @@ These primitives should be:
 - small enough to remain acceptable in tiny binaries
 - deterministic and independent of libc
 
-The current implementations copy and compare machine words where alignment and
-remaining length permit, then finish with byte tails. They retain conservative
-byte paths and are compiled with the freestanding anti-recursion policy. Changes
+The portable implementations copy and compare machine words where alignment
+and remaining length permit, then finish with byte tails. Little-endian
+AArch64 can use NEON for forward copies, comparisons and bounded byte searches.
+Loads stay within the supplied spans, including the overlapping tail vector.
+`NEWOS_MEMORY_DISABLE_NEON` selects the portable path for comparison.
+The implementations use the freestanding anti-recursion policy. Changes
 must still be checked on hosted, Linux freestanding, and macOS project-linked
 builds because compiler loop recognition can otherwise turn a primitive back
 into a call to itself.
