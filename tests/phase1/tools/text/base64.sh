@@ -71,6 +71,8 @@ expect_failure -d "$WORK_DIR/invalid"
     cat "$WORK_DIR/encoded"
 } > "$WORK_DIR/invalid"
 expect_failure --strict -d "$WORK_DIR/invalid"
+printf '%075d!\n' 0 | expect_failure -d
+printf '%076d\n' 0 | expect_failure --strict -d
 
 printf 'f' > "$WORK_DIR/expected"
 printf ' Z\th=\r=\n' | "$tool" -d > "$WORK_DIR/out"

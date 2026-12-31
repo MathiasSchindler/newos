@@ -106,11 +106,14 @@ keys. A final line without a newline is included and terminated on output.
   This is not a process memory limit: allocation rounding, worker arenas
   and a single oversized record can require more memory. Larger inputs
   spill to temporary files, keeping the final run in memory for the merge.
-- Large numeric runs with one key and at most seven significant digits
-  can use stable radix sorting. Longer keys retain exact decimal comparison.
-- With a single numeric key, `-nu` can discard repeated short integer keys
-  during input. A bounded table preserves the first record and falls back
-  to stable sorting and deduplication for complex keys or crowded tables.
+- Large numeric runs can use stable radix sorting when each prepared key
+  fits in seven digits. Secondary keys are sorted before primary keys;
+  adjacent identical field specifications are redundant. Longer keys retain
+  exact decimal comparison.
+- With a single numeric key, `-nu` can discard repeated integer prefixes
+  of magnitude below one billion during input. A bounded table preserves
+  the first record and falls back to stable sorting and deduplication for
+  nonzero fractional parts, larger magnitudes or crowded tables.
 - `--normalize` copies ASCII spans directly and reorders combining marks
   within their Unicode sequences; mixed keys need not be decoded in full
   into an intermediate code-point array.

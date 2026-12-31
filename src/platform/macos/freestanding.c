@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
+#include <sys/event.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
@@ -2489,6 +2490,52 @@ int platform_poll_process_exit(int pid, int *finished_out, int *exit_status_out)
     return 0;
 }
 
+/* Register before polling so an exit between waitpid and the wait cannot
+   be lost. If the child already exited or no queue is available, poll. */
+static int wait_child_until(int pid, unsigned long long duration, int *status) {
+    unsigned long long start = platform_get_monotonic_time_ns();
+    int queue = duration ? (int)darwin_syscall0(DARWIN_SYS_KQUEUE) : -1;
+    unsigned int delay = 1;
+    int result = -1;
+    if (queue >= 0) {
+        struct kevent event;
+        EV_SET(&event, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, 0);
+        if (darwin_syscall6(DARWIN_SYS_KEVENT, queue, (long)&event, 1, 0, 0, 0) < 0) {
+            platform_close(queue);
+            queue = -1;
+        }
+    }
+    for (;;) {
+        int finished;
+        if (platform_poll_process_exit(pid, &finished, status)) break;
+        if (finished) {
+            result = 0;
+            break;
+        }
+        unsigned long long elapsed = (platform_get_monotonic_time_ns() - start) / 1000000ULL;
+        if (elapsed >= duration) {
+            result = 1;
+            break;
+        }
+        unsigned long long left = duration - elapsed;
+        if (queue >= 0) {
+            struct kevent event;
+            struct timespec wait = {(time_t)(left / 1000ULL), (long)(left % 1000ULL) * 1000000L};
+            long n = darwin_syscall6(DARWIN_SYS_KEVENT, queue, 0, 0, (long)&event, 1, (long)&wait);
+            if (n > 0) {
+                if (!(event.flags & EV_ERROR)) result = platform_wait_process(pid, status);
+                break;
+            }
+            if (n < 0 && n != -EINTR) break;
+        } else {
+            if (platform_sleep_milliseconds(left < delay ? left : delay)) break;
+            if (delay < 32U) delay *= 2U;
+        }
+    }
+    if (queue >= 0) platform_close(queue);
+    return result;
+}
+
 int platform_wait_process_timeout(
     int pid,
     unsigned long long timeout_milliseconds,
@@ -2497,54 +2544,19 @@ int platform_wait_process_timeout(
     int preserve_status,
     int *exit_status_out
 ) {
-    unsigned long long elapsed = 0;
-    unsigned long long after_signal = 0;
-    int timed_out = 0;
-
-    if (exit_status_out == 0) {
-        return -1;
+    if (!exit_status_out) return -1;
+    int result = wait_child_until(pid, timeout_milliseconds, exit_status_out);
+    if (result <= 0) return result;
+    (void)platform_send_signal(pid, signal_number);
+    if (kill_after_milliseconds) {
+        result = wait_child_until(pid, kill_after_milliseconds, exit_status_out);
+        if (result < 0) return -1;
+        if (result) (void)platform_send_signal(pid, SIGKILL);
     }
-
-    for (;;) {
-        int finished = 0;
-        int status = 0;
-
-        if (platform_poll_process_exit(pid, &finished, &status) != 0) {
-            return -1;
-        }
-        if (finished) {
-            if (timed_out) {
-                if (!preserve_status) {
-                    *exit_status_out = 124;
-                } else if (status == 0 && signal_number > 0 && signal_number < 128) {
-                    *exit_status_out = 128 + signal_number;
-                } else {
-                    *exit_status_out = status;
-                }
-            } else {
-                *exit_status_out = status;
-            }
-            return 0;
-        }
-
-        if (!timed_out && elapsed >= timeout_milliseconds) {
-            (void)platform_send_signal(pid, signal_number);
-            timed_out = 1;
-            after_signal = 0;
-        } else if (timed_out && kill_after_milliseconds > 0 && after_signal >= kill_after_milliseconds) {
-            (void)platform_send_signal(pid, SIGKILL);
-            kill_after_milliseconds = 0;
-        }
-
-        if (platform_sleep_milliseconds(50ULL) != 0) {
-            return -1;
-        }
-        if (!timed_out) {
-            elapsed += 50ULL;
-        } else {
-            after_signal += 50ULL;
-        }
-    }
+    if (result && platform_wait_process(pid, exit_status_out)) return -1;
+    if (!preserve_status) *exit_status_out = 124;
+    else if (!*exit_status_out && signal_number > 0 && signal_number < 128) *exit_status_out = 128 + signal_number;
+    return 0;
 }
 
 int platform_list_processes(PlatformProcessEntry *entries_out, size_t entry_capacity, size_t *count_out) {

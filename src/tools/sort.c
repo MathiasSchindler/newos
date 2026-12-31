@@ -78,7 +78,7 @@ typedef struct {
     SortLine **order;
     size_t capacity;
     size_t row_cost, byte_cost;
-    unsigned long long *seen;
+    unsigned int *seen;
     RtTaskPool pool;
     unsigned int workers;
     int initialized;
@@ -127,6 +127,11 @@ static int parse_key_spec(const char *text, SortOptions *options) {
         if (parse_field(&text, &field.end) != 0 || field.end < field.start) return -1;
     }
     if (*text) return -1;
+    /* All fields share the same modifiers; a repeated comparison cannot break a tie. */
+    if (options->fields.count) {
+        const SortField *last = tool_array_get_const(&options->fields, options->fields.count - 1U);
+        if (field.start == last->start && field.end == last->end) return 0;
+    }
     SortField *slot = tool_array_append(&options->fields);
     if (!slot) return memory_error();
     *slot = field;
@@ -188,6 +193,11 @@ static unsigned int suffix_scale(char ch) {
 static int prepare_number(SortKey *key, int human, RtArena *arena) {
     const char *text = key->text;
     size_t length = key->length;
+    if (!human && length && digit(text[0]) && (length == 1U || blank(text[1]))) {
+        key->length = text[0] != '0';
+        key->rank = key->length ? 2 : 0;
+        return 0;
+    }
     int negative = length && text[0] == '-';
     size_t i = negative || (length && text[0] == '+');
     while (i < length && text[i] == '0') ++i;
@@ -206,7 +216,6 @@ static int prepare_number(SortKey *key, int human, RtArena *arena) {
     key->length = whole;
     if (!whole && !fraction) return 0;
     if (fraction || scale) {
-        if (!arena) return 1;
         /* 1024^6 fits in 19 decimal digits; digit * factor + carry fits in 64 bits. */
         size_t padding = scale ? 19U : 0U;
         if (whole + fraction > (size_t)-1 - padding) return -1;
@@ -277,10 +286,10 @@ static int prepare_text(SortKey *key, const SortOptions *options, RtArena *arena
 /* Fold the first bytes into an order-preserving prefix. Compare the full
    keys on a collision, including zero-padded strings of different lengths. */
 static unsigned long long text_prefix(const char *text, size_t length) {
+    if (length >= 8U) return tool_read_u64_be((const unsigned char *)text);
     unsigned long long prefix = 0ULL;
-    size_t n = length < 8U ? length : 8U;
-    for (size_t i = 0; i < n; ++i) prefix = (prefix << 8U) | (unsigned char)text[i];
-    return n ? prefix << ((8U - n) * 8U) : 0ULL;
+    for (size_t i = 0; i < length; ++i) prefix = (prefix << 8U) | (unsigned char)text[i];
+    return length ? prefix << ((8U - length) * 8U) : 0ULL;
 }
 
 static unsigned long long key_prefix(const SortKey *key, SortMode mode) {
@@ -353,9 +362,8 @@ static int prepare_line(SortLine *line, const SortOptions *options, RtArena *are
         }
     }
     line->prefix = key_prefix(line->keys, options->mode);
-    /* Version strings often share the entire first prefix. Use the otherwise
-       unused rank for the next seven bytes, keeping it nonnegative. */
-    if (options->mode == SORT_VERSION && line->keys[0].length > 8U) {
+    /* Cache another seven bytes in the unused, nonnegative text rank. */
+    if ((options->mode == SORT_VERSION || options->mode == SORT_TEXT) && line->keys[0].length > 8U) {
         line->keys[0].rank = (long long)(text_prefix(line->keys[0].text + 8U, line->keys[0].length - 8U) >> 8U);
     }
     return 0;
@@ -382,7 +390,16 @@ static int compare_lines(const SortLine *a, const SortLine *b, const SortOptions
     for (size_t i = 0; i < options->key_count; ++i) {
         const SortKey *left = &a->keys[i], *right = &b->keys[i];
         if (left->rank != right->rank) return left->rank < right->rank ? -1 : 1;
-        int result = compare_bytes(left->text, left->length, right->text, right->length);
+        size_t skip = 0;
+        if (!i && options->mode == SORT_NUMERIC && left->length <= 7U && right->length <= 7U) continue;
+        if (!i && (options->mode == SORT_TEXT || options->mode == SORT_VERSION)) {
+            if (left->length <= 15U || right->length <= 15U) {
+                if (left->length != right->length) return left->length < right->length ? -1 : 1;
+                continue;
+            }
+            skip = 15U;
+        }
+        int result = compare_bytes(left->text + skip, left->length - skip, right->text + skip, right->length - skip);
         if (result) return left->rank < 0 ? -result : result;
     }
     return 0;
@@ -668,7 +685,7 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     SortLine *lines = (SortLine *)collection->lines.data + start;
     SortKey *keys = 0;
     int ascending = 1, descending = 1;
-    int radix = options->mode == SORT_NUMERIC && options->key_count == 1 && length >= 1024U;
+    int radix = options->mode == SORT_NUMERIC && length >= 1024U;
     unsigned long long varying = 0;
 
     if (options->key_count) {
@@ -681,7 +698,12 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
         line->text = (const char *)collection->storage.data + line->offset;
         if (prepare_line(line, options, arena, keys) != 0) return -1;
         if (radix) {
-            if (keys->length > 7U) radix = 0;
+            for (size_t k = 0; k < options->key_count; ++k) {
+                if (keys[k].length > 7U) {
+                    radix = 0;
+                    break;
+                }
+            }
             varying |= line->prefix ^ lines[0].prefix;
         }
         if (keys) keys += options->key_count;
@@ -696,7 +718,18 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
     if (descending) {
         for (size_t i = 0; i < length; ++i) order[i] = lines + length - 1U - i;
     } else if (radix) {
-        radix_sort(order, order + collection->lines.count, length, varying, options->reverse);
+        /* Stable passes from the last field to the first leave the primary
+           prefix in place for cross-worker merges and unique comparisons. */
+        for (size_t k = options->key_count; k > 0; --k) {
+            if (options->key_count > 1) {
+                varying = 0;
+                for (size_t i = 0; i < length; ++i) {
+                    lines[i].prefix = key_prefix(&lines[i].keys[k - 1U], SORT_NUMERIC);
+                    varying |= lines[i].prefix ^ lines[0].prefix;
+                }
+            }
+            radix_sort(order, order + collection->lines.count, length, varying, options->reverse);
+        }
     } else {
         sort_chunk(order, order + collection->lines.count, length, options);
     }
@@ -833,24 +866,41 @@ static int store_line(SortCollection *collection, const SortLine *line) {
     return 0;
 }
 
-/* A short integer's rank and every digit fit in the prefix; the prefix
-   is never zero. Stop filtering on complex keys or a crowded probe chain.
-   The normal stable -u merge still keeps the earliest representative. */
+/* Only discard exact integer duplicates here. Bias the signed value so
+   zero remains an empty slot. Other keys use the normal stable -u merge. */
 static int seen_number(SortCollection *collection, const SortOptions *options, const SortLine *line) {
-    SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options);
-    if (!prepare_number(&key, 0, 0) && key.length <= 7U) {
-        unsigned long long value = key_prefix(&key, SORT_NUMERIC);
-        unsigned long long hash = (value ^ (value >> 32U)) * 0x9e3779b97f4a7c15ULL;
-        size_t slot = (size_t)(hash >> 32U) % SORT_SEEN_SLOTS;
-        for (size_t n = 0; n < 16U; ++n) {
-            unsigned long long *entry = &collection->seen[(slot + n) % SORT_SEEN_SLOTS];
-            if (*entry == value) return 1;
-            if (!*entry) {
-                *entry = value;
-                return 0;
-            }
+    const char *text = line->text;
+    size_t length = line->length;
+    if (options->fields.count) {
+        SortKey key = extract_key(line, tool_array_get_const(&options->fields, 0), options);
+        text = key.text;
+        length = key.length;
+    }
+    size_t i = 0;
+    while (i < length && blank(text[i])) ++i;
+    int negative = i < length && text[i] == '-';
+    if (negative || (i < length && text[i] == '+')) ++i;
+    unsigned int magnitude = 0;
+    while (i < length && digit(text[i])) {
+        if (magnitude >= 100000000U) goto disable;
+        magnitude = magnitude * 10U + (unsigned int)(text[i++] - '0');
+    }
+    if (i < length && text[i] == '.') {
+        ++i;
+        while (i < length && text[i] == '0') ++i;
+        if (i < length && digit(text[i])) goto disable;
+    }
+    unsigned int value = negative ? 1000000000U - magnitude : 1000000000U + magnitude;
+    size_t slot = (size_t)((value * 2654435761ULL) >> 16U) % SORT_SEEN_SLOTS;
+    for (size_t n = 0; n < 16U; ++n) {
+        unsigned int *entry = &collection->seen[(slot + n) % SORT_SEEN_SLOTS];
+        if (*entry == value) return 1;
+        if (!*entry) {
+            *entry = value;
+            return 0;
         }
     }
+disable:
     rt_free(collection->seen);
     collection->seen = 0;
     return 0;

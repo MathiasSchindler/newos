@@ -32,6 +32,11 @@ timeout executes COMMAND with its ARGs and sends it a signal if it has not exite
 ## LIMITATIONS
 
 - timeout accuracy depends on the platform timer resolution; sub-millisecond durations are not guaranteed
+- The project-linked macOS runtime waits for child-exit notifications with
+  a monotonic deadline. If a notification queue cannot be registered, it
+  polls instead. Linux and hosted POSIX builds use polling with an initial
+  1 ms interval, increasing to at most 32 ms and capped by the remaining
+  timeout or kill-after delay.
 - no `--foreground` option for use in shell pipelines
 - signal delivery and child cleanup depend on platform process-group support
 

@@ -84,6 +84,9 @@ disjoint groups. Before-context storage grows as lines are encountered.
 - No support for Perl-compatible regular expressions (PCRE).
 - No `-P` flag.
 - This is a text search tool. A NUL byte in the input is reported as an error.
+  For literal searches without line numbers, inversion or context, the
+  scanner can skip complete lines that lack a possible match start. It
+  still checks for NUL and retains partial lines across input buffers.
 - Patterns are limited to 64 KiB, including the normalized form of a BRE.
   Nesting is limited to 64 groups. Each regex search has a bounded work
   budget and at most 192 active backtracking frames. Repetition of individual

@@ -136,6 +136,9 @@ assert_files_equal "$WORK_DIR/bases.expected" "$WORK_DIR/bases.out" "bc lost fra
 "$bc_bin" 'obase=2;2^80000' > "$WORK_DIR/binary.out"
 printf '1%080000d\n' 0 > "$WORK_DIR/binary.expected"
 assert_files_equal "$WORK_DIR/binary.expected" "$WORK_DIR/binary.out" "bc truncated output longer than its decimal capacity"
+"$bc_bin" 'obase=16; 2^96+15; obase=8; -(2^63+1); obase=4; 2^32+3' > "$WORK_DIR/radix.out"
+printf '100000000000000000000000F\n-1000000000000000000001\n10000000000000003\n' > "$WORK_DIR/radix.expected"
+assert_files_equal "$WORK_DIR/radix.expected" "$WORK_DIR/radix.out" "bc lost internal zero groups or signs in power-of-two output"
 
 "$bc_bin" 'n=999999999999999; n+(n=2); last; n
 for(i=0;i<3;i=i+1) if(i==1) continue; i

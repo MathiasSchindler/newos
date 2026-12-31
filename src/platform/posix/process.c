@@ -1022,7 +1022,7 @@ int platform_wait_process_timeout(
     unsigned long long elapsed = 0;
     unsigned long long after_signal = 0;
     int timed_out = 0;
-    const unsigned long long poll_milliseconds = 50ULL;
+    unsigned long long poll_milliseconds = 1ULL;
 
     if (exit_status_out == NULL) {
         errno = EINVAL;
@@ -1049,9 +1049,11 @@ int platform_wait_process_timeout(
             (void)platform_send_signal(pid, signal_number);
             timed_out = 1;
             after_signal = 0;
+            poll_milliseconds = 1ULL;
         } else if (timed_out && kill_after_milliseconds > 0 && after_signal >= kill_after_milliseconds) {
             (void)platform_send_signal(pid, SIGKILL);
             kill_after_milliseconds = 0;
+            poll_milliseconds = 1ULL;
         }
 
         {
@@ -1071,6 +1073,7 @@ int platform_wait_process_timeout(
             if (sleep_uninterrupted(sleep_for) != 0) {
                 return -1;
             }
+            if (poll_milliseconds < 32ULL) poll_milliseconds *= 2ULL;
 
             if (!timed_out) {
                 elapsed += sleep_for;

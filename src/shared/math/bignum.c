@@ -484,10 +484,21 @@ int bn_divide_digit(const Bignum *bn, unsigned int digit,
     }
     
     unsigned long long rem = 0;
-    for (unsigned int i = bn->length; i > 0; i--) {
-        rem = rem * BN_DIGIT_BASE + bn->digits[i - 1];
-        quotient->digits[i - 1U] = (unsigned int)(rem / digit);
-        rem %= digit;
+    if ((digit & (digit - 1U)) == 0U) {
+        /* Binary, octal and hex output repeatedly divide by a power of two. */
+        unsigned int shift = 0;
+        while ((digit >> shift) != 1U) ++shift;
+        for (unsigned int i = bn->length; i > 0; i--) {
+            rem = rem * BN_DIGIT_BASE + bn->digits[i - 1U];
+            quotient->digits[i - 1U] = (unsigned int)(rem >> shift);
+            rem &= digit - 1U;
+        }
+    } else {
+        for (unsigned int i = bn->length; i > 0; i--) {
+            rem = rem * BN_DIGIT_BASE + bn->digits[i - 1U];
+            quotient->digits[i - 1U] = (unsigned int)(rem / digit);
+            rem %= digit;
+        }
     }
     
     quotient->length = bn->length;

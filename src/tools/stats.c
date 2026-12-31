@@ -30,12 +30,11 @@ static int read_numbers(ToolArray *values, int fd, const char *path) {
                     tool_write_error("stats", "invalid or out-of-range number in ", path);
                     return -1;
                 }
-                double *slot = tool_array_append(values);
-                if (!slot) {
+                if (values->count == values->capacity && tool_array_reserve(values, values->count + 1U)) {
                     tool_write_error("stats", "out of memory", 0);
                     return -1;
                 }
-                *slot = value;
+                ((double *)values->data)[values->count++] = value;
                 used = 0;
             }
         }

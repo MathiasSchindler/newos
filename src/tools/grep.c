@@ -136,6 +136,7 @@ static int prepare_literals(GrepOptions *options) {
         const ToolRegexPattern *p = &patterns->search;
         size_t n = p->length;
         search->longest = n;
+        search->first = (unsigned char)p->pattern[0];
         rt_memset(search->skip, (int)n, sizeof(search->skip));
         for (size_t i = 0; i + 1 < n; ++i)
             search->skip[(unsigned char)p->pattern[i]] = (unsigned char)(n - 1 - i);
@@ -183,6 +184,8 @@ static int prepare_literals(GrepOptions *options) {
         }
     }
     rt_free(queue);
+    /* Block scans must also stop at a binary-data diagnostic. */
+    search->initial[0] |= 1U;
     return 0;
 }
 
@@ -474,12 +477,32 @@ static int grep_stream(int fd, GrepStream *stream) {
         stream->options->literals.longest && stream->options->literals.longest <= 256)
         return quiet_literals(fd, stream, chunk);
     ToolByteBuffer carry = {0};
+    const GrepOptions *options = stream->options;
+    const LiteralSearch *search = &options->literals;
+    int skip_records = search->longest && !options->invert_match && !options->show_line_no &&
+                       !options->before_context && !options->after_context;
     int result = 0;
     long bytes;
     tool_array_init(&stream->before, sizeof(ToolByteBuffer));
     while ((bytes = platform_read(fd, chunk, 65536)) > 0) {
         size_t begin = 0U;
+        int probe = skip_records && bytes >= 256;
         for (size_t i = 0; i < (size_t)bytes; ++i) {
+            /* Once any split record is complete, skip whole records that
+               cannot start a match. Keep the partial line for the next read. */
+            if (probe && !carry.size) {
+                probe = 0;
+                size_t left = (size_t)bytes - i;
+                size_t span = search->starts <= 1 ?
+                    platform_grep_skip(chunk + i, left, search->first, 0) :
+                    platform_grep_skip_set(chunk + i, left, search->initial);
+                if (span >= 128U) {
+                    size_t end = i + span;
+                    while (end > i && chunk[end - 1U] != '\n') --end;
+                    begin = i = end;
+                    if (i == (size_t)bytes) break;
+                }
+            }
             i += platform_grep_skip(chunk + i, (size_t)bytes - i, '\n', 0);
             if (i == (size_t)bytes) break;
             if (!chunk[i]) {

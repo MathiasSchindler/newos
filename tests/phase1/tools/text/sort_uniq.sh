@@ -353,7 +353,17 @@ printf '%s\n' '-1 tail' '0 0' '1 1' '2 2' '3 3' '4 4' '5 5' '6 6' '8 last' > "$W
 NEWOS_SORT_WORKERS=3 "$sort_bin" -nu "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.out"
 assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.out" "sort -u lost stable representatives across runs"
 NEWOS_SORT_WORKERS=3 "$sort_bin" -nu -k1,1 -k1,1 "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.multi"
+assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.multi" "repeating a key changed the selected records"
+NEWOS_SORT_WORKERS=3 "$sort_bin" -nu -k1,1 -k3,3 "$WORK_DIR/spill.txt" > "$WORK_DIR/spill.multi"
 assert_files_equal "$WORK_DIR/spill.expected" "$WORK_DIR/spill.multi" "sort lost representatives when merging the in-memory tail"
+awk 'BEGIN { for (i=0; i<18000; ++i) print i%3, i%4, i }' > "$WORK_DIR/key-ties"
+printf '2 3 11\n2 2 2\n2 1 5\n2 0 8\n1 3 7\n1 2 10\n1 1 1\n1 0 4\n0 3 3\n0 2 6\n0 1 9\n0 0 0\n' > "$WORK_DIR/key-ties.expected"
+NEWOS_SORT_WORKERS=2 "$sort_bin" -nru -k1,1 -k2,2 "$WORK_DIR/key-ties" > "$WORK_DIR/key-ties.out"
+assert_files_equal "$WORK_DIR/key-ties.expected" "$WORK_DIR/key-ties.out" "secondary numeric order or first representative changed across workers"
+printf 'abcdefghijklmnoZ\nabcdefghijklmnoA\nabcdefghijklmno\nabcdefghijklmn\n' |
+    "$sort_bin" --normalize > "$WORK_DIR/prefix-ties.out"
+printf 'abcdefghijklmn\nabcdefghijklmno\nabcdefghijklmnoA\nabcdefghijklmnoZ\n' > "$WORK_DIR/prefix-ties.expected"
+assert_files_equal "$WORK_DIR/prefix-ties.expected" "$WORK_DIR/prefix-ties.out" "normalized keys sharing a cached prefix were misordered"
 printf '0001 first\n1.0 duplicate\n-0 zero\nn/a equivalent\n1.25 decimal\n1 duplicate-again\n123456789123456789 long\n' |
     "$sort_bin" -nru > "$WORK_DIR/adaptive"
 printf '123456789123456789 long\n1.25 decimal\n0001 first\n-0 zero\n' > "$WORK_DIR/adaptive.expected"

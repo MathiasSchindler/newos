@@ -6,16 +6,24 @@ phase1_math_setup stats
 stats="$TEST_BIN_DIR/stats"
 
 printf '4\t-2\n+1.0  1e1\r\n.5' | "$stats" -p 0,25,75 -p100 > "$WORK_DIR/out"
-assert_file_contains "$WORK_DIR/out" '^count 5$' "mixed whitespace or final token"
-assert_file_contains "$WORK_DIR/out" '^min -2$' "minimum"
-assert_file_contains "$WORK_DIR/out" '^max 10$' "maximum"
-assert_file_contains "$WORK_DIR/out" '^mean 2.7$' "mean"
-assert_file_contains "$WORK_DIR/out" '^median 1$' "odd median"
-assert_file_contains "$WORK_DIR/out" '^p0 -2$' "zeroth percentile"
-assert_file_contains "$WORK_DIR/out" '^p25 0\.5$' "first quartile"
-assert_file_contains "$WORK_DIR/out" '^p75 4$' "third quartile"
-assert_file_contains "$WORK_DIR/out" '^p100 10$' "last percentile"
-if grep -q '^p90 ' "$WORK_DIR/out"; then fail "custom percentiles did not replace defaults"; fi
+assert_stat() {
+    IFS= read -r actual || fail "missing $2"
+    assert_text_equals "$actual" "$1" "$2"
+}
+{
+    assert_stat 'count 5' "mixed whitespace or final token"
+    assert_stat 'min -2' "minimum"
+    assert_stat 'max 10' "maximum"
+    assert_stat 'mean 2.7' "mean"
+    assert_stat 'median 1' "odd median"
+    assert_stat 'p0 -2' "zeroth percentile"
+    assert_stat 'p25 0.5' "first quartile"
+    assert_stat 'p75 4' "third quartile"
+    assert_stat 'p100 10' "last percentile"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in 'p90 '*) fail "custom percentiles did not replace defaults" ;; esac
+    done
+} < "$WORK_DIR/out"
 
 printf 1 > "$WORK_DIR/first"
 printf 7 > "$WORK_DIR/last"

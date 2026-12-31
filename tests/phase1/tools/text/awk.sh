@@ -49,6 +49,9 @@ records_out=$(cat "$WORK_DIR/records.out")
 assert_text_equals "$records_out" 'alpha|beta|gamma|' "awk RS/ORS handling failed"
 
 awk_bin="$TEST_BIN_DIR/awk"
+"$awk_bin" 'BEGIN { OFS="::"; ORS="|"; for(i=0;i<2048;++i) print i%7, -i, 1.25 }' > "$WORK_DIR/numeric.out"
+"$awk_bin" 'BEGIN { for(i=0;i<2048;++i) printf "%d::%d::1.25|", i%7, -i }' > "$WORK_DIR/numeric.expected"
+assert_files_equal "$WORK_DIR/numeric.expected" "$WORK_DIR/numeric.out" "numeric print lost bytes near a buffer boundary"
 "$awk_bin" 'BEGIN {print "ready"}' "$WORK_DIR/does-not-exist" > "$WORK_DIR/begin.out"
 assert_file_contains "$WORK_DIR/begin.out" '^ready$' "BEGIN alone should not open input files"
 "$awk_bin" 'BEGIN {} /alpha/ {} END {}' "$WORK_DIR/input.txt" > "$WORK_DIR/empty.out"

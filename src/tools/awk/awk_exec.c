@@ -159,8 +159,13 @@ static AwkText as_text(AwkValue v, char digits[32]) {
     if (v.kind == UNSET) return (AwkText){"", 0};
     if (v.kind != NUMBER) return v.text;
     double n = v.number;
-    double magnitude = math_abs(n);
+    double magnitude = n < 0 ? -n : n;
     if (magnitude < 0x1p64 && (double)(unsigned long long)magnitude == magnitude) {
+        if (n >= 0 && n < 10) {
+            digits[0] = (char)('0' + (int)n);
+            digits[1] = 0;
+            return (AwkText){digits, 1};
+        }
         if (n < 0) digits[0] = '-';
         size_t len = rt_unsigned_to_string((unsigned long long)magnitude, digits + (n < 0), 31U);
         return (AwkText){digits, len + (n < 0)};
@@ -225,9 +230,9 @@ static double calculate(AwkState *s, int op, double x, double y) {
     else if (op == '*') result = x * y;
     else if (!y) { s->error = "division by zero"; return 0; }
     else if (op == '/') result = x / y;
-    else if (math_abs(x) < 0x1p63 && math_abs(y) < 0x1p63 &&
+    else if (x > -0x1p63 && x < 0x1p63 && y > -0x1p63 && y < 0x1p63 &&
              (double)(long long)x == x && (double)(long long)y == y)
-        result = (double)((long long)x % (long long)y);
+        return (double)((long long)x % (long long)y);
     else result = math_fmod(x, y);
     if (!math_is_finite(result)) s->error = "arithmetic overflow";
     return result;
@@ -441,6 +446,8 @@ static int print(AwkState *s, const AwkExpression *e) {
     }
     for (; e; e = e->next) {
         char digits[32];
+        char *dest = s->output.buffer + s->output.length;
+        char *numeric_text = sizeof(s->output.buffer) - s->output.length >= sizeof(digits) ? dest : digits;
         AwkText t;
         switch (e->op) {
             case RECORD: t = s->record; break;
@@ -455,17 +462,20 @@ static int print(AwkState *s, const AwkExpression *e) {
             case LITERAL: t = e->literal; break;
             case NF:
                 if (s->pending_fields && split_fields(s)) return -1;
-                t = (AwkText){digits, rt_unsigned_to_string(s->nf, digits, sizeof(digits))};
+                t = (AwkText){numeric_text, rt_unsigned_to_string(s->nf, numeric_text, sizeof(digits))};
                 break;
-            default: t = as_text(operand(s, e), digits); break;
+            default: t = as_text(operand(s, e), numeric_text); break;
         }
         const ToolByteBuffer *sep = e->next ? &s->ofs : &s->ors;
         if (sep->size == 1 && t.length < sizeof(s->output.buffer) - s->output.length) {
-            memcpy(s->output.buffer + s->output.length, t.data, t.length);
+            if (t.data != dest) memcpy(dest, t.data, t.length);
             s->output.length += t.length;
             s->output.buffer[s->output.length++] = (char)sep->data[0];
-        } else if (tool_output_buffer_write(&s->output, t.data, t.length) ||
-                   tool_output_buffer_write(&s->output, (const char *)sep->data, sep->size)) return -1;
+        } else {
+            if (t.data == dest) s->output.length += t.length;
+            else if (tool_output_buffer_write(&s->output, t.data, t.length)) return -1;
+            if (tool_output_buffer_write(&s->output, (const char *)sep->data, sep->size)) return -1;
+        }
     }
     return 0;
 }

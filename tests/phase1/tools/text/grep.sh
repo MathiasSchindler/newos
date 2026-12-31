@@ -83,6 +83,14 @@ if LC_ALL=C grep -q "$(printf '\033')\\[" "$WORK_DIR/plain.out"; then
 fi
 
 grep_bin="$TEST_BIN_DIR/grep"
+printf '%065533d\nxxneedle\nend\n' 0 > "$WORK_DIR/sparse"
+printf 'xxneedle\n' > "$WORK_DIR/sparse.expected"
+"$grep_bin" -F -e needle -e other -e third "$WORK_DIR/sparse" > "$WORK_DIR/sparse.out"
+assert_files_equal "$WORK_DIR/sparse.expected" "$WORK_DIR/sparse.out" "grep discarded a partial line after a long run of misses"
+printf '%01024d\nbad\000text\nneedle\n' 0 > "$WORK_DIR/sparse"
+status=0
+"$grep_bin" -F -e needle -e other "$WORK_DIR/sparse" > /dev/null 2> "$WORK_DIR/error" || status=$?
+assert_text_equals "$status" 2 "grep skipped a NUL in an otherwise nonmatching block"
 printf '%0131072dTAIL\nmiss\nTAIL' 0 > "$WORK_DIR/oversize.txt"
 printf '%0131072dTAIL\nTAIL\n' 0 > "$WORK_DIR/oversize.expected"
 "$grep_bin" TAIL "$WORK_DIR/oversize.txt" > "$WORK_DIR/oversize.out"

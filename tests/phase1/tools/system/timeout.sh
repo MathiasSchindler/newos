@@ -22,6 +22,10 @@ kill_after_status=0
 "${TEST_BIN_DIR}/timeout" -k 50ms 50ms "${TEST_BIN_DIR}/sleep" 2 > /dev/null 2>&1 || kill_after_status=$?
 assert_exit_code "$kill_after_status" '124' "timeout -k should still report timeout status"
 
+stopped_status=0
+"${TEST_BIN_DIR}/timeout" --preserve-status -s STOP -k 15ms 10ms "${TEST_BIN_DIR}/sleep" 2 || stopped_status=$?
+assert_exit_code "$stopped_status" '137' "timeout did not escalate a stopped child to KILL"
+
 invalid_timeout_status=0
 "${TEST_BIN_DIR}/timeout" nope "${TEST_BIN_DIR}/true" > /dev/null 2>&1 || invalid_timeout_status=$?
 assert_exit_code "$invalid_timeout_status" '125' "timeout should reject invalid durations"

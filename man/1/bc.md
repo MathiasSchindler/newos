@@ -52,6 +52,8 @@ retains its value regardless of `ibase`, so `ibase=A` restores decimal input.
 Fractional input keeps as many decimal places as there were fractional input
 digits. Fractional output uses enough digits in `obase` to represent that
 precision, truncating if the conversion is inexact.
+Integer output in bases 2, 4, 8 and 16 extracts groups of digits with
+shifts and masks. This does not limit the result to a machine integer.
 
 ## CURRENT CAPABILITIES
 

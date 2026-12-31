@@ -5,6 +5,7 @@
 
 #define BASE64_BUFFER_SIZE 65536U
 #define BASE64_SMALL_INPUT 4096U
+#define BASE64_DEFAULT_WRAP 76U
 
 static void print_usage(void) {
     tool_write_usage("base64", "[-d] [--strict] [-w COLS] [FILE]");
@@ -95,7 +96,12 @@ static int decode_fd(int fd, int strict) {
         while (i < n) {
             unsigned char ch;
             if (!count && !finished) {
-                size_t groups = platform_base64_decode_quartets(input + i, output + used, (n - i) / 4U,
+                /* Do not speculatively decode a vector across a line break
+                   at the default wrap width. All quartets are still checked. */
+                size_t limit = (n - i) / 4U;
+                if (!strict && n - i > BASE64_DEFAULT_WRAP && input[i + BASE64_DEFAULT_WRAP] == '\n')
+                    limit = BASE64_DEFAULT_WRAP / 4U;
+                size_t groups = platform_base64_decode_quartets(input + i, output + used, limit,
                                                                 &table, n > BASE64_SMALL_INPUT);
                 i += groups * 4U;
                 used += groups * 3U;
@@ -134,7 +140,7 @@ int main(int argc, char **argv) {
     int decode_mode = 0;
     int strict = 0;
     int wrap_given = 0;
-    unsigned int wrap = 76U;
+    unsigned int wrap = BASE64_DEFAULT_WRAP;
 
     while (argi < argc && argv[argi][0] == '-' && argv[argi][1] != '\0') {
         if (rt_strcmp(argv[argi], "-d") == 0 || rt_strcmp(argv[argi], "--decode") == 0) {
