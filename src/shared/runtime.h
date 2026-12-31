@@ -32,6 +32,7 @@ void *rt_arena_alloc(RtArena *arena, size_t size);
 void *rt_arena_alloc_array(RtArena *arena, size_t count, size_t item_size);
 
 void rt_sort(void *base, size_t count, size_t item_size, int (*compare)(const void *, const void *));
+void rt_sort_strings(char **names, size_t count);
 
 size_t rt_strlen(const char *text);
 int rt_strcmp(const char *lhs, const char *rhs);

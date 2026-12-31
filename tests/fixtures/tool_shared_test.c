@@ -134,6 +134,52 @@ static int json_case(void) {
     return failures;
 }
 
+static int arena_case(void) {
+    RtArena arena;
+    size_t page = platform_page_size();
+    rt_arena_init(&arena, page - 64);
+    unsigned char *oldest = rt_arena_alloc(&arena, page - 64);
+    unsigned char *middle = rt_arena_alloc(&arena, page - 64);
+    unsigned char *newest = rt_arena_alloc(&arena, page - 64);
+    int ok = oldest && middle && newest;
+    for (int i = 0; ok && i < 3; ++i) {
+        rt_arena_reset(&arena);
+        ok = rt_arena_alloc(&arena, page / 2) == newest &&
+             rt_arena_alloc(&arena, page - 64) == middle;
+        middle[0] = 42;
+        /* Revisit the first block's gap, then advance past the live middle block. */
+        ok = ok && rt_arena_alloc(&arena, page / 4) == newest + page / 2 &&
+             rt_arena_alloc(&arena, page - 64) == oldest && middle[0] == 42;
+    }
+    rt_arena_destroy(&arena);
+    return check(ok, "arena gap reuse must not rewind a live block");
+}
+
+static int name_case(void) {
+    char *values[] = {"common/long", "common/", "common/\xff", "common/a", "common/\x80", ""};
+    char *names[257];
+    const size_t counts[] = {127, 128, 257};
+    for (size_t k = 0; k < sizeof(counts) / sizeof(counts[0]); ++k) {
+        size_t count = counts[k];
+        for (size_t kinds = 5; kinds <= 6; ++kinds) {
+            size_t remaining[6] = {0};
+            for (size_t i = 0; i < count; ++i) {
+                names[i] = values[i % kinds];
+                ++remaining[i % kinds];
+            }
+            rt_sort_strings(names, count);
+            for (size_t i = 0; i < count; ++i) {
+                size_t j = 0;
+                while (j < kinds && names[i] != values[j]) ++j;
+                if (j == kinds || !remaining[j] || (i && rt_strcmp(names[i - 1], names[i]) > 0))
+                    return check(0, "name sort changed pointers, multiplicity or unsigned byte order");
+                --remaining[j];
+            }
+        }
+    }
+    return 0;
+}
+
 static int memory_case(void) {
     unsigned char a[112], b[112];
     for (size_t n = 0; n <= 80; ++n) {
@@ -182,6 +228,8 @@ int main(void) {
                       "stream decimal flush errors propagate");
 
     failures += memory_case();
+    failures += arena_case();
+    failures += name_case();
     failures += json_case();
     failures += lzss_case();
     if (failures == 0) rt_write_line(1, "shared tool tests passed");

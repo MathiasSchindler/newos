@@ -27,10 +27,6 @@ int sh_match(const char *pattern, const char *text) {
     return !*pattern;
 }
 
-static int compare_names(const void *a, const void *b) {
-    return rt_strcmp(*(char *const *)a, *(char *const *)b);
-}
-
 int sh_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count) {
     size_t capacity = 128U;
     int directory;
@@ -68,7 +64,7 @@ static int glob_arg(ShCommand *cmd, const char *arg) {
     rt_free(dir);
     if (result < 0) return -1;
     if (start == cmd->argc) return sh_arg(cmd, arg);
-    rt_sort(cmd->argv + start, (size_t)(cmd->argc - start), sizeof(char *), compare_names);
+    rt_sort_strings(cmd->argv + start, (size_t)(cmd->argc - start));
     return 0;
 }
 

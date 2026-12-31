@@ -13,6 +13,7 @@
 #else
 #include "platform.h"
 #include "runtime.h"
+#include "tool_util.h"
 #define strlen rt_strlen
 #define strcmp rt_strcmp
 #define strncmp rt_strncmp
@@ -123,13 +124,27 @@ static Result compare_bytes(size_t n) {
     int cmp = memcmp(a, b + offset, n);
     return (cmp > 0) - (cmp < 0) + 1;
 }
-static Result find_byte(size_t n) {
+static size_t find_in(const unsigned char *data, size_t n, unsigned char byte) {
 #ifdef LIBC_BASELINE
-    const unsigned char *p = memchr(a + offset, '!', n);
-    return p ? (size_t)(p - a - offset) : n;
+    const unsigned char *p = memchr(data, byte, n);
+    return p ? (size_t)(p - data) : n;
 #else
-    return rt_find_byte(a + offset, n, '!');
+    return rt_find_byte(data, n, byte);
 #endif
+}
+static Result find_byte(size_t n) { return find_in(a + offset, n, '!'); }
+
+/* Unlike a single memchr, each hit determines the start of the next scan. */
+static Result delimiters(size_t stride) {
+    (void)stride;
+    size_t pos = 0, count = 0;
+    while (pos < 65536U) {
+        pos += find_in(a + pos, 65536U - pos, '\n');
+        if (pos == 65536U) break;
+        ++pos;
+        ++count;
+    }
+    return count;
 }
 static Result string_length(size_t n) { (void)n; return strlen((const char *)a); }
 static Result string_compare(size_t n) {
@@ -258,6 +273,13 @@ static int memory_cases(void) {
             }
             a[n] = b[n] = 'x';
         }
+    }
+    const size_t strides[] = {8, 80, 4096};
+    for (size_t i = 0; i < COUNT(strides); ++i) {
+        size_t stride = strides[i];
+        memset(a, 'x', 65536);
+        for (size_t j = stride; j <= 65536; j += stride) a[j - 1] = '\n';
+        RUN("scan.records", stride, 65536, delimiters, 65536 / stride);
     }
     free(src);
     free(dst);
@@ -394,6 +416,22 @@ static Result format_uint(size_t n) {
 #endif
 }
 
+static Result parse_field(size_t n) {
+    double value;
+    size_t used;
+#ifdef LIBC_BASELINE
+    (void)n;
+    char *end;
+    errno = 0;
+    value = strtod(decimal, &end);
+    if (errno) return 0;
+    used = (size_t)(end - decimal);
+#else
+    if (tool_decimal_value(decimal, n, &value, &used)) return 0;
+#endif
+    return value == -1250.0 ? used : 0;
+}
+
 static int numeric_cases(void) {
     static const Result values[] = {0, 42, 12345, 4294967295ULL, ~0ULL};
     const char *strings[] = {"0", "42", "12345", "4294967295", "18446744073709551615"};
@@ -409,6 +447,14 @@ static int numeric_cases(void) {
     RUN("parse.overflow", 20, 20, parse_uint, 0);
     decimal = "1844674407370955161x";
     RUN("parse.bad_tail", 20, 20, parse_uint, 0);
+    decimal = "-1250";
+    RUN("parse.field.integer", 5, 5, parse_field, 5);
+    decimal = "-1250.00";
+    RUN("parse.field.fixed", 8, 8, parse_field, 8);
+    decimal = "-1.25e+3";
+    RUN("parse.field.exponent", 8, 8, parse_field, 8);
+    decimal = "-1250ms";
+    RUN("parse.field.suffix", 7, 5, parse_field, 5);
     return 0;
 }
 
@@ -427,6 +473,48 @@ static Result sort_uint(size_t n) {
 
 static int cmp_bytes(const void *a, const void *b) {
     return *(const unsigned char *)a - *(const unsigned char *)b;
+}
+
+/* Shell glob expansion sorts pointers, not the strings they refer to. */
+static char *names_in[512], *names_out[512];
+
+#ifdef LIBC_BASELINE
+static int cmp_name(const void *a, const void *b) {
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+#endif
+
+static Result sort_names(size_t n) {
+    memcpy(names_out, names_in, n * sizeof(*names_in));
+#ifdef LIBC_BASELINE
+    qsort(names_out, n, sizeof(*names_out), cmp_name);
+#else
+    rt_sort_strings(names_out, n);
+#endif
+    return names_out[0] == (const char *)payload;
+}
+
+static int name_cases(void) {
+    const size_t width = 96;
+    CHECK(COUNT(names_in) * width <= sizeof(payload));
+    for (size_t n = 32; n <= COUNT(names_in); n *= 16) {
+        for (int shared = 0; shared <= 1; ++shared) {
+            size_t pos = shared ? width - 3 : 0;
+            for (size_t i = 0; i < n; ++i) {
+                unsigned char *row = payload + i * width;
+                memset(row, 'x', width);
+                row[pos] = (unsigned char)('a' + i / 26);
+                row[pos + 1] = (unsigned char)('a' + i % 26);
+                row[width - 1] = 0;
+                names_in[(i * 137) % n] = (char *)row;
+            }
+            RUN(shared ? "sort.names.shared" : "sort.names.early", n, 0, sort_names, 1);
+            CHECK(sort_names(n));
+            for (size_t i = 0; i < n; ++i)
+                CHECK(names_out[i] == (const char *)payload + i * width);
+        }
+    }
+    return 0;
 }
 
 static int sort_cases(void) {
@@ -482,7 +570,7 @@ int main(int argc, char **argv) {
     target_ns = (Result)ms * 1000000ULL;
     RUN("control.call", 1, 0, control, 1);
     RUN("process.fork_wait", 1, 0, fork_wait, 1);
-    if (memory_cases() || allocation_cases() || numeric_cases() || sort_cases() || write_cases()) return 1;
+    if (memory_cases() || allocation_cases() || numeric_cases() || sort_cases() || name_cases() || write_cases()) return 1;
 #ifdef LIBC_BASELINE
     CHECK(!fflush(stdout));
 #else

@@ -22,6 +22,9 @@ hosted and freestanding builds.
   shifts in the safe direction. The generic `rt_sort` recognizes ordered and
   strictly descending inputs, partitions equal keys together, and falls back
   to heapsort at its depth limit. It does not guarantee stable order.
+  `rt_sort_strings` orders pointers to NUL-terminated strings by unsigned
+  byte value. Large unsorted arrays are grouped by the byte after their
+  common prefix. Small arrays and allocation failures use `rt_sort` directly.
 - `string.c` — string copying, comparison, parsing, and path joining helpers.
   `rt_unsigned_to_string` returns the number of digits written, excluding
   the terminator, so callers can append without scanning the result.
@@ -37,7 +40,9 @@ hosted and freestanding builds.
   256 bytes together with its newline. This does not defer output; callers
   using `ToolOutputBuffer` must explicitly flush and check the result.
   Fixed and growable record readers search bounded chunks for the delimiter;
-  the growable reader reserves space for the terminator with each span.
+  both set `reader.record_length` to the payload size in bytes, including
+  embedded NULs but excluding the delimiter and final terminator. Check
+  the return status and presence flag before using the length.
 - `unicode_utf8.c` — UTF-8 lead-byte recognition, decoding/encoding and
   validation, UTF-16 conversion, and Latin-1/Windows-1252 transcoding.
   `rt_utf8_sequence_length` recognizes only the lead-byte shape; callers still
@@ -57,10 +62,18 @@ hosted and freestanding builds.
 - `tool_regex.c` — prepared case-sensitive literals use Two-Way search for
   patterns of at least three bytes. Use `tool_regex_prepare_literal` for fixed
   strings, including bytes that would otherwise be regex metacharacters.
-  General case-sensitive patterns starting with a mandatory ASCII literal
-  can skip to candidate starts. Optional starts and alternatives retain the
-  full search.
-  Keep the pattern bytes alive and unchanged while using a prepared search.
+  General case-sensitive patterns can skip to a mandatory ASCII prefix
+  (up to 16 bytes, including singleton classes such as `[E]`). Optional
+  starts and alternatives retain the full search. Keep the pattern bytes
+  or normalized BRE buffer alive and unchanged while using a prepared
+  pattern. Prepared replacements can return the output byte count without
+  the terminator. `sed` reuses address and substitution patterns across
+  records; `sed` and `ed` use the returned replacement length.
+  The separate byte wildcard matcher retries from the last `*` without
+  recursion; `?` consumes one byte and `*` can cross `/`.
+- `tool_json.c` — string, Base64, event header and field writers use
+  bounded local buffers. Each call flushes before returning, so callers
+  can interleave checked direct writes to the same descriptor.
 - `simple_config.*` and `server_log.*` — small config parsing and escaped server logging used by daemon-style tools
 - `tui.*` — terminal UI helpers used by interactive tools such as `editor` and `mail`
 - `compression/` — reusable compression-adjacent primitives including CRC32,

@@ -23,9 +23,15 @@ typedef enum {
 } SedAddressType;
 
 typedef struct {
+    ToolRegexPattern prepared;
+    ToolByteBuffer normalized;
+} SedRegex;
+
+typedef struct {
     SedAddressType type;
     unsigned long long line_number;
     char pattern[SED_PATTERN_CAPACITY];
+    SedRegex regex;
 } SedAddress;
 
 typedef struct {
@@ -35,6 +41,7 @@ typedef struct {
     char old_text[SED_PATTERN_CAPACITY];
     char new_text[SED_PATTERN_CAPACITY];
     char extra_text[SED_PATTERN_CAPACITY];
+    SedRegex regex;
     int global;
     int range_active;
 } SedCommand;
@@ -51,6 +58,8 @@ typedef struct {
     int deleted;
     int quit;
     unsigned int explicit_prints;
+    const char *text;
+    size_t length;
     unsigned int before_count;
     unsigned int after_count;
     const char *before_texts[SED_MAX_COMMANDS];
@@ -61,19 +70,19 @@ static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-Enrz] [-i[SUFFIX]] [-f script] [expression] [file ...]");
 }
 
-static int line_contains(const char *text, const char *pattern, int extended_regex) {
-    size_t start = 0;
-    size_t end = 0;
-    return tool_regex_search_ex(pattern, text, 0, extended_regex, 0, &start, &end);
+static int parse_delimited(const char *expr, size_t *pos, char delimiter, char *out) {
+    size_t n = 0;
+    while (expr[*pos] && expr[*pos] != delimiter) {
+        if (n == SED_PATTERN_CAPACITY - 1U) return -1;
+        out[n++] = expr[(*pos)++];
+    }
+    if (!expr[*pos]) return -1;
+    out[n] = '\0';
+    ++*pos;
+    return 0;
 }
 
 static int parse_address(const char *expr, size_t *pos, SedAddress *address) {
-    size_t out_len = 0;
-
-    address->type = SED_ADDRESS_NONE;
-    address->line_number = 0;
-    address->pattern[0] = '\0';
-
     if (expr[*pos] >= '0' && expr[*pos] <= '9') {
         unsigned long long value = 0;
 
@@ -89,18 +98,8 @@ static int parse_address(const char *expr, size_t *pos, SedAddress *address) {
 
     if (expr[*pos] == '/') {
         *pos += 1;
-        while (expr[*pos] != '\0' && expr[*pos] != '/' && out_len + 1 < sizeof(address->pattern)) {
-            address->pattern[out_len++] = expr[*pos];
-            *pos += 1;
-        }
-
-        if (expr[*pos] != '/') {
-            return -1;
-        }
-
-        address->pattern[out_len] = '\0';
+        if (parse_delimited(expr, pos, '/', address->pattern)) return -1;
         address->type = SED_ADDRESS_PATTERN;
-        *pos += 1;
         return 1;
     }
 
@@ -127,29 +126,10 @@ static int parse_command_expression(const char *expr, SedCommand *command) {
 
     if (expr[pos] == 's' && expr[pos + 1] != '\0') {
         char delimiter = expr[pos + 1];
-        size_t old_len = 0;
-        size_t new_len = 0;
-
         command->kind = SED_COMMAND_SUBSTITUTE;
         pos += 2;
-
-        while (expr[pos] != '\0' && expr[pos] != delimiter && old_len + 1 < sizeof(command->old_text)) {
-            command->old_text[old_len++] = expr[pos++];
-        }
-        if (expr[pos] != delimiter) {
-            return -1;
-        }
-        command->old_text[old_len] = '\0';
-        pos += 1;
-
-        while (expr[pos] != '\0' && expr[pos] != delimiter && new_len + 1 < sizeof(command->new_text)) {
-            command->new_text[new_len++] = expr[pos++];
-        }
-        if (expr[pos] != delimiter) {
-            return -1;
-        }
-        command->new_text[new_len] = '\0';
-        pos += 1;
+        if (parse_delimited(expr, &pos, delimiter, command->old_text) ||
+            parse_delimited(expr, &pos, delimiter, command->new_text)) return -1;
 
         if (expr[pos] == 'g') {
             command->global = 1;
@@ -198,14 +178,11 @@ static int parse_command_expression(const char *expr, SedCommand *command) {
     return expr[pos] == '\0' ? 0 : -1;
 }
 
-static int add_command_expression(const char *expr, SedProgram *program) {
-    char buffer[512];
-
+static int add_command_expression(char *buffer, SedProgram *program) {
     if (program->count >= SED_MAX_COMMANDS) {
         return -1;
     }
 
-    rt_copy_string(buffer, sizeof(buffer), expr);
     tool_trim_whitespace(buffer);
 
     if (buffer[0] == '\0' || buffer[0] == '#') {
@@ -253,6 +230,7 @@ static int load_script_file(const char *path, SedProgram *program) {
     char line[512];
     size_t line_len = 0;
     long bytes_read;
+    int status = 0;
 
     if (tool_open_input(path, &fd, &should_close) != 0) {
         return -1;
@@ -267,8 +245,8 @@ static int load_script_file(const char *path, SedProgram *program) {
             if (ch == '\n') {
                 line[line_len] = '\0';
                 if (load_program_text(line, program) != 0) {
-                    tool_close_input(fd, should_close);
-                    return -1;
+                    status = -1;
+                    goto done;
                 }
                 line_len = 0;
             } else if (line_len + 1 < sizeof(line)) {
@@ -277,63 +255,42 @@ static int load_script_file(const char *path, SedProgram *program) {
         }
     }
 
-    if (bytes_read < 0) {
-        tool_close_input(fd, should_close);
-        return -1;
-    }
-
-    if (line_len > 0) {
+    if (bytes_read < 0) status = -1;
+    else if (line_len > 0) {
         line[line_len] = '\0';
-        if (load_program_text(line, program) != 0) {
-            tool_close_input(fd, should_close);
-            return -1;
-        }
+        status = load_program_text(line, program);
     }
 
+done:
     tool_close_input(fd, should_close);
-    return 0;
+    return status;
 }
 
-static int apply_substitution(const SedProgram *program, const SedCommand *command, const char *input, char *output, size_t output_size) {
-    int changed = 0;
-    if (tool_regex_replace_ex(command->old_text, command->new_text, input, 0, program->extended_regex, command->global, output, output_size, &changed) != 0) {
-        return -1;
-    }
-    return 0;
+static int prepare_regex(const SedProgram *program, SedRegex *regex, const char *pattern) {
+    if (regex->prepared.pattern) return 0;
+    int rc = program->extended_regex ? tool_regex_prepare(&regex->prepared, pattern) :
+        tool_regex_prepare_bre(&regex->prepared, pattern, &regex->normalized);
+    if (rc) regex->prepared.pattern = 0;
+    return rc;
 }
 
-static int address_matches(const SedProgram *program, const SedAddress *address, unsigned long long line_no, const char *line) {
+static int address_matches(const SedProgram *program, SedAddress *address, unsigned long long line_no, const char *line) {
     if (address->type == SED_ADDRESS_NONE) {
         return 1;
     }
     if (address->type == SED_ADDRESS_LINE) {
         return address->line_number == line_no;
     }
-    return line_contains(line, address->pattern, program->extended_regex);
+    size_t start, end;
+    return !prepare_regex(program, &address->regex, address->pattern) &&
+           tool_regex_search_prepared(&address->regex.prepared, line, 0, &start, &end) > 0;
 }
 
 static int command_applies(SedProgram *program, SedCommand *command, unsigned long long line_no, const char *line) {
-    if (command->end.type != SED_ADDRESS_NONE) {
-        if (command->range_active) {
-            int end_now = address_matches(program, &command->end, line_no, line);
-
-            if (end_now) {
-                command->range_active = 0;
-            }
-            return 1;
-        }
-
-        if (address_matches(program, &command->start, line_no, line)) {
-            if (!address_matches(program, &command->end, line_no, line)) {
-                command->range_active = 1;
-            }
-            return 1;
-        }
-
-        return 0;
-    }
-
-    return address_matches(program, &command->start, line_no, line);
+    if (!command->range_active && !address_matches(program, &command->start, line_no, line)) return 0;
+    if (command->end.type != SED_ADDRESS_NONE)
+        command->range_active = !address_matches(program, &command->end, line_no, line);
+    return 1;
 }
 
 static void reset_program_state(SedProgram *program) {
@@ -346,58 +303,47 @@ static void reset_program_state(SedProgram *program) {
 
 static int process_line(SedProgram *program,
                         unsigned long long line_no,
-                        const char *input,
-                        char *output,
-                        size_t output_size,
+                        char *current,
+                        char *scratch,
                         SedExecutionResult *result) {
-    char current[SED_LINE_CAPACITY];
-    char scratch[SED_LINE_CAPACITY];
     size_t i;
 
-    rt_memset(result, 0, sizeof(*result));
-    rt_copy_string(current, sizeof(current), input);
+    result->deleted = result->quit = 0;
+    result->explicit_prints = result->before_count = result->after_count = 0;
 
     for (i = 0; i < program->count; ++i) {
-        if (command_applies(program, &program->commands[i], line_no, current)) {
-            if (program->commands[i].kind == SED_COMMAND_SUBSTITUTE) {
-                if (apply_substitution(program, &program->commands[i], current, scratch, sizeof(scratch)) != 0) {
+        SedCommand *command = &program->commands[i];
+        if (command_applies(program, command, line_no, current)) {
+            if (command->kind == SED_COMMAND_SUBSTITUTE) {
+                if (prepare_regex(program, &command->regex, command->old_text) ||
+                    tool_regex_replace_prepared(&command->regex.prepared, command->new_text, current,
+                                                command->global, scratch, SED_LINE_CAPACITY, 0, &result->length)) {
                     return -1;
                 }
-                rt_copy_string(current, sizeof(current), scratch);
-            } else if (program->commands[i].kind == SED_COMMAND_DELETE) {
+                char *swap = current;
+                current = scratch;
+                scratch = swap;
+            } else if (command->kind == SED_COMMAND_DELETE) {
                 result->deleted = 1;
                 break;
-            } else if (program->commands[i].kind == SED_COMMAND_PRINT) {
+            } else if (command->kind == SED_COMMAND_PRINT) {
                 result->explicit_prints += 1U;
-            } else if (program->commands[i].kind == SED_COMMAND_QUIT) {
+            } else if (command->kind == SED_COMMAND_QUIT) {
                 result->quit = 1;
                 break;
-            } else if (program->commands[i].kind == SED_COMMAND_INSERT) {
-                if (result->before_count >= SED_MAX_COMMANDS) {
-                    return -1;
+            } else if (command->kind == SED_COMMAND_APPEND) {
+                result->after_texts[result->after_count++] = command->extra_text;
+            } else {
+                result->before_texts[result->before_count++] = command->extra_text;
+                if (command->kind == SED_COMMAND_CHANGE) {
+                    result->deleted = 1;
+                    break;
                 }
-                result->before_texts[result->before_count++] = program->commands[i].extra_text;
-            } else if (program->commands[i].kind == SED_COMMAND_APPEND) {
-                if (result->after_count >= SED_MAX_COMMANDS) {
-                    return -1;
-                }
-                result->after_texts[result->after_count++] = program->commands[i].extra_text;
-            } else if (program->commands[i].kind == SED_COMMAND_CHANGE) {
-                if (result->before_count >= SED_MAX_COMMANDS) {
-                    return -1;
-                }
-                result->before_texts[result->before_count++] = program->commands[i].extra_text;
-                result->deleted = 1;
-                break;
             }
         }
     }
 
-    if (rt_strlen(current) + 1 > output_size) {
-        return -1;
-    }
-
-    rt_copy_string(output, output_size, current);
+    result->text = current;
     return 0;
 }
 
@@ -405,7 +351,7 @@ static int write_record(ToolOutputBuffer *output, const char *text, char delimit
     return tool_output_buffer_write_cstr(output, text) != 0 ? -1 : tool_output_buffer_write_char(output, delimiter);
 }
 
-static int write_result_output(ToolOutputBuffer *output, const SedProgram *program, const char *out, SedExecutionResult *result) {
+static int write_result_output(ToolOutputBuffer *output, const SedProgram *program, const SedExecutionResult *result) {
     unsigned int i;
 
     for (i = 0U; i < result->before_count; ++i) {
@@ -415,15 +361,10 @@ static int write_result_output(ToolOutputBuffer *output, const SedProgram *progr
     }
 
     if (!result->deleted) {
-        while (result->explicit_prints > 0U) {
-            if (write_record(output, out, program->record_delimiter) != 0) {
-                return -1;
-            }
-            result->explicit_prints -= 1U;
-        }
-        if (!program->suppress_default_output && write_record(output, out, program->record_delimiter) != 0) {
-            return -1;
-        }
+        unsigned int copies = result->explicit_prints + !program->suppress_default_output;
+        for (i = 0; i < copies; ++i)
+            if (tool_output_buffer_write(output, result->text, result->length) ||
+                tool_output_buffer_write_char(output, program->record_delimiter)) return -1;
     }
 
     for (i = 0U; i < result->after_count; ++i) {
@@ -445,31 +386,19 @@ static int sed_stream_to_fd(int input_fd, int output_fd, SedProgram *program) {
     int has_record = 0;
     int read_status;
 
-    if (!program->suppress_default_output &&
-        program->count == 1U &&
-        program->commands[0].kind == SED_COMMAND_SUBSTITUTE &&
-        program->commands[0].start.type == SED_ADDRESS_NONE &&
-        program->commands[0].end.type == SED_ADDRESS_NONE) {
-        tool_output_buffer_init(&output, output_fd);
-        tool_record_reader_init(&reader, input_fd, program->record_delimiter);
-        while ((read_status = tool_record_reader_next(&reader, line, sizeof(line), &has_record)) == 0 && has_record) {
-            if (apply_substitution(program, &program->commands[0], line, out, sizeof(out)) != 0 ||
-                write_record(&output, out, program->record_delimiter) != 0) {
-                return -1;
-            }
-        }
-        return read_status == 0 && tool_output_buffer_flush(&output) == 0 ? 0 : -1;
-    }
-
     reset_program_state(program);
     tool_output_buffer_init(&output, output_fd);
     tool_record_reader_init(&reader, input_fd, program->record_delimiter);
 
     while ((read_status = tool_record_reader_next(&reader, line, sizeof(line), &has_record)) == 0 && has_record) {
-        if (process_line(program, line_no, line, out, sizeof(out), &result) != 0) {
+        result.length = reader.record_length;
+        if (process_line(program, line_no, line, out, &result) != 0) {
             return -1;
         }
-        if (write_result_output(&output, program, out, &result) != 0) {
+        /* Newline mode historically stops at an embedded NUL. */
+        if (program->record_delimiter && result.text == line && !result.deleted)
+            result.length = rt_find_byte(line, result.length, 0);
+        if (write_result_output(&output, program, &result) != 0) {
             return -1;
         }
         line_no += 1;
@@ -578,7 +507,8 @@ int main(int argc, char **argv) {
     int in_place = 0;
     const char *backup_suffix = 0;
 
-    rt_memset(&program, 0, sizeof(program));
+    program.count = 0;
+    program.suppress_default_output = program.extended_regex = 0;
     program.record_delimiter = '\n';
 
     tool_opt_init(&s, argc, argv, tool_base_name(argv[0]),
@@ -635,7 +565,7 @@ int main(int argc, char **argv) {
     }
 
     if (s.argi == argc) {
-        return sed_stream_to_fd(0, 1, &program) == 0 ? 0 : 1;
+        exit_code = sed_stream_to_fd(0, 1, &program) == 0 ? 0 : 1;
     }
 
     for (i = s.argi; i < argc; ++i) {
@@ -672,5 +602,11 @@ int main(int argc, char **argv) {
         tool_close_input(fd, should_close);
     }
 
+    for (size_t j = 0; j < program.count; ++j) {
+        SedCommand *command = &program.commands[j];
+        tool_byte_buffer_free(&command->start.regex.normalized);
+        tool_byte_buffer_free(&command->end.regex.normalized);
+        tool_byte_buffer_free(&command->regex.normalized);
+    }
     return exit_code;
 }

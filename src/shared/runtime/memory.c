@@ -520,10 +520,7 @@ void rt_arena_reset(RtArena *arena) {
     arena->current = block;
     arena->unvisited = block ? block->next : 0;
     arena->largest_gap = 0;
-    while (block != 0) {
-        block->used = 0U;
-        block = block->next;
-    }
+    if (block) block->used = 0;
 }
 
 void rt_arena_destroy(RtArena *arena) {
@@ -565,23 +562,35 @@ static void *rt_arena_bump(RtArenaBlock *block, size_t size) {
     return block->data + offset;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void *rt_arena_advance(RtArena *arena, size_t size) {
-    RtArenaBlock *block = arena->unvisited;
-    /* Revisit earlier blocks only for a request that could use their tails. */
-    if (size <= arena->largest_gap) {
-        block = arena->blocks;
-        arena->largest_gap = 0;
-    } else if (arena->current) {
+    RtArenaBlock *block;
+    if (arena->current) {
         size_t gap = arena->current->size - arena->current->used;
         if (gap > arena->largest_gap) arena->largest_gap = gap;
     }
-    while (block && size > block->size - block->used) {
-        size_t gap = block->size - block->used;
-        if (gap > arena->largest_gap) arena->largest_gap = gap;
-        block = block->next;
+    /* Reusing a tail must never move the first-unvisited boundary back. */
+    if (size <= arena->largest_gap) {
+        size_t largest = 0;
+        for (block = arena->blocks; block != arena->unvisited; block = block->next) {
+            size_t gap = block->size - block->used;
+            if (gap >= size) {
+                arena->current = block;
+                return rt_arena_bump(block, size);
+            }
+            if (gap > largest) largest = gap;
+        }
+        arena->largest_gap = largest;
     }
-    /* A prepended new block has no unvisited successors this phase. */
-    arena->unvisited = block ? block->next : 0;
+    /* Rewind each retained block exactly once, on its first visit. */
+    while ((block = arena->unvisited) != 0) {
+        arena->unvisited = block->next;
+        block->used = 0;
+        if (block->size >= size) break;
+        if (block->size > arena->largest_gap) arena->largest_gap = block->size;
+    }
     if (block == 0) {
         size_t payload_size = size > arena->default_block_size ? size : arena->default_block_size;
         RtArenaBlock *next = rt_arena_new_block(payload_size);
@@ -728,4 +737,54 @@ void rt_sort(void *ptr, size_t n, size_t size, int (*cmp)(const void *, const vo
     size_t depth = 0;
     for (i = n; i > 1; i >>= 1) depth += 2;
     rt_partition_sort(base, n, size, cmp, depth);
+}
+
+static int rt_compare_names(const void *a, const void *b) {
+    return rt_strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+void rt_sort_strings(char **names, size_t count) {
+    if (!names || count < 2U || count > (size_t)-1 / sizeof(*names)) return;
+    if (count < 128U) {
+        rt_sort(names, count, sizeof(*names), rt_compare_names);
+        return;
+    }
+    size_t i = 1;
+    while (i < count && rt_strcmp(names[i - 1U], names[i]) <= 0) ++i;
+    if (i == count) return;
+
+    /* Skip only a prefix verified across every name, including shorter
+       strings. Bucket zero holds strings ending exactly at that prefix. */
+    size_t common = 0;
+    while (names[0][common] && names[0][common] == names[1][common]) ++common;
+    for (i = 2; common && i < count; ++i) {
+        if (rt_strncmp(names[0], names[i], common)) {
+            size_t j = 0;
+            while (j < common && names[0][j] == names[i][j]) ++j;
+            common = j;
+        }
+    }
+    char **scratch = rt_malloc_array(count, sizeof(*scratch));
+    if (!scratch) {
+        rt_sort(names, count, sizeof(*names), rt_compare_names);
+        return;
+    }
+    size_t ends[256] = {0};
+    for (i = 0; i < count; ++i) ++ends[(unsigned char)names[i][common]];
+    size_t sum = 0;
+    for (i = 0; i < 256; ++i) {
+        size_t n = ends[i];
+        ends[i] = sum;
+        sum += n;
+    }
+    for (i = 0; i < count; ++i) {
+        unsigned char c = (unsigned char)names[i][common];
+        scratch[ends[c]++] = names[i] + common + (c != 0);
+    }
+    for (i = 1; i < 256; ++i) {
+        size_t n = ends[i] - ends[i - 1];
+        if (n > 1) rt_sort(scratch + ends[i - 1], n, sizeof(*scratch), rt_compare_names);
+    }
+    for (i = 0; i < count; ++i) names[i] = scratch[i] - common - (i >= ends[0]);
+    rt_free(scratch);
 }

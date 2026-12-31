@@ -656,13 +656,6 @@ static int git_untracked_walk_push(GitUntrackedWalk *walk, const char *path) {
     return 0;
 }
 
-static int git_compare_path_strings(const void *left, const void *right) {
-    const char *const *left_path = (const char *const *)left;
-    const char *const *right_path = (const char *const *)right;
-
-    return rt_strcmp(*left_path, *right_path);
-}
-
 static int git_index_has_path_prefix(const GitIndex *index, const char *prefix) {
     size_t prefix_len = rt_strlen(prefix);
     size_t lo = 0U;
@@ -919,9 +912,7 @@ static int git_untracked_walk_collect(const GitRepo *repo, GitIndex *index, GitI
         git_untracked_walk_destroy(walk);
         return -1;
     }
-    if (walk->count > 1U) {
-        rt_sort(walk->paths, walk->count, sizeof(walk->paths[0]), git_compare_path_strings);
-    }
+    rt_sort_strings(walk->paths, walk->count);
     return 0;
 }
 

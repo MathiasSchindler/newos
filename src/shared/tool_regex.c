@@ -13,6 +13,8 @@ typedef struct {
     const char *ends[TOOL_REGEX_MAX_CAPTURES];
     unsigned long long *work_remaining;
     unsigned int frames;
+    unsigned int matched;
+    int has_branches;
 } ToolRegexCaptures;
 
 #define TOOL_REGEX_REPEAT_UNBOUNDED (~0ULL)
@@ -84,10 +86,8 @@ static size_t maximal_suffix(const unsigned char *s, size_t n, int reverse, size
     return split;
 }
 
-int tool_regex_prepare_literal(ToolRegexPattern *p, const char *pattern, size_t n, int ignore_case) {
-    if (!p || !pattern || n > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
-    *p = (ToolRegexPattern){.pattern = pattern, .length = n, .literal = 1, .ignore_case = ignore_case};
-    if (ignore_case || n < 3) return 0;
+static void factor_literal(ToolRegexPattern *p, const char *pattern, size_t n) {
+    if (n < 3) return;
     const unsigned char *s = (const unsigned char *)pattern;
     size_t period, other;
     size_t split = maximal_suffix(s, n, 0, &period);
@@ -100,12 +100,17 @@ int tool_regex_prepare_literal(ToolRegexPattern *p, const char *pattern, size_t 
     } else {
         p->shift = (unsigned int)(split > n - split ? split : n - split + 1);
     }
+}
+
+int tool_regex_prepare_literal(ToolRegexPattern *p, const char *pattern, size_t n, int ignore_case) {
+    if (!p || !pattern || n > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
+    *p = (ToolRegexPattern){.pattern = pattern, .length = n, .literal = 1, .ignore_case = ignore_case};
+    if (!ignore_case) factor_literal(p, pattern, n);
     return 0;
 }
 
-static const char *literal_find(const ToolRegexPattern *p, const char *text) {
-    const char *needle = p->pattern;
-    size_t n = p->length, split = p->split, memory = 0, known = 0;
+static const char *literal_find(const ToolRegexPattern *p, const char *needle, size_t n, const char *text) {
+    size_t split = p->split, memory = 0, known = 0;
     if (n < 3) {
         for (;;) {
             text += platform_string_span(text, (size_t)-1, (unsigned char)*needle);
@@ -151,12 +156,12 @@ static int tool_regex_search_literal(const ToolRegexPattern *prepared,
     unsigned char first;
 
     if (!pattern_len || !ignore_case) {
-        const char *hit = pattern_len ? literal_find(prepared, text + pos) : text + pos;
+        const char *hit = pattern_len ? literal_find(prepared, pattern, pattern_len, text + pos) : text + pos;
         if (!hit) return 0;
         *start_out = (size_t)(hit - text);
         *end_out = *start_out + pattern_len;
         if (captures_out != 0) {
-            rt_memset(captures_out, 0, sizeof(*captures_out));
+            captures_out->matched = 1U;
             captures_out->starts[0] = hit;
             captures_out->ends[0] = hit + pattern_len;
         }
@@ -188,7 +193,7 @@ static int tool_regex_search_literal(const ToolRegexPattern *prepared,
                 *start_out = pos;
                 *end_out = next;
                 if (captures_out != 0) {
-                    rt_memset(captures_out, 0, sizeof(*captures_out));
+                    captures_out->matched = 1U;
                     captures_out->starts[0] = text + pos;
                     captures_out->ends[0] = text + next;
                 }
@@ -241,7 +246,7 @@ static int tool_regex_search_simple_dot(const char *pattern,
             *start_out = pos;
             *end_out = end;
             if (captures_out != 0) {
-                rt_memset(captures_out, 0, sizeof(*captures_out));
+                captures_out->matched = 1U;
                 captures_out->starts[0] = text + pos;
                 captures_out->ends[0] = text + end;
             }
@@ -300,10 +305,6 @@ static int tool_regex_chars_equal(char lhs, char rhs, int ignore_case) {
 
 static int tool_regex_is_word_char(unsigned int ch) {
     return rt_unicode_is_word(ch);
-}
-
-static void tool_regex_clear_captures(ToolRegexCaptures *captures) {
-    rt_memset(captures, 0, sizeof(*captures));
 }
 
 static int tool_regex_consume_work(ToolRegexCaptures *captures) {
@@ -449,7 +450,7 @@ static size_t tool_regex_find_group_end(const char *pattern, size_t pos, size_t 
 static size_t tool_regex_group_index(const char *pattern, size_t group_pos) {
     size_t i = 0U;
     size_t count = 0U;
-    size_t end = rt_strlen(pattern);
+    size_t end = group_pos + 1U;
 
     while (i < end && i <= group_pos) {
         if (pattern[i] == '\\' && i + 1U < end) {
@@ -672,6 +673,7 @@ static int tool_regex_match_atom(const char *pattern,
             return 0;
         }
         if (group_index < TOOL_REGEX_MAX_CAPTURES) {
+            captures->matched |= 1U << group_index;
             captures->starts[group_index] = text;
             captures->ends[group_index] = group_end;
         }
@@ -684,15 +686,12 @@ static int tool_regex_match_atom(const char *pattern,
         if (pos + 2U < atom_end && pattern[pos + 2U] >= '0' && pattern[pos + 2U] <= '9') {
             capture_index = capture_index * 10U + (size_t)(pattern[pos + 2U] - '0');
         }
-        if (capture_index >= TOOL_REGEX_MAX_CAPTURES) return 0;
+        if (capture_index >= TOOL_REGEX_MAX_CAPTURES || !(captures->matched & (1U << capture_index))) return 0;
         const char *capture_start = captures->starts[capture_index];
         const char *capture_end = captures->ends[capture_index];
         size_t i = 0U;
         size_t length;
 
-        if (capture_start == 0 || capture_end == 0 || capture_end < capture_start) {
-            return 0;
-        }
         length = (size_t)(capture_end - capture_start);
         while (i < length) {
             if (text[i] == '\0' || !tool_regex_chars_equal(capture_start[i], text[i], ignore_case)) {
@@ -869,6 +868,7 @@ next_atom:
     if (!tool_regex_consume_work(captures)) return 0;
     while (pos >= end && tail) {
         if (tail->capture < TOOL_REGEX_MAX_CAPTURES) {
+            captures->matched |= 1U << tail->capture;
             captures->starts[tail->capture] = tail->start;
             captures->ends[tail->capture] = text;
         }
@@ -1033,7 +1033,7 @@ static int tool_regex_match_expression(const char *pattern,
                                        ToolRegexCaptures *captures,
                                        const ToolRegexTail *tail,
                                        const char **end_out) {
-    size_t branch_end = tool_regex_branch_end(pattern, pos, end);
+    size_t branch_end = captures->has_branches ? tool_regex_branch_end(pattern, pos, end) : end;
     if (branch_end == end) {
         return tool_regex_match_sequence(pattern, pos, end, text, origin, ignore_case, captures, tail, end_out);
     }
@@ -1059,20 +1059,35 @@ static int tool_regex_match_expression(const char *pattern,
 
 static int tool_regex_describe(ToolRegexPattern *prepared, const char *pattern, int ignore_case) {
     if (prepared == 0 || pattern == 0) return -1;
-    prepared->length = rt_strlen(pattern);
-    if (prepared->length > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
+    size_t length = rt_strlen(pattern);
+    if (length > TOOL_REGEX_MAX_PATTERN_BYTES) return -1;
     ToolRegexKind kind = tool_regex_classify(pattern);
     if (kind == REGEX_LITERAL)
-        return tool_regex_prepare_literal(prepared, pattern, prepared->length, ignore_case);
-    prepared->pattern = pattern;
-    prepared->literal = 0;
-    prepared->simple_dot = kind == REGEX_SIMPLE_DOT;
-    prepared->ignore_case = ignore_case;
-    int mandatory = !tool_contains_char("*+?{", pattern[1]) && !tool_contains_char(pattern, '|');
-    prepared->line_start = *pattern == '^' && mandatory;
-    /* Only skip to an unambiguous, mandatory ASCII atom. */
-    prepared->required_first = mandatory && (unsigned char)*pattern < 128U &&
-        !tool_contains_char("\\[](){}^$.*+?|", *pattern) ? (unsigned char)*pattern : 0;
+        return tool_regex_prepare_literal(prepared, pattern, length, ignore_case);
+    *prepared = (ToolRegexPattern){.pattern = pattern, .length = length,
+        .simple_dot = kind == REGEX_SIMPLE_DOT, .ignore_case = ignore_case,
+        .has_branches = tool_contains_char(pattern, '|')};
+    if (prepared->has_branches || prepared->simple_dot) return 0;
+    prepared->line_start = *pattern == '^' && !tool_contains_char("*+?{", pattern[1]);
+    if (ignore_case || prepared->line_start) return 0;
+
+    /* Only consume mandatory, one-byte atoms. A class such as [E] takes
+       three pattern bytes but consumes one input byte. */
+    size_t pos = 0;
+    while (pos < prepared->length && prepared->prefix_length < sizeof(prepared->prefix)) {
+        char ch = pattern[pos];
+        size_t next = pos + 1U;
+        if (ch == '[' && pos + 2U < prepared->length && pattern[pos + 2U] == ']' &&
+            !tool_contains_char("\\[]^", pattern[pos + 1U])) {
+            ch = pattern[pos + 1U];
+            next = pos + 3U;
+        } else if (tool_contains_char("\\[](){}^$.*+?|", ch)) break;
+        if ((unsigned char)ch >= 128U || tool_contains_char("*+?{", pattern[next])) break;
+        prepared->prefix[prepared->prefix_length++] = ch;
+        pos = next;
+    }
+    prepared->prefix_end = (unsigned char)pos;
+    factor_literal(prepared, prepared->prefix, prepared->prefix_length);
     return 0;
 }
 
@@ -1101,23 +1116,30 @@ static int tool_regex_match_prepared(const ToolRegexPattern *prepared,
         return tool_regex_search_simple_dot(pattern, text, search_start, ignore_case, start_out, end_out, captures_out);
     }
 
+    ToolRegexCaptures local;
+    ToolRegexCaptures *captures = captures_out ? captures_out : &local;
+    size_t prefix = ignore_case ? 0 : prepared->prefix_length;
     while (1) {
-        ToolRegexCaptures captures;
         const char *end_ptr = 0;
 
-        if (!ignore_case && prepared->required_first && text[pos] != (char)prepared->required_first) {
-            pos += platform_string_span(text + pos, (size_t)-1, prepared->required_first);
-            if (!text[pos]) break;
+        if (prefix) {
+            const char *hit = literal_find(prepared, prepared->prefix, prefix, text + pos);
+            if (!hit) break;
+            pos = (size_t)(hit - text);
         }
-        tool_regex_clear_captures(&captures);
-        captures.work_remaining = &work_remaining;
-        if (tool_regex_match_expression(pattern, 0U, pattern_end, text + pos, text, ignore_case, &captures, 0, &end_ptr)) {
-            captures.starts[0] = text + pos;
-            captures.ends[0] = end_ptr;
+        /* The mask makes stale capture slots inaccessible on every retry. */
+        captures->matched = 0;
+        captures->frames = 0;
+        captures->has_branches = prepared->has_branches;
+        captures->work_remaining = &work_remaining;
+        if (tool_regex_match_expression(pattern, prefix ? prepared->prefix_end : 0U, pattern_end,
+                                        text + pos + prefix, text, ignore_case, captures, 0, &end_ptr)) {
             *start_out = pos;
             *end_out = (size_t)(end_ptr - text);
-            if (captures_out != 0) {
-                *captures_out = captures;
+            if (captures_out) {
+                captures->matched |= 1U;
+                captures->starts[0] = text + pos;
+                captures->ends[0] = end_ptr;
             }
             return 1;
         }
@@ -1191,6 +1213,13 @@ static int tool_regex_normalize_bre(const char *pattern, ToolByteBuffer *normali
         i += 1U;
     }
     return tool_byte_buffer_terminate(normalized);
+}
+
+int tool_regex_prepare_bre(ToolRegexPattern *prepared, const char *pattern, ToolByteBuffer *normalized) {
+    if (!prepared || !pattern || !normalized) return -1;
+    normalized->size = 0;
+    if (tool_regex_normalize_bre(pattern, normalized)) return -1;
+    return tool_regex_prepare(prepared, (const char *)normalized->data);
 }
 
 int tool_regex_prepare_ex(ToolRegexPattern *prepared, const char *pattern, int ignore_case,
@@ -1274,37 +1303,6 @@ static int tool_regex_append_text(char *buffer, size_t buffer_size, size_t *used
     return 0;
 }
 
-static int tool_regex_replace_literal(const ToolRegexPattern *pattern,
-                                      const char *replacement,
-                                      size_t replacement_len,
-                                      const char *input,
-                                      int global,
-                                      char *output,
-                                      size_t output_size,
-                                      int *changed_out) {
-    size_t in_pos = 0U;
-    size_t out_pos = 0U;
-    int changed = 0;
-
-    output[0] = '\0';
-    while (input[in_pos] != '\0') {
-        size_t match_start = 0U;
-        size_t match_end = 0U;
-
-        if (!tool_regex_search_literal(pattern, input, in_pos, 0, &match_start, &match_end, 0)) break;
-        if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, match_start - in_pos) != 0 ||
-            tool_regex_append_text(output, output_size, &out_pos, replacement, replacement_len) != 0) {
-            return -1;
-        }
-        changed = 1;
-        in_pos = match_end;
-        if (!global) break;
-    }
-    if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, rt_strlen(input + in_pos)) != 0) return -1;
-    if (changed_out != 0) *changed_out = changed;
-    return 0;
-}
-
 static int tool_regex_append_replacement(char *buffer,
                                          size_t buffer_size,
                                          size_t *used,
@@ -1312,10 +1310,10 @@ static int tool_regex_append_replacement(char *buffer,
                                          const ToolRegexCaptures *captures) {
     size_t i = 0U;
 
-    while (replacement != 0 && replacement[i] != '\0') {
+    while (replacement[i] != '\0') {
         if (replacement[i] == '&') {
-            if (captures != 0 && captures->starts[0] != 0 && captures->ends[0] != 0 &&
-                tool_regex_append_text(buffer, buffer_size, used, captures->starts[0], (size_t)(captures->ends[0] - captures->starts[0])) != 0) {
+            if (tool_regex_append_text(buffer, buffer_size, used, captures->starts[0],
+                                       (size_t)(captures->ends[0] - captures->starts[0])) != 0) {
                 return -1;
             }
             i += 1U;
@@ -1333,8 +1331,8 @@ static int tool_regex_append_replacement(char *buffer,
                     capture_index = capture_index * 10U + (size_t)(replacement[i + 2U] - '0');
                     consumed += 1U;
                 }
-                if (captures != 0 && capture_index < TOOL_REGEX_MAX_CAPTURES &&
-                    captures->starts[capture_index] != 0 && captures->ends[capture_index] != 0 &&
+                if (capture_index < TOOL_REGEX_MAX_CAPTURES &&
+                    (captures->matched & (1U << capture_index)) &&
                     tool_regex_append_text(buffer,
                                            buffer_size,
                                            used,
@@ -1345,11 +1343,7 @@ static int tool_regex_append_replacement(char *buffer,
                 i += consumed;
                 continue;
             } else {
-                if (code == '&' || code == '\\') {
-                    decoded = code;
-                } else {
-                    (void)tool_regex_decode_escape(code, &decoded);
-                }
+                (void)tool_regex_decode_escape(code, &decoded);
                 if (tool_regex_append_text(buffer, buffer_size, used, &decoded, 1U) != 0) {
                     return -1;
                 }
@@ -1358,17 +1352,18 @@ static int tool_regex_append_replacement(char *buffer,
             continue;
         }
 
-        if (tool_regex_append_text(buffer, buffer_size, used, replacement + i, 1U) != 0) {
+        size_t start = i++;
+        while (replacement[i] && replacement[i] != '\\' && replacement[i] != '&') ++i;
+        if (tool_regex_append_text(buffer, buffer_size, used, replacement + start, i - start) != 0) {
             return -1;
         }
-        i += 1U;
     }
 
     return 0;
 }
 
 int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *replacement, const char *input,
-                                int global, char *output, size_t output_size, int *changed_out) {
+                                int global, char *output, size_t output_size, int *changed_out, size_t *length_out) {
     size_t in_pos = 0U;
     size_t out_pos = 0U;
     int changed = 0;
@@ -1384,12 +1379,13 @@ int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *rep
 
     if (pattern->length == 0U) {
         output[0] = '\0';
-        return tool_regex_append_text(output, output_size, &out_pos, input, rt_strlen(input)) ? TOOL_REGEX_OUTPUT_FULL : 0;
+        if (tool_regex_append_text(output, output_size, &out_pos, input, rt_strlen(input))) return TOOL_REGEX_OUTPUT_FULL;
+        if (length_out) *length_out = out_pos;
+        return 0;
     }
-    if (!pattern->ignore_case && pattern->literal && tool_regex_is_plain_replacement(replacement)) {
-        return tool_regex_replace_literal(pattern, replacement, rt_strlen(replacement),
-                                          input, global, output, output_size, changed_out) ? TOOL_REGEX_OUTPUT_FULL : 0;
-    }
+    int plain = tool_regex_is_plain_replacement(replacement);
+    size_t literal_length = plain ? rt_strlen(replacement) : 0;
+    int literal = !pattern->ignore_case && pattern->literal && plain;
 
     output[0] = '\0';
     while (1) {
@@ -1397,14 +1393,22 @@ int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *rep
         size_t match_end = 0U;
         ToolRegexCaptures captures;
 
-        int found = tool_regex_match_prepared(pattern, input, pattern->ignore_case, in_pos,
-                                              &match_start, &match_end, &captures);
-        if (found < 0) return -1;
-        if (!found) break;
+        if (literal) {
+            const char *hit = literal_find(pattern, pattern->pattern, pattern->length, input + in_pos);
+            if (!hit) break;
+            match_start = (size_t)(hit - input);
+            match_end = match_start + pattern->length;
+        } else {
+            int found = tool_regex_match_prepared(pattern, input, pattern->ignore_case, in_pos,
+                                                  &match_start, &match_end, plain ? 0 : &captures);
+            if (found < 0) return -1;
+            if (!found) break;
+        }
 
         if (!(after_nonempty && match_start == in_pos && match_end == match_start)) {
             if (tool_regex_append_text(output, output_size, &out_pos, input + in_pos, match_start - in_pos) ||
-                tool_regex_append_replacement(output, output_size, &out_pos, replacement, &captures))
+                (plain ? tool_regex_append_text(output, output_size, &out_pos, replacement, literal_length) :
+                         tool_regex_append_replacement(output, output_size, &out_pos, replacement, &captures)))
                 return TOOL_REGEX_OUTPUT_FULL;
             changed = 1;
         }
@@ -1427,6 +1431,7 @@ int tool_regex_replace_prepared(const ToolRegexPattern *pattern, const char *rep
     if (changed_out != 0) {
         *changed_out = changed;
     }
+    if (length_out) *length_out = out_pos;
     return 0;
 }
 
@@ -1435,7 +1440,7 @@ int tool_regex_replace(const char *pattern, const char *replacement, const char 
     ToolRegexPattern prepared;
     if (tool_regex_prepare(&prepared, pattern)) return -1;
     prepared.ignore_case = ignore_case;
-    return tool_regex_replace_prepared(&prepared, replacement, input, global, output, output_size, changed_out) ? -1 : 0;
+    return tool_regex_replace_prepared(&prepared, replacement, input, global, output, output_size, changed_out, 0) ? -1 : 0;
 }
 
 int tool_regex_replace_ex(const char *pattern,
@@ -1447,32 +1452,35 @@ int tool_regex_replace_ex(const char *pattern,
                           char *output,
                           size_t output_size,
                           int *changed_out) {
-    ToolByteBuffer normalized;
-    int result;
-
     if (extended) return tool_regex_replace(pattern, replacement, input, ignore_case, global, output, output_size, changed_out);
-    tool_byte_buffer_init(&normalized);
-    if (tool_regex_normalize_bre(pattern, &normalized) != 0) {
-        tool_byte_buffer_free(&normalized);
-        return -1;
+    ToolByteBuffer normalized = {0};
+    ToolRegexPattern prepared;
+    int result = tool_regex_prepare_bre(&prepared, pattern, &normalized);
+    if (!result) {
+        prepared.ignore_case = ignore_case;
+        result = tool_regex_replace_prepared(&prepared, replacement, input, global, output, output_size, changed_out, 0);
     }
-    result = tool_regex_replace((const char *)normalized.data, replacement, input, ignore_case, global, output, output_size, changed_out);
     tool_byte_buffer_free(&normalized);
-    return result;
+    return result ? -1 : 0;
 }
 
 int tool_wildcard_match(const char *pattern, const char *text) {
-    if (pattern[0] == '\0') {
-        return text[0] == '\0';
+    /* A later star can absorb anything an earlier star could retry. */
+    const char *star = 0, *retry = 0;
+    while (*text) {
+        if (*pattern == '*') {
+            do ++pattern; while (*pattern == '*');
+            if (!*pattern) return 1;
+            star = pattern;
+            retry = text;
+        } else if (*pattern == '?' || *pattern == *text) {
+            ++pattern;
+            ++text;
+        } else if (star) {
+            pattern = star;
+            text = ++retry;
+        } else return 0;
     }
-
-    if (pattern[0] == '*') {
-        return tool_wildcard_match(pattern + 1, text) || (text[0] != '\0' && tool_wildcard_match(pattern, text + 1));
-    }
-
-    if (pattern[0] == '?') {
-        return text[0] != '\0' && tool_wildcard_match(pattern + 1, text + 1);
-    }
-
-    return pattern[0] == text[0] && tool_wildcard_match(pattern + 1, text + 1);
+    while (*pattern == '*') ++pattern;
+    return !*pattern;
 }

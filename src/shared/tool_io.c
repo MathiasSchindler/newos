@@ -129,11 +129,13 @@ void tool_record_reader_init(ToolRecordReader *reader, int fd, char delimiter) {
     reader->chunk_len = 0;
     reader->chunk_pos = 0;
     reader->eof = 0;
+    reader->record_length = 0;
 }
 
 int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *record, int *has_record_out) {
     if (reader == 0 || record == 0 || has_record_out == 0) return -1;
     record->size = 0U;
+    reader->record_length = 0;
     *has_record_out = 0;
 
     while (!reader->eof) {
@@ -157,6 +159,7 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
         if (reader->chunk_pos < reader->chunk_len) {
             ++reader->chunk_pos;
             record->data[record->size] = 0;
+            reader->record_length = record->size;
             *has_record_out = 1;
             return 0;
         }
@@ -164,6 +167,7 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
 
     if (record->size != 0U) {
         record->data[record->size] = 0;
+        reader->record_length = record->size;
         *has_record_out = 1;
     }
     return 0;
@@ -172,10 +176,12 @@ int tool_record_reader_next_buffer(ToolRecordReader *reader, ToolByteBuffer *rec
 int tool_record_reader_next(ToolRecordReader *reader, char *record, size_t record_size, int *has_record_out) {
     size_t length = 0U;
 
-    if (record_size == 0U || has_record_out == 0) {
+    if (!reader || !record || record_size == 0U || has_record_out == 0) {
         return -1;
     }
 
+    reader->record_length = 0;
+    *has_record_out = 0;
     while (!reader->eof) {
         if (reader->chunk_pos >= reader->chunk_len) {
             reader->chunk_len = platform_read(reader->fd, reader->chunk, sizeof(reader->chunk));
@@ -202,6 +208,7 @@ int tool_record_reader_next(ToolRecordReader *reader, char *record, size_t recor
         if (span < available) {
             ++reader->chunk_pos;
             record[length] = '\0';
+            reader->record_length = length;
             *has_record_out = 1;
             return 0;
         }
@@ -209,11 +216,11 @@ int tool_record_reader_next(ToolRecordReader *reader, char *record, size_t recor
 
     if (length > 0U) {
         record[length] = '\0';
+        reader->record_length = length;
         *has_record_out = 1;
         return 0;
     }
 
-    *has_record_out = 0;
     return 0;
 }
 

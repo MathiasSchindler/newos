@@ -244,10 +244,11 @@ the arena continues at the first unvisited block unless a previously skipped
 gap may fit. A new block goes at the head of the list without restarting
 the scan. This avoids repeatedly walking exhausted blocks for uniform sizes.
 Passing `0` as `default_block_size` selects the runtime default. `rt_arena_reset`
-rewinds all allocations in existing backing blocks as a group. Subsequent
-allocations start at the newest block and reuse retained space before obtaining
-more pages. Blocks remain attached
-until `rt_arena_destroy` returns their backing pages to the platform.
+invalidates all allocations in constant time. It rewinds the newest block
+immediately and each other retained block only on its first visit in the
+new phase. Reusing a gap in an active block does not move the unvisited
+boundary. Blocks remain attached until `rt_arena_destroy` returns their
+backing pages to the platform.
 
 The font renderer uses one arena per font for sample-event and scanline scratch.
 Each render resets that arena on entry and exit, including failure paths;

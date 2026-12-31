@@ -17,6 +17,8 @@ make benchmark-runtime
 make benchmark-runtime RUNTIME_BENCH_ARGS='--rounds 9 --ms 4'
 make benchmark-runtime RUNTIME_BENCH_ARGS='--filter move. --rounds 9'
 make benchmark-runtime RUNTIME_BENCH_ARGS='--filter alloc.double --rounds 7 --ms 5'
+make benchmark-runtime RUNTIME_BENCH_ARGS='--filter json. --rounds 6'
+make benchmark-runtime RUNTIME_BENCH_ARGS='--filter record. --rounds 6'
 ```
 
 Use the normal project build dependencies and Python 3 (standard library
@@ -46,15 +48,15 @@ unselected timed batches, not all fixture setup or safety checks. Filtering
 changes allocator and cache history. Compare runs with **identical filters**.
 `pool.four` and `pool.sized` require platform worker support. Unsupported
 worker rows are omitted, not substituted with serial results. With native
-workers and a serial hosted backend the matrix is 344 native, 336 hosted
-and 264 libc cases.
+workers and a serial hosted backend the matrix is 402 native, 394 hosted
+and 275 libc cases.
 
 ## Measurement protocol
 
 - The default is seven rounds. Each round starts a fresh process per engine,
   rotating engine order. Keep other workloads idle. A multiple of three rounds
   balances positions. `--rounds` accepts 1–101; `--ms` accepts 1–100.
-- [The timer](bench.c#L67) checks one warm-up, grows a repetition batch to
+- [The timer](bench.c#L68) checks one warm-up, grows a repetition batch to
   at least the requested calibration duration (default 3 ms), **discards**
   calibration and times a fresh batch of that size. Actual times can deviate
   from the target. The case order inside a process is fixed.
@@ -110,6 +112,28 @@ inputs. `size` means bytes unless noted.
 | `write`, `line` | Send 64 KiB in chunks of `size` to `/dev/null`, or emit `size` copies of a 13-byte line. Buffered versions include the final flush. The libc direct reference uses `write`. |
 | `pool.serial`, `pool.four`, `pool.sized` | Reuse an initialized pool to sum `size` 256-byte blocks, including dispatch, joining and reducing the subtotals. Compare `pool.sized` (byte-aware grain) with `pool.four` (explicit grain 1) on the same four-worker pool. Width is not a guarantee all workers ran. |
 | `pool.serial.heap`, `pool.four.heap`, `pool.serial.arena`, `pool.four.arena` | Allocate and check `size` 64-byte objects in batches of 64. Compare individual frees on the shared heap with resets in the worker's private arena. Each timing covers 32,768 objects, not one allocation. The arena alternative requires a shared lifetime within each batch. |
+
+## Tool-shaped comparisons
+
+These probes call the shared helpers, not command entry points. Compare rows
+from the same run. For a filtered comparison, use the common prefix (for
+example, `--filter arena.`), so both the control and the variant run.
+
+| Cases | Work per operation and what to compare |
+| --- | --- |
+| `scan.records` | Walk 64 KiB by repeatedly finding the next newline, like `sort` record framing. `size` is the stride (8, 80 or 4,096 bytes). The 80-byte case ends with an unterminated fragment. The libc control uses `memchr`. |
+| `parse.field.*` | Parse `-1250` as an integer, fixed-point or exponent field, or as the prefix of `-1250ms`, as in AWK numeric conversion. `size` is input length; bytes/op counts the consumed prefix. Compare `tool_decimal_value` with `strtod` on these exact values, not as interchangeable grammars. |
+| `sort.names.early`, `sort.names.shared` | Restore and sort `size` shuffled name pointers with `rt_sort_strings`, as in shell glob expansion. The same 95-byte names differ in their first or last two bytes. The libc control uses `qsort` and `strcmp`; this is not the `sort` command's private engine. |
+| `builtin.*` | One `sh` builtin-name lookup: `cd`, `printf` or a miss (`printfx`). This excludes argument expansion and execution. |
+| `glob.suffix`, `glob.retry`, `glob.hit` | Match a path with `size` copies of `src/`. Compare `*.c` and `*src/*src/*.c` on a `unit.h` miss, then the latter on `unit.c`. Exercises iterative wildcard retries in `find`, `rg` and archive filters, not shell bracket expressions. |
+| `regex.anchored`, `regex.prepare_search` | Match `item123` with `^[a-z]+[0-9]+$`, reusing a prepared pattern versus preparing on every call. |
+| `regex.rare`, `regex.class_start`, `regex.frequent` | Find `ERROR123` at the end of 4 KiB. Compare `ERROR[0-9]+` and `[E]RROR[0-9]+` on the same `x` padding, then the first pattern on `E` padding. This separates candidate frequency from pattern shape. |
+| `replace.literal`, `replace.capture` | Globally change `size` copies of `foo-42;` to `id-42;` with a prepared literal or a captured digit run and backreference, as in `ed`. Output is checked byte for byte. |
+| `cluster.ascii`, `cluster.mixed`, `cluster.ansi` | Traverse 1,024 terminal text units with `rt_text_next_cluster` as used by `rev` and `column`. Inputs are ASCII, a mix of ASCII, combining, CJK and joined emoji, or styled text. An ANSI escape counts as one unit, not one visible cell. |
+| `arena.after_peak` | Reset and allocate 64 objects after a 65,536-object phase. Compare `arena.64B` at size 64 to isolate the cost of retaining a large arena. Priming is not timed. |
+| `fields.growing`, `fields.reused` | Scan tab-separated seven-byte fields and append a pointer and length for each to a `ToolArray`, as in `join`. Compare freeing and rebuilding the array each row with resetting its count and retaining capacity. `size` is row bytes, including tabs. |
+| `record.fixed`, `record.fixed_strlen` | Same 256 KiB file and strides as `record.stride` where the records fit a 32 KiB buffer. Compare consuming `reader.record_length` with rescanning each record using `rt_strlen`. Compare these two rows in the same run; older `record.fixed` probes used the fixture's expected length. |
+| `json.plain.*`, `json.escaped.*` | Write a 64- or 1,024-byte input as a quoted JSON string to `/dev/null`. `direct` uses the internally buffered writer used by `bc` and `man`; `batched` uses `tool_json_append_string` into a reused buffer followed by one `rt_write_all`. Both outputs are checked against a separate expected encoding in a temporary file. Bytes/op counts input, not expanded output. Timed fixtures contain no embedded NUL; a separate check exercises explicit lengths and escaping across a flush. |
 
 When extending the suite, give the case a stable name and size, specify the
 logical byte count (zero when not meaningful), provide an independent

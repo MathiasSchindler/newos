@@ -218,7 +218,7 @@ static int replace(const Substitution *sub, const char *line, size_t length, Too
     if (tool_byte_buffer_reserve(scratch, length + 1U)) return -1;
     for (;;) {
         int rc = tool_regex_replace_prepared(&sub->pattern, sub->replacement, line, sub->global,
-                                            (char *)scratch->data, scratch->capacity, &changed);
+                                            (char *)scratch->data, scratch->capacity, &changed, &scratch->size);
         if (!rc) return changed;
         if (rc != TOOL_REGEX_OUTPUT_FULL || scratch->capacity > (size_t)-1 / 2U ||
             tool_byte_buffer_reserve(scratch, scratch->capacity * 2U)) return -1;
@@ -263,7 +263,7 @@ static int edit_range(Editor *ed, size_t first, size_t end, char *expr) {
         }
         if (tool_byte_buffer_append(&staged, ed->text.data + copy_from, start - copy_from)) goto done;
         if (op == 's') {
-            if (tool_byte_buffer_append_cstr(&staged, (char *)scratch.data) ||
+            if (tool_byte_buffer_append(&staged, scratch.data, scratch.size) ||
                 tool_byte_buffer_append_char(&staged, '\n')) goto done;
             current = i + 1U;
         } else current = i + 1U - deleted++;

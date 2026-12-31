@@ -25,8 +25,9 @@ const char *tool_shell_builtin_name(size_t index) {
 }
 
 int tool_is_shell_builtin_name(const char *name) {
+    if (!name || !*name) return 0;
     for (size_t i = 0; i < sizeof(builtin_names) / sizeof(builtin_names[0]); ++i)
-        if (!rt_strcmp(name, builtin_names[i])) return 1;
+        if (name[0] == builtin_names[i][0] && !rt_strcmp(name + 1, builtin_names[i] + 1)) return 1;
     return 0;
 }
 
