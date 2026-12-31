@@ -336,7 +336,7 @@ static int external(ShCommand *cmd) {
     return 126;
 }
 
-static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
+static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, ToolBuiltin id, int child) {
     int saved[3] = {-1, -1, -1};
     SavedVar *restore = 0;
     if (!child && cmd->argc && env->argc) {
@@ -346,8 +346,8 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
     }
     int status = 0, output_fd = 1;
     int direct = !child && !env->argc && cmd->argc &&
-                 (!rt_strcmp(cmd->argv[0], "printf") || !rt_strcmp(cmd->argv[0], "echo") ||
-                  !rt_strcmp(cmd->argv[0], "cat")) &&
+                 (id == TOOL_BUILTIN_PRINTF || id == TOOL_BUILTIN_ECHO ||
+                  id == TOOL_BUILTIN_CAT || id == TOOL_BUILTIN_WC) &&
                  !sh_lookup_shell_function(cmd->argv[0]);
     if (redirects(node->words, child ? 0 : saved, direct ? &output_fd : 0)) {
         rt_write_line(2, "sh: redirection failed");
@@ -360,7 +360,7 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, int child) {
     else {
         ShNode *body = sh_lookup_shell_function(cmd->argv[0]);
         if (body) status = sh_call(body, cmd);
-        else if (sh_can_run_builtin(cmd)) status = sh_builtin(cmd, output_fd);
+        else if (id != TOOL_BUILTIN_NONE) status = sh_builtin(cmd, id, output_fd);
         else status = external(cmd);
     }
     if (output_fd >= 0 && output_fd != 1 && platform_close(output_fd)) {
@@ -406,9 +406,14 @@ static int pipeline(ShNode *first) {
         if (n->type == SH_SIMPLE && arguments(n, &args, &env)) {
             rt_write_line(2, "sh: expansion failed");
             status = 2;
-        } else if (count == 1 && !background && n->type != SH_SUB &&
-                   (!args.argc || sh_can_run_builtin(&args) || sh_lookup_shell_function(args.argv[0]))) {
-            status = run_stage(n, &args, &env, 0);
+            sh_free_args(&args);
+            sh_free_args(&env);
+            break;
+        }
+        ToolBuiltin id = sh_resolve_builtin(&args);
+        if (count == 1 && !background && n->type != SH_SUB &&
+            (!args.argc || id != TOOL_BUILTIN_NONE || sh_lookup_shell_function(args.argv[0]))) {
+            status = run_stage(n, &args, &env, id, 0);
         } else if (n->pipe && platform_create_pipe(pipe)) {
             rt_write_line(2, "sh: pipe creation failed");
             status = 1;
@@ -425,7 +430,7 @@ static int pipeline(ShNode *first) {
                     if (platform_replace_fd(pipe[1], 1) < 0) platform_exit_child(126);
                     platform_close(pipe[1]);
                 }
-                child_exit(run_stage(n, &args, &env, 1));
+                child_exit(run_stage(n, &args, &env, id, 1));
             }
             if (pid < 0) { rt_write_line(2, "sh: cannot start process"); status = 1; }
             else pids[launched++] = pid;

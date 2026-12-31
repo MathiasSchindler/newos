@@ -14,26 +14,28 @@ static int tool_strings_equal_ignore_case(const char *left, const char *right) {
     return left[i] == '\0' && right[i] == '\0';
 }
 
-static const char builtin_names[][9] = {
-    "cd","exit","jobs","history","fg","bg","export","unset","command","alias","set","shift",
-    ":",".","return","break","continue","wait","read","trap","ulimit","true","false","echo","printf","test","[",
-    "pwd","dirname","basename","cat","cmp"
-};
+#define TOOL_BUILTIN_NAME(id, text) text,
+static const char builtin_names[][9] = { TOOL_SHELL_BUILTINS(TOOL_BUILTIN_NAME) };
+#undef TOOL_BUILTIN_NAME
 
 const char *tool_shell_builtin_name(size_t index) {
     return index < sizeof(builtin_names) / sizeof(builtin_names[0]) ? builtin_names[index] : 0;
 }
 
-int tool_is_shell_builtin_name(const char *name) {
-    if (!name || !*name) return 0;
+ToolBuiltin tool_shell_builtin_id(const char *name) {
+    if (!name || !*name) return TOOL_BUILTIN_NONE;
     for (size_t i = 0; i < sizeof(builtin_names) / sizeof(builtin_names[0]); ++i) {
         const char *candidate = builtin_names[i];
         if (name[0] != candidate[0]) continue;
         size_t j = 1;
         while (candidate[j] && candidate[j] == name[j]) ++j;
-        if (candidate[j] == name[j]) return 1;
+        if (candidate[j] == name[j]) return (ToolBuiltin)(i + 1);
     }
-    return 0;
+    return TOOL_BUILTIN_NONE;
+}
+
+int tool_is_shell_builtin_name(const char *name) {
+    return tool_shell_builtin_id(name) != TOOL_BUILTIN_NONE;
 }
 
 int tool_resolve_user_id(const char *text, unsigned int *uid_out) {

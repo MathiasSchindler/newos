@@ -2,9 +2,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define MKDIR_PATH_CAPACITY 1024
-#define MKDIR_DEFAULT_MODE 0755U
-
 static void print_usage(const char *program_name) {
     rt_write_cstr(2, "Usage: ");
     rt_write_cstr(2, program_name);
@@ -41,48 +38,11 @@ static int parse_mode_arg(const char *text, unsigned int *mode_out) {
     return tool_apply_symbolic_mode(text, 0777U, TOOL_SYMBOLIC_MODE_X_ALWAYS, mode_out);
 }
 
-static int make_one_directory(const char *path, int create_parents, unsigned int mode) {
-    if (!create_parents) {
-        return platform_make_directory(path, mode) == 0 ? 0 : -1;
-    }
-
-    {
-        char buffer[MKDIR_PATH_CAPACITY];
-        size_t len = rt_strlen(path);
-        size_t i;
-
-        if (len + 1 > sizeof(buffer)) {
-            return -1;
-        }
-
-        memcpy(buffer, path, len + 1);
-
-        for (i = 1; buffer[i] != '\0'; ++i) {
-            if (buffer[i] == '/') {
-                buffer[i] = '\0';
-                if (buffer[0] != '\0' && !tool_path_is_directory(buffer)) {
-                    if (platform_make_directory(buffer, mode) != 0 && !tool_path_is_directory(buffer)) {
-                        return -1;
-                    }
-                }
-                buffer[i] = '/';
-            }
-        }
-
-        if (platform_make_directory(buffer, mode) != 0 && !tool_path_is_directory(buffer)) {
-            return -1;
-        }
-    }
-
-    return 0;
-}
-
 int main(int argc, char **argv) {
     int create_parents = 0;
     int verbose = 0;
-    unsigned int mode = MKDIR_DEFAULT_MODE;
+    unsigned int mode = TOOL_MKDIR_DEFAULT_MODE;
     int first_path_index = 1;
-    int exit_code = 0;
     int i;
 
     for (i = 1; i < argc; ++i) {
@@ -124,16 +84,5 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    for (i = first_path_index; i < argc; ++i) {
-        if (make_one_directory(argv[i], create_parents, mode) != 0) {
-            rt_write_cstr(2, "mkdir: cannot create ");
-            rt_write_line(2, argv[i]);
-            exit_code = 1;
-        } else if (verbose) {
-            rt_write_cstr(1, "created directory ");
-            rt_write_line(1, argv[i]);
-        }
-    }
-
-    return exit_code;
+    return tool_mkdir_paths(argc - first_path_index, argv + first_path_index, create_parents, mode, verbose);
 }

@@ -317,12 +317,25 @@ test: $(DEFAULT_ALL_TARGETS) $(TEST_MATH_TARGETS) $(TEST_RUNTIME_TARGETS)
 
 # Run against the selected tree in place, including when benchmarking a frozen build.
 NEWOS_TEST_BUILD_DIR ?= $(TEST_FREESTANDING_BUILD_DIR)
-.PHONY: test-phase1 benchmark-startup benchmark-startup-cold
+.PHONY: test-phase1 benchmark-startup benchmark-startup-cold benchmark-launch benchmark-loader
 test-phase1:
 	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" PHASE1_JOBS=$(PHASE1_JOBS) sh tests/phase1/run_phase1_tests.sh $(PHASE1_FILTER)
 
 benchmark-startup:
 	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" sh tests/benchmarks/startup.sh
+
+LAUNCH_ROUNDS ?= 21
+benchmark-launch: $(addprefix $(TEST_FREESTANDING_BUILD_DIR)/,launchbench true false echo printf basename cat head wc mkdir sh)
+	@$(TEST_FREESTANDING_BUILD_DIR)/launchbench "$(abspath $(TEST_FREESTANDING_BUILD_DIR))" "$(LAUNCH_ROUNDS)"
+
+LOADER_IMAGES ?= 4
+ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+benchmark-loader: $(BUILD_DIR)/linker
+	@sh tests/benchmarks/macos_loader.sh "$(LOADER_IMAGES)" "$(MACOS_FREESTANDING_CC)" "$<" "$(MACOS_FREESTANDING_SDKROOT)"
+else
+benchmark-loader:
+	@echo "benchmark-loader requires macOS arm64" >&2; exit 1
+endif
 
 test-selfhost: selfhost
 	NEWOS_INCEPTION_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" sh ./tests/suites/inception.sh
@@ -461,8 +474,8 @@ $(TARGET_BUILD_DIR)/.ssh_core_check: $(SSH_CLIENT_SOURCES) src/shared/ssh/ssh_co
 $(BUILD_DIR)/sh: src/tools/sh.c $(SHARED_SOURCES) $(SHELL_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/tools/sh/shell_shared.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_CFLAGS) $< $(SHARED_SOURCES) $(SHELL_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
 
-$(TARGET_BUILD_DIR)/sh: src/tools/sh.c $(TARGET_REUSABLE_OBJECTS) $(SHELL_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/tools/sh/shell_shared.h $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)
-	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(SHELL_SOURCES) $(TARGET_REUSABLE_OBJECTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
+$(TARGET_BUILD_DIR)/sh: src/tools/sh.c $(FREESTANDING_REUSABLE_INPUTS) $(SHELL_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/tools/sh/shell_shared.h $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)
+	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(SHELL_SOURCES) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 $(BUILD_DIR)/ncc: src/tools/ncc.c $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(COMPILER_IMPL_INCLUDES) src/compiler/source_manifest.h $(SHARED_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/compiler/backend.h src/compiler/backend_internal.h src/compiler/compiler.h src/compiler/object_writer.h src/compiler/source.h src/compiler/lexer.h src/compiler/ir.h src/compiler/parser.h src/compiler/preprocessor.h src/compiler/semantic.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_NCC_CFLAGS) $< $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
@@ -582,6 +595,13 @@ $(call macos_objects,$(MACOS_FREESTANDING_AWK_SOURCES)): src/tools/awk/awk_impl.
 
 $(MACOS_BUILD_DIR)/toolsharedtest: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(MACOS_BUILD_DIR)/.obj/$(TOOLSHAREDTEST_SOURCE:.c=.lto.o) $(MACOS_COMMON_OBJECTS)
+
+$(MACOS_BUILD_DIR)/.obj/tests/benchmarks/launch.lto.o: src/arch/aarch64/macos/syscall.h
+$(MACOS_BUILD_DIR)/launchbench: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(call macos_objects,tests/benchmarks/launch.c) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
+	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(filter %.o,$^)
+
+$(TARGET_BUILD_DIR)/launchbench: tests/benchmarks/launch.c $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) | $(TARGET_BUILD_DIR)
+	$(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 RUNTIME_BENCH_SRC := tests/runtime/bench.c tests/runtime/workloads.c
 RUNTIME_BENCH_DEPS := tests/runtime/bench.h src/shared/concurrency.h
@@ -897,7 +917,7 @@ $(addprefix $(INCEPTION_BUILD_DIR)/,$(INCEPTION_UNICODE_TOOLS)): $(INCEPTION_BUI
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(INCEPTION_REUSABLE_OBJECTS) $(INCEPTION_UNICODE_OBJECT) $(PROFILE_RUNTIME_SOURCE) $(TARGET_ARCH_DIR)/syscall_stubs.S $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/base64 $(MACOS_BUILD_DIR)/.obj/src/tools/base64.lto.o): src/platform/common/base64.h src/arch/aarch64/base64.h
-$(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o): src/platform/common/wc.h src/arch/aarch64/wc.h
+$(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_wc.h src/platform/common/wc.h src/arch/aarch64/wc.h
 $(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)

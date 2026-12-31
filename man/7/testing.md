@@ -45,6 +45,10 @@ changes.
   for prebuilt commands. `make benchmark-startup-cold` separately links
   and measures a fresh freestanding probe. Both use the selected tree's `time`;
   see the [benchmark instructions](../../tests/benchmarks/README.md)
+- `make -s benchmark-launch` — raw wall-clock intervals for a persistent
+  freestanding launcher, external tools and resident shell batches. On
+  macOS arm64, `make -s benchmark-loader` separates first launches, copies,
+  relinks and suspended starts. See [launch profiling](../../tests/benchmarks/README.md#launch-profiling).
 - `make benchmark-expack` — Linux x86-64 compression size, packing time and
   raw versus packed compiler workloads, with byte-for-byte object checks.
   Set `EXPACK_MODES='best all' NEWOS_EXPACK_TIMINGS=1` for the runnable

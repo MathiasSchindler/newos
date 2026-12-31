@@ -352,6 +352,37 @@ int tool_should_replace_path(const char *source_path, const char *target_path, i
     return 1;
 }
 
+static int make_one_directory(const char *path, int parents, unsigned int mode) {
+    if (!parents) return platform_make_directory(path, mode);
+    char buffer[1024];
+    size_t len = rt_strlen(path);
+    if (!len || len >= sizeof(buffer)) return -1;
+    memcpy(buffer, path, len + 1U);
+    for (size_t i = 1; i < len; ++i) {
+        if (buffer[i] != '/') continue;
+        buffer[i] = '\0';
+        if (!tool_path_is_directory(buffer) && platform_make_directory(buffer, mode) != 0 &&
+            !tool_path_is_directory(buffer)) return -1;
+        buffer[i] = '/';
+    }
+    return platform_make_directory(buffer, mode) == 0 || tool_path_is_directory(buffer) ? 0 : -1;
+}
+
+int tool_mkdir_paths(int count, char **paths, int parents, unsigned int mode, int verbose) {
+    int status = 0;
+    for (int i = 0; i < count; ++i) {
+        if (make_one_directory(paths[i], parents, mode) != 0) {
+            rt_write_cstr(2, "mkdir: cannot create ");
+            rt_write_line(2, paths[i]);
+            status = 1;
+        } else if (verbose) {
+            rt_write_cstr(1, "created directory ");
+            rt_write_line(1, paths[i]);
+        }
+    }
+    return status;
+}
+
 int tool_ensure_parent_dirs(const char *path, char *scratch, size_t scratch_size) {
     size_t index = 0U;
 

@@ -21,6 +21,22 @@ int tool_write_file_all(const char *path, const unsigned char *data, size_t size
 int tool_write_file_all_report(const char *path, const unsigned char *data, size_t size, const char *tool_name);
 int tool_store_fixed_record_text(char *records, size_t record_size, size_t max_records, size_t *count_io, const char *text, size_t text_length);
 int tool_validate_absolute_program_path(const char *tool_name, const char *path);
+#define TOOL_SHELL_BUILTINS(X) \
+    X(CD, "cd") X(EXIT, "exit") X(JOBS, "jobs") X(HISTORY, "history") X(FG, "fg") X(BG, "bg") \
+    X(EXPORT, "export") X(UNSET, "unset") X(COMMAND, "command") X(ALIAS, "alias") X(SET, "set") \
+    X(SHIFT, "shift") X(COLON, ":") X(DOT, ".") X(RETURN, "return") X(BREAK, "break") \
+    X(CONTINUE, "continue") X(WAIT, "wait") X(READ, "read") X(TRAP, "trap") X(ULIMIT, "ulimit") \
+    X(TRUE, "true") X(FALSE, "false") X(ECHO, "echo") X(PRINTF, "printf") X(TEST, "test") \
+    X(BRACKET, "[") X(PWD, "pwd") X(DIRNAME, "dirname") X(BASENAME, "basename") X(CAT, "cat") \
+    X(CMP, "cmp") X(MKDIR, "mkdir") X(WC, "wc")
+
+#define TOOL_BUILTIN_ID(id, text) TOOL_BUILTIN_##id,
+typedef enum {
+    TOOL_BUILTIN_NONE,
+    TOOL_SHELL_BUILTINS(TOOL_BUILTIN_ID)
+} ToolBuiltin;
+#undef TOOL_BUILTIN_ID
+ToolBuiltin tool_shell_builtin_id(const char *name);
 int tool_is_shell_builtin_name(const char *name);
 const char *tool_shell_builtin_name(size_t index);
 void tool_restore_terminal_mode_if_enabled(int fd, int *enabled_io, const PlatformTerminalState *state);
@@ -380,6 +396,8 @@ int tool_paths_equal(const char *left_path, const char *right_path);
 int tool_path_is_root(const char *path);
 int tool_path_is_same_or_child(const char *path, const char *prefix, char *scratch, size_t scratch_size);
 int tool_ensure_parent_dirs(const char *path, char *scratch, size_t scratch_size);
+#define TOOL_MKDIR_DEFAULT_MODE 0755U
+int tool_mkdir_paths(int count, char **paths, int parents, unsigned int mode, int verbose);
 int tool_decode_mount_field(const char *text, size_t text_length, char *buffer, size_t buffer_size);
 int tool_next_mount_field(const char *line, size_t line_length, size_t *index_io, char *buffer, size_t buffer_size);
 int tool_path_is_unsafe_relative(const char *path);

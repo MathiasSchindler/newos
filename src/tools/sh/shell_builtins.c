@@ -4,6 +4,7 @@
 #include "tool_test.h"
 #include "tool_cat.h"
 #include "tool_cmp.h"
+#include "tool_wc.h"
 
 static char *traps[32];
 static volatile int pending[32];
@@ -241,41 +242,78 @@ static int lookup(const char *name) {
     return sh_resolve_shell_command_path(name, path, sizeof(path)) || rt_write_line(1, path);
 }
 
-int sh_can_run_builtin(const ShCommand *cmd) {
-    char **args = cmd->argv;
-    if (!rt_strcmp(args[0], "cat"))
-        return cmd->argc == 1 || args[1][0] != '-' || !args[1][1] || !rt_strcmp(args[1], "--");
-    if (!rt_strcmp(args[0], "cmp"))
-        return cmd->argc == 4 && !rt_strcmp(args[1], "-s") && (args[2][0] != '-' || !args[2][1]);
-    return tool_is_shell_builtin_name(args[0]);
+static int mkdir_start(int argc, char **args) {
+    int i = argc > 1 && !rt_strcmp(args[1], "-p") ? 2 : 1;
+    if (i < argc && !rt_strcmp(args[i], "--")) ++i;
+    else if (i < argc && args[i][0] == '-' && args[i][1]) return 0;
+    return i < argc ? i : 0;
 }
 
-static int run(ShCommand *cmd, int output_fd) {
+static int wc_single(int output_fd, int lines_only, const char *name) {
+    int fd, close_fd;
+    if (tool_open_input(name, &fd, &close_fd)) {
+        tool_write_error("wc", "cannot open ", name);
+        return 1;
+    }
+    unsigned long long bytes = 0, lines = 0;
+    int error = tool_wc_count_raw(fd, &bytes, lines_only ? &lines : 0);
+    tool_close_input(fd, close_fd);
+    if (error) {
+        tool_write_error("wc", "read error on ", name ? name : "stdin");
+        return 1;
+    }
+    if (tool_wc_write_row(output_fd, 1U, lines_only ? &lines : &bytes, name)) {
+        tool_write_error("wc", "write error", 0);
+        return 1;
+    }
+    return 0;
+}
+
+ToolBuiltin sh_resolve_builtin(const ShCommand *cmd) {
+    char **args = cmd->argv;
+    if (!cmd->argc) return TOOL_BUILTIN_NONE;
+    ToolBuiltin id = tool_shell_builtin_id(args[0]);
+    if (id == TOOL_BUILTIN_MKDIR && !mkdir_start(cmd->argc, args)) return TOOL_BUILTIN_NONE;
+    if (id == TOOL_BUILTIN_WC &&
+        ((cmd->argc != 2 && cmd->argc != 3) || (rt_strcmp(args[1], "-l") && rt_strcmp(args[1], "-c")) ||
+         (cmd->argc == 3 && args[2][0] == '-' && args[2][1]))) return TOOL_BUILTIN_NONE;
+    if (id == TOOL_BUILTIN_CAT && cmd->argc > 1 && args[1][0] == '-' && args[1][1] &&
+        rt_strcmp(args[1], "--")) return TOOL_BUILTIN_NONE;
+    if (id == TOOL_BUILTIN_CMP && (cmd->argc != 4 || rt_strcmp(args[1], "-s") ||
+        (args[2][0] == '-' && args[2][1]))) return TOOL_BUILTIN_NONE;
+    return id;
+}
+
+static int run(ShCommand *cmd, ToolBuiltin id, int output_fd) {
     char **argv = cmd->argv;
     int argc = cmd->argc;
-    const char *name = argv[0];
     unsigned long long value = 0;
-    if (!rt_strcmp(name, ":") || !rt_strcmp(name, "true")) return 0;
-    if (!rt_strcmp(name, "false")) return 1;
-    if (!rt_strcmp(name, "echo")) return tool_echo(output_fd, argc, argv);
-    if (!rt_strcmp(name, "printf")) return tool_printf(output_fd, argc, argv);
-    if (!rt_strcmp(name, "pwd")) return tool_pwd(argc, argv, sh_value("PWD"));
-    if (!rt_strcmp(name, "dirname")) return tool_path_names(argc, argv, 0);
-    if (!rt_strcmp(name, "basename")) return tool_path_names(argc, argv, 1);
-    if (!rt_strcmp(name, "cat")) {
+    if (id == TOOL_BUILTIN_COLON || id == TOOL_BUILTIN_TRUE) return 0;
+    if (id == TOOL_BUILTIN_FALSE) return 1;
+    if (id == TOOL_BUILTIN_ECHO) return tool_echo(output_fd, argc, argv);
+    if (id == TOOL_BUILTIN_PRINTF) return tool_printf(output_fd, argc, argv);
+    if (id == TOOL_BUILTIN_PWD) return tool_pwd(argc, argv, sh_value("PWD"));
+    if (id == TOOL_BUILTIN_DIRNAME || id == TOOL_BUILTIN_BASENAME)
+        return tool_path_names(argc, argv, id == TOOL_BUILTIN_BASENAME);
+    if (id == TOOL_BUILTIN_MKDIR) {
+        int start = mkdir_start(argc, argv);
+        return tool_mkdir_paths(argc - start, argv + start, !rt_strcmp(argv[1], "-p"), TOOL_MKDIR_DEFAULT_MODE, 0);
+    }
+    if (id == TOOL_BUILTIN_WC) return wc_single(output_fd, argv[1][1] == 'l', argc == 3 ? argv[2] : 0);
+    if (id == TOOL_BUILTIN_CAT) {
         int start = argc > 1 && !rt_strcmp(argv[1], "--") ? 2 : 1;
         return tool_cat_raw(output_fd, argc - start, argv + start);
     }
-    if (!rt_strcmp(name, "cmp")) {
+    if (id == TOOL_BUILTIN_CMP) {
         ToolCmpOptions options = {.limit = ~0ULL, .silent = 1};
         return tool_cmp_files(argv + 2, &options);
     }
-    if (!rt_strcmp(name, "[") || !rt_strcmp(name, "test")) {
-        if (*name == '[' && (argc < 2 || rt_strcmp(argv[--argc], "]"))) return -1;
+    if (id == TOOL_BUILTIN_BRACKET || id == TOOL_BUILTIN_TEST) {
+        if (id == TOOL_BUILTIN_BRACKET && (argc < 2 || rt_strcmp(argv[--argc], "]"))) return -1;
         int status = test_run_expression(argc - 1, argv + 1);
         return status == 2 ? -1 : status;
     }
-    if (!rt_strcmp(name, "cd")) {
+    if (id == TOOL_BUILTIN_CD) {
         const char *dir = argc > 1 ? argv[1] : sh_value("HOME");
         if (dir && !rt_strcmp(dir, "--")) dir = argc > 2 ? argv[2] : sh_value("HOME");
         if (!dir || platform_change_directory(dir)) {
@@ -284,10 +322,10 @@ static int run(ShCommand *cmd, int output_fd) {
         }
         return 0;
     }
-    if (!rt_strcmp(name, "exit") || !rt_strcmp(name, "return")) {
+    if (id == TOOL_BUILTIN_EXIT || id == TOOL_BUILTIN_RETURN) {
         if (argc > 2 || (argc == 2 && rt_parse_uint(argv[1], &value))) return -1;
         int status = argc == 2 ? (int)(value & 255U) : shell_last_status;
-        if (*name == 'r') {
+        if (id == TOOL_BUILTIN_RETURN) {
             if (!sh_calls) return -1;
             sh_flow = SH_RETURN;
         } else {
@@ -296,12 +334,12 @@ static int run(ShCommand *cmd, int output_fd) {
         }
         return status;
     }
-    if (!rt_strcmp(name, "break") || !rt_strcmp(name, "continue")) {
+    if (id == TOOL_BUILTIN_BREAK || id == TOOL_BUILTIN_CONTINUE) {
         if (!sh_loops || argc != 1) return -1;
-        sh_flow = *name == 'b' ? SH_BREAK : SH_CONTINUE;
+        sh_flow = id == TOOL_BUILTIN_BREAK ? SH_BREAK : SH_CONTINUE;
         return 0;
     }
-    if (!rt_strcmp(name, ".")) {
+    if (id == TOOL_BUILTIN_DOT) {
         if (argc < 2) return -1;
         if (argc > 2) return sh_call(0, cmd);
         ++sh_calls;
@@ -310,7 +348,7 @@ static int run(ShCommand *cmd, int output_fd) {
         if (sh_flow == SH_RETURN) sh_flow = SH_NORMAL;
         return status;
     }
-    if (!rt_strcmp(name, "set")) {
+    if (id == TOOL_BUILTIN_SET) {
         for (int i = 1; i < argc; ++i) {
             if (!rt_strcmp(argv[i], "--")) return sh_set_shell_positionals_from_argv(argc, argv, i + 1);
             if (*argv[i] != '-' && *argv[i] != '+') return sh_set_shell_positionals_from_argv(argc, argv, i);
@@ -318,22 +356,22 @@ static int run(ShCommand *cmd, int output_fd) {
         }
         return 0;
     }
-    if (!rt_strcmp(name, "shift")) {
+    if (id == TOOL_BUILTIN_SHIFT) {
         if (argc > 2 || (argc == 2 && (rt_parse_uint(argv[1], &value) || value > INT_MAX))) return -1;
         return sh_shift_shell_positionals(argc == 2 ? (unsigned int)value : 1U);
     }
-    if (!rt_strcmp(name, "export") || !rt_strcmp(name, "unset")) return environment(argc, argv, *name == 'u');
-    if (!rt_strcmp(name, "wait")) return wait_jobs(argc, argv);
-    if (!rt_strcmp(name, "read")) return read_line(argc, argv);
-    if (!rt_strcmp(name, "trap")) return trap(argc, argv);
-    if (!rt_strcmp(name, "ulimit")) return stack_limit(argc, argv);
-    if (!rt_strcmp(name, "command")) {
+    if (id == TOOL_BUILTIN_EXPORT || id == TOOL_BUILTIN_UNSET) return environment(argc, argv, id == TOOL_BUILTIN_UNSET);
+    if (id == TOOL_BUILTIN_WAIT) return wait_jobs(argc, argv);
+    if (id == TOOL_BUILTIN_READ) return read_line(argc, argv);
+    if (id == TOOL_BUILTIN_TRAP) return trap(argc, argv);
+    if (id == TOOL_BUILTIN_ULIMIT) return stack_limit(argc, argv);
+    if (id == TOOL_BUILTIN_COMMAND) {
         if (argc < 3 || rt_strcmp(argv[1], "-v")) return -1;
         int rc = 0;
         for (int i = 2; i < argc; ++i) if (lookup(argv[i])) rc = 1;
         return rc;
     }
-    if (!rt_strcmp(name, "alias")) {
+    if (id == TOOL_BUILTIN_ALIAS) {
         if (argc == 1) {
             for (size_t i = 0; i < shell_alias_count; ++i) {
                 if (rt_write_cstr(1, shell_aliases[i].name) || rt_write_cstr(1, "='") ||
@@ -347,12 +385,12 @@ static int run(ShCommand *cmd, int output_fd) {
         }
         return 0;
     }
-    if (!rt_strcmp(name, "history")) {
+    if (id == TOOL_BUILTIN_HISTORY) {
         for (size_t i = 0; i < shell_history_count; ++i)
             if (rt_write_uint(1, i + 1U) || rt_write_cstr(1, "  ") || rt_write_line(1, shell_history[i])) return 1;
         return 0;
     }
-    if (!rt_strcmp(name, "jobs")) {
+    if (id == TOOL_BUILTIN_JOBS) {
         for (size_t i = 0; i < shell_jobs_count; ++i) {
             ShJob *job = &shell_jobs[i];
             if (job->active && (rt_write_char(1, '[') || rt_write_uint(1, job->job_id) ||
@@ -360,17 +398,17 @@ static int run(ShCommand *cmd, int output_fd) {
         }
         return 0;
     }
-    if (!rt_strcmp(name, "fg") || !rt_strcmp(name, "bg")) {
+    if (id == TOOL_BUILTIN_FG || id == TOOL_BUILTIN_BG) {
         if (argc > 1 && (rt_parse_uint(argv[1], &value) || value > INT_MAX)) return -1;
         ShJob *job = sh_find_job_by_id((int)value);
         if (!job) { rt_write_line(2, "sh: no such job"); return 1; }
-        return *name == 'f' ? sh_wait_job(job) : 0;
+        return id == TOOL_BUILTIN_FG ? sh_wait_job(job) : 0;
     }
     return -1;
 }
 
-int sh_builtin(ShCommand *cmd, int output_fd) {
-    int status = run(cmd, output_fd);
+int sh_builtin(ShCommand *cmd, ToolBuiltin id, int output_fd) {
+    int status = run(cmd, id, output_fd);
     if (status >= 0) return status;
     tool_write_error("sh", "invalid arguments or operation failed: ", cmd->argv[0]);
     return 2;

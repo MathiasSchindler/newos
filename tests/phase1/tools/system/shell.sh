@@ -78,6 +78,48 @@ cmp -s one one && echo same
 cat -n one' > actual
 printf 'demo\npath\nhello\nsame\n     1\tafter' > expected
 assert_files_equal expected actual "builtin path commands, heredoc or external cat fallback failed"
+
+printf 'a\000b\nlast' > counts
+printf 'mkdir\nwc\n1\n8\n      1 counts\n      8 -\n1\n2\n' > expected
+"$shell" -c 'command -v mkdir wc
+mkdir -p nested/dir nested/dir || exit 1
+mkdir -- -leading || exit 1
+wc -l < counts
+wc -c < counts
+wc -l counts
+wc -c - < counts
+printf "a\nb" | wc -l
+wc -w < counts' > actual
+assert_files_equal expected actual "mkdir/wc dispatch, binary counts, pipeline or external fallback failed"
+[ -d nested/dir ] && [ -d ./-leading ] || fail "mkdir builtin did not create operands"
+"$shell" -c 'mkdir nested/dir 2> mkdir.err; echo "$?"
+wc -c nonexistent 2> wc.err; echo "$?"
+wc -c < counts > bytes
+wc -l < counts >> bytes
+echo done' > actual
+printf '1\n1\ndone\n' > expected
+assert_files_equal expected actual "failed builtins leaked descriptors or lost exit status"
+printf '8\n1\n' > expected
+assert_files_equal expected bytes "wc builtin did not preserve redirected output"
+assert_file_contains mkdir.err 'mkdir: cannot create nested/dir' "missing mkdir diagnostic"
+assert_file_contains wc.err 'wc: cannot open nonexistent' "missing wc diagnostic"
+"$shell" -c 'wc() { echo function; }; wc -c < counts; "$1" -c < counts' test "$TEST_BIN_DIR/wc" > actual
+printf 'function\n8\n' > expected
+assert_files_equal expected actual "function precedence or explicit wc path changed"
+
+# Stand-ins fail if a simple command unexpectedly goes through exec.
+mkdir only-builtins
+ln -s "$shell" only-builtins/sh
+ln -s "$TEST_BIN_DIR/false" only-builtins/wc
+ln -s "$TEST_BIN_DIR/false" only-builtins/mkdir
+PATH=/nonexistent ./only-builtins/sh -c '
+    mkdir -p only-builtins/sub/dir || exit 1
+    wc -c < counts || exit 1
+    wc -w < counts || echo external-wc
+    mkdir -v unused || echo external-mkdir
+' > actual
+printf '8\nexternal-wc\nexternal-mkdir\n' > expected
+assert_files_equal expected actual "common forms must stay resident; other forms must use the executable"
 "$shell" -c 'v=$(printf "%0512d" 0); cat <<EOF
 $v
 EOF' > actual

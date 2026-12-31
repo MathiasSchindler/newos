@@ -1,7 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
-#include "../platform/common/wc.h"
+#include "tool_wc.h"
 
 enum {
     WC_LINES = 1U,
@@ -44,20 +44,7 @@ static int print_counts(unsigned int flags, const WcStats *stats, const char *na
     const unsigned long long values[] = {
         stats->text.lines, stats->text.words, stats->chars, stats->bytes, stats->max_width
     };
-    char row[5 * 21 + 1];
-    size_t used = 0U;
-    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
-        if (!(flags & (1U << i))) continue;
-        if (used) row[used++] = ' ';
-        if (name) {
-            for (size_t n = tool_count_decimal_digits(values[i]); n < 7U; ++n) row[used++] = ' ';
-        }
-        rt_unsigned_to_string(values[i], row + used, sizeof(row) - used);
-        used += rt_strlen(row + used);
-    }
-    row[used++] = name ? ' ' : '\n';
-    if (rt_write_all(1, row, used) != 0) return -1;
-    return name ? rt_write_line(1, name) : 0;
+    return tool_wc_write_row(1, flags, values, name);
 }
 
 static void finish_width(WcDisplay *display, WcStats *stats) {
@@ -119,7 +106,7 @@ static size_t scan_text(const char *buffer, size_t length, int eof, unsigned int
     return i;
 }
 
-static int count_stream(int fd, unsigned int flags, unsigned int ambiguous_width, WcStats *stats) {
+static int count_text(int fd, unsigned int flags, unsigned int ambiguous_width, WcStats *stats) {
     char buffer[PLATFORM_WC_BLOCK_SIZE];
     WcDisplay display = {0};
     size_t carry = 0U;
@@ -130,25 +117,9 @@ static int count_stream(int fd, unsigned int flags, unsigned int ambiguous_width
         if (bytes < 0) return -1;
         size_t length = carry + (size_t)bytes;
         stats->bytes += (unsigned long long)bytes;
-        if (flags & (WC_WORDS | WC_CHARS | WC_WIDTH)) {
-            size_t done = scan_text(buffer, length, !bytes, flags, stats, &display);
-            carry = length - done;
-            if (carry) memmove(buffer, buffer + done, carry);
-        } else if (flags & WC_LINES) {
-            stats->text.lines += platform_wc_newlines((const unsigned char *)buffer, length);
-        } else if (bytes > 0 && stats->bytes == sizeof(buffer)) {
-            /* Read first so directories and virtual files are not mistaken for
-               empty files. Pipes and other nonseekable streams keep scanning. */
-            long long current = platform_seek(fd, 0, PLATFORM_SEEK_CUR);
-            if (current > 0) {
-                long long end = platform_seek(fd, 0, PLATFORM_SEEK_END);
-                if (end >= current) {
-                    stats->bytes += (unsigned long long)(end - current);
-                    return 0;
-                }
-                if (end >= 0 && platform_seek(fd, current, PLATFORM_SEEK_SET) != current) return -1;
-            }
-        }
+        size_t done = scan_text(buffer, length, !bytes, flags, stats, &display);
+        carry = length - done;
+        if (carry) memmove(buffer, buffer + done, carry);
         if (!bytes) break;
     }
     if (flags & WC_WIDTH) finish_width(&display, stats);
@@ -207,7 +178,10 @@ int main(int argc, char **argv) {
             status = 1;
             continue;
         }
-        result = count_stream(fd, flags, ambiguous_width, &stats);
+        if (flags & (WC_WORDS | WC_CHARS | WC_WIDTH))
+            result = count_text(fd, flags, ambiguous_width, &stats);
+        else
+            result = tool_wc_count_raw(fd, &stats.bytes, flags & WC_LINES ? &stats.text.lines : 0);
         tool_close_input(fd, should_close);
         if (result != 0) {
             tool_write_error("wc", "read error on ", name ? name : "stdin");

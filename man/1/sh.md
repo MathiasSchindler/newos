@@ -36,7 +36,7 @@ script path it runs the file non-interactively.
   byte lengths (`${#x}`), prefix/suffix removal (`#`, `##`, `%`, `%%`),
   integer arithmetic `$((...))`, and command substitution `$(...)`
 - builtins `:`, `true`, `false`, `echo`, `printf`, `test`, `[`, `cd`, `exit`,
-  `pwd`, `dirname`, `basename`, `read`, plain `cat`, `cmp -s`,
+  `pwd`, `dirname`, `basename`, `read`, plain `cat`, `cmp -s`, `mkdir`, `wc`,
   `history`, `set`, `shift`, `alias` and `command -v`
 - background jobs with `&`, `$!`, `jobs`, `fg`, `bg`, `wait [PID ...]`,
   and `trap ACTION EXIT` or `trap ACTION SIGNAL ...`
@@ -74,9 +74,13 @@ names to use `REPLY`. EOF before a newline returns a nonzero status.
 
 Small here-documents (up to 512 bytes after expansion) use a pipe. Larger
 ones use a temporary file so the shell cannot block filling an unread pipe.
-Plain `cat` and `cmp -s FILE1 FILE2` run in the shell; other options for
-these commands use the external executable. Explicit paths always run
-the specified executable.
+Plain `cat`, `cmp -s FILE1 FILE2`, `mkdir [-p] [--] DIR ...`, and
+`wc -c [FILE]` or `wc -l [FILE]` run in the shell. Other forms, including
+`mkdir -m`, `wc -w`, combined count options and multiple input files,
+use the external executable. Explicit paths always run the specified
+executable. For repeated commands, a script or loop in one shell avoids
+launching a new shell for each operation. Pipeline stages and background
+jobs still run in child processes.
 
 Signal actions run between commands, not inside the signal handler. `trap - SIGNAL`
 restores the default disposition. `ulimit -s` prints the soft stack limit
