@@ -100,6 +100,11 @@ must still be checked on hosted, Linux freestanding, and macOS project-linked
 builds because compiler loop recognition can otherwise turn a primitive back
 into a call to itself.
 
+On AArch64 the forward copy path uses 64-byte blocks followed by an
+optional 32-byte block and scalar tails. Each vector block loads its source
+before storing, so the same path handles overlapping moves toward lower
+addresses.
+
 ## GENERAL HEAP
 
 The general heap is a compact size-class allocator, not a first-fit coalescing
@@ -112,7 +117,8 @@ Small allocations use fixed size classes. The current class set is:
 The exact classes should continue to be benchmarked. The current behavior is:
 
 - `rt_malloc` rounds small requests to a size class and pops a slot from that
-  class free list
+  class free list. GCC and Clang calculate the index from the bit length of
+  `(size - 1) / 16`; other compilers scan the class table
 - if no freed slot is available, the allocator takes the next unused slot
   from that class's current page run. It maps a new run only when another
   complete slot will not fit
@@ -130,7 +136,10 @@ free list and the next unused slot when thread safety is enabled.
 The release defaults bound the large-allocation cache to 8 MiB and 128 mappings.
 Both limits apply. The byte limit includes headers and page rounding. The
 best-fit search stops on an exact mapping-size match; a nonexact request can
-still scan the whole cache.
+still scan the whole cache. A contiguous table holds one pointer and mapping
+size per entry (2 KiB total at the default limit on 64-bit targets). This
+keeps the scan off the cached pages. Removing an entry fills its slot with
+the last entry; reuse order among equal sizes is unspecified.
 These are implementation defaults, not API guarantees, and can be overridden at
 compile time with `RT_LARGE_CACHE_MAX_BYTES` and
 `RT_LARGE_CACHE_MAX_COUNT`. A public cache-trim operation has not been added;

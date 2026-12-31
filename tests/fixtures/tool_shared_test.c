@@ -134,6 +134,65 @@ static int json_case(void) {
     return failures;
 }
 
+static int heap_case(void) {
+    static const size_t sizes[] = {1, 16, 17, 32, 33, 65, 129, 257, 513, 1025, 2048, 2049};
+    unsigned char *slots[137] = {0};
+    size_t lengths[137];
+    size_t page = platform_page_size();
+    int ok = 1;
+    for (size_t pass = 0; pass < 3 && ok; ++pass) {
+        for (size_t i = 0; i < 137; ++i) {
+            size_t n = pass == 1 ? sizes[i % (sizeof(sizes) / sizeof(sizes[0]))] :
+                       2049 + ((i + pass) % 4) * page;
+            slots[i] = rt_malloc(n);
+            if (!slots[i]) { ok = 0; break; }
+            lengths[i] = n;
+            memset(slots[i], (int)i, n);
+        }
+        for (size_t i = 0; ok && i < 137; ++i) {
+            size_t n = lengths[i];
+            unsigned char *grown = rt_realloc(slots[i], n + 1);
+            if (!grown) { ok = 0; break; }
+            slots[i] = grown;
+            ok = grown[0] == i && grown[n - 1] == i;
+            grown[n] = (unsigned char)(i + 1);
+        }
+        for (size_t i = 0; i < 137; ++i) {
+            size_t j = i * 37 % 137;
+            if (ok && slots[j][lengths[j]] != j + 1) ok = 0;
+            rt_free(slots[j]);
+            slots[j] = 0;
+        }
+    }
+    return check(ok, "mixed cached mappings and class-boundary reallocations retain distinct payloads");
+}
+
+static int literal_case(void) {
+    ToolRegexPattern pattern;
+    size_t start, end, length;
+    char out[40];
+    int failures = 0;
+    failures += check(!tool_regex_prepare_literal(&pattern, "aab", 3, 0) &&
+                      tool_regex_search_prepared(&pattern, "xaaab", 1, &start, &end) == 1 &&
+                      start == 2 && end == 5 &&
+                      !tool_regex_search_prepared(&pattern, "xaa", 1, &start, &end),
+                      "short literal fallback includes overlapping candidates and respects the terminator");
+    failures += check(!tool_regex_prepare_literal(&pattern, "a\0b", 3, 0) &&
+                      !tool_regex_search_prepared(&pattern, "a", 0, &start, &end),
+                      "explicit-length literal cannot cross the subject terminator");
+    failures += check(!tool_regex_prepare_literal(&pattern, "AB", 2, 1) &&
+                      !tool_regex_replace_prepared(&pattern, "&:\\0:\\1", "abAB", 1,
+                                                   out, sizeof(out), 0, &length) &&
+                      length == 12 && !rt_strcmp(out, "ab:ab:AB:AB:"),
+                      "folded literal replacement preserves the matched spelling and no other captures");
+    failures += check(!tool_regex_prepare(&pattern, "a.") &&
+                      !tool_regex_replace_prepared(&pattern, "<\\0>", "abac", 1, out, 9, 0, &length) &&
+                      length == 8 && !rt_strcmp(out, "<ab><ac>") &&
+                      tool_regex_replace_prepared(&pattern, "<\\0>", "abac", 1, out, 8, 0, 0) == TOOL_REGEX_OUTPUT_FULL,
+                      "dot replacement capture and exact output capacity");
+    return failures;
+}
+
 static int arena_case(void) {
     RtArena arena;
     size_t page = platform_page_size();
@@ -194,6 +253,10 @@ static int memory_case(void) {
                 if (memcmp(a + offset, b + 1, n) >= 0 || rt_find_byte(b + 1, n, 0xff) != n - 1)
                     return check(0, "last byte difference or match");
             }
+            memcpy(b, a, sizeof(b));
+            memmove(b, b + offset, n);
+            if (memcmp(b, a + offset, n) || b[n] != a[n])
+                return check(0, "forward overlapping move must read before overwriting the source");
         }
     }
     return 0;
@@ -228,6 +291,8 @@ int main(void) {
                       "stream decimal flush errors propagate");
 
     failures += memory_case();
+    failures += heap_case();
+    failures += literal_case();
     failures += arena_case();
     failures += name_case();
     failures += json_case();

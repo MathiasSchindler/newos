@@ -59,8 +59,11 @@ hosted and freestanding builds.
 ### Shared utilities (`src/shared`)
 
 - `tool_util.*` — common CLI parsing, error reporting, path, regex, and copy/remove helpers
-- `tool_regex.c` — prepared case-sensitive literals use Two-Way search for
-  patterns of at least three bytes. Use `tool_regex_prepare_literal` for fixed
+- `tool_regex.c` — prepared case-sensitive literals up to 16 bytes first
+  probe a candidate directly. After a mismatch, patterns of three or more
+  bytes use Two-Way search; longer patterns start with Two-Way immediately.
+  Literal searches avoid setting up the general matcher's backtracking
+  state. Use `tool_regex_prepare_literal` for fixed
   strings, including bytes that would otherwise be regex metacharacters.
   General case-sensitive patterns can skip to a mandatory ASCII prefix
   (up to 16 bytes, including singleton classes such as `[E]`). Optional

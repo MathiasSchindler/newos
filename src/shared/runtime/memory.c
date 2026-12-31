@@ -46,24 +46,13 @@
 #define RT_LARGE_CACHE_MAX_COUNT 128U
 #endif
 
-typedef struct RtSmallBlock RtSmallBlock;
-typedef struct RtLargeBlock RtLargeBlock;
-
-struct RtSmallBlock {
-    RtSmallBlock *next;
-    size_t requested;
-    size_t reserved;
-    unsigned int class_index;
-    unsigned int magic;
-};
-
-struct RtLargeBlock {
-    RtLargeBlock *next;
+typedef struct RtHeapBlock {
+    struct RtHeapBlock *next;
     size_t requested;
     size_t mapping_size;
     unsigned int class_index;
     unsigned int magic;
-};
+} RtHeapBlock;
 
 struct RtArenaBlock {
     RtArenaBlock *next;
@@ -78,12 +67,18 @@ static const size_t rt_small_classes[RT_SMALL_CLASS_COUNT] = {
     16U, 32U, 64U, 128U, 256U, 512U, 1024U, 2048U
 };
 
-static RtSmallBlock *rt_small_free[RT_SMALL_CLASS_COUNT];
+static RtHeapBlock *rt_small_free[RT_SMALL_CLASS_COUNT];
 static unsigned char *rt_small_next[RT_SMALL_CLASS_COUNT];
 static size_t rt_small_remaining[RT_SMALL_CLASS_COUNT];
-static RtLargeBlock *rt_large_cache;
+#if RT_LARGE_CACHE_MAX_BYTES > 0U && RT_LARGE_CACHE_MAX_COUNT > 0U
+/* Keep the best-fit scan and the next cache hit off the mapped pages. */
+static struct {
+    RtHeapBlock *block;
+    size_t mapping_size;
+} rt_large_cache[RT_LARGE_CACHE_MAX_COUNT];
 static size_t rt_large_cache_bytes;
 static size_t rt_large_cache_count;
+#endif
 
 #if RT_ALLOC_LOCK_PTHREAD
 static pthread_mutex_t rt_alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -142,16 +137,22 @@ static int rt_mul_overflow(size_t left, size_t right, size_t *out) {
 }
 
 static unsigned int rt_class_for_size(size_t size) {
+#if defined(__GNUC__) || defined(__clang__)
+    /* Classes double from 16 bytes. Count the bits in (size - 1) / 16. */
+    unsigned int units = (unsigned int)((size - 1U) >> 4);
+    return units ? (unsigned int)(sizeof(units) * 8U) - (unsigned int)__builtin_clz(units) : 0U;
+#else
     unsigned int class_index;
     for (class_index = 0U; class_index < RT_SMALL_CLASS_COUNT; ++class_index) {
         if (size <= rt_small_classes[class_index]) return class_index;
     }
     return RT_SMALL_CLASS_COUNT;
+#endif
 }
 
 /* Reserve a full run, but only touch new slots as demand exceeds the free list. */
-static RtSmallBlock *rt_new_small_block(unsigned int index) {
-    size_t stride = sizeof(RtSmallBlock) + rt_small_classes[index];
+static RtHeapBlock *rt_new_small_block(unsigned int index) {
+    size_t stride = sizeof(RtHeapBlock) + rt_small_classes[index];
     if (rt_small_remaining[index] < stride) {
         size_t bytes = rt_page_align(stride * 64U);
         if (bytes < stride) return 0;
@@ -160,55 +161,52 @@ static RtSmallBlock *rt_new_small_block(unsigned int index) {
         rt_small_next[index] = base;
         rt_small_remaining[index] = bytes;
     }
-    RtSmallBlock *block = (RtSmallBlock *)rt_small_next[index];
+    RtHeapBlock *block = (RtHeapBlock *)rt_small_next[index];
     rt_small_next[index] += stride;
     rt_small_remaining[index] -= stride;
-    block->reserved = 0U;
+    block->mapping_size = 0U;
     block->class_index = index;
     block->magic = RT_SMALL_MAGIC;
     return block;
 }
 
-static RtLargeBlock *rt_large_cache_take(size_t mapping_size) {
-    RtLargeBlock *best = 0;
-    RtLargeBlock *best_prev = 0;
-    RtLargeBlock *prev = 0;
-    RtLargeBlock *block = rt_large_cache;
-
-    while (block != 0) {
-        if (block->mapping_size >= mapping_size && (best == 0 || block->mapping_size < best->mapping_size)) {
-            best = block;
-            best_prev = prev;
-            if (block->mapping_size == mapping_size) break;
+static RtHeapBlock *rt_large_cache_take(size_t mapping_size) {
+#if RT_LARGE_CACHE_MAX_BYTES > 0U && RT_LARGE_CACHE_MAX_COUNT > 0U
+    size_t best = rt_large_cache_count;
+    size_t best_size = (size_t)-1;
+    for (size_t i = rt_large_cache_count; i > 0;) {
+        size_t size = rt_large_cache[--i].mapping_size;
+        if (size >= mapping_size && size < best_size) {
+            best = i;
+            best_size = size;
+            if (size == mapping_size) break;
         }
-        prev = block;
-        block = block->next;
     }
-
-    if (best == 0) return 0;
-    if (best_prev == 0) rt_large_cache = best->next;
-    else best_prev->next = best->next;
-    rt_large_cache_bytes -= best->mapping_size;
+    if (best == rt_large_cache_count) return 0;
+    RtHeapBlock *block = rt_large_cache[best].block;
+    rt_large_cache_bytes -= best_size;
     --rt_large_cache_count;
-    best->next = 0;
-    return best;
+    if (best != rt_large_cache_count) rt_large_cache[best] = rt_large_cache[rt_large_cache_count];
+    return block;
+#else
+    (void)mapping_size;
+    return 0;
+#endif
 }
 
-static int rt_large_cache_put(RtLargeBlock *block) {
+static int rt_large_cache_put(RtHeapBlock *block) {
 #if RT_LARGE_CACHE_MAX_BYTES > 0U && RT_LARGE_CACHE_MAX_COUNT > 0U
-    if (block->mapping_size > RT_LARGE_CACHE_MAX_BYTES) return 0;
-    while ((rt_large_cache_bytes + block->mapping_size > RT_LARGE_CACHE_MAX_BYTES || rt_large_cache_count >= RT_LARGE_CACHE_MAX_COUNT) && rt_large_cache != 0) {
-        RtLargeBlock *evicted = rt_large_cache;
-        rt_large_cache = evicted->next;
-        rt_large_cache_bytes -= evicted->mapping_size;
-        --rt_large_cache_count;
-        (void)platform_free_pages(evicted, evicted->mapping_size);
+    size_t size = block->mapping_size;
+    if (size > RT_LARGE_CACHE_MAX_BYTES) return 0;
+    while (rt_large_cache_bytes > RT_LARGE_CACHE_MAX_BYTES - size || rt_large_cache_count >= RT_LARGE_CACHE_MAX_COUNT) {
+        size_t i = --rt_large_cache_count;
+        rt_large_cache_bytes -= rt_large_cache[i].mapping_size;
+        (void)platform_free_pages(rt_large_cache[i].block, rt_large_cache[i].mapping_size);
     }
-    if (rt_large_cache_bytes + block->mapping_size > RT_LARGE_CACHE_MAX_BYTES || rt_large_cache_count >= RT_LARGE_CACHE_MAX_COUNT) return 0;
     block->requested = 0U;
-    block->next = rt_large_cache;
-    rt_large_cache = block;
-    rt_large_cache_bytes += block->mapping_size;
+    rt_large_cache[rt_large_cache_count].block = block;
+    rt_large_cache[rt_large_cache_count].mapping_size = size;
+    rt_large_cache_bytes += size;
     ++rt_large_cache_count;
     return 1;
 #else
@@ -236,7 +234,13 @@ static void *rt_copy_forward(void *dst, const void *src, size_t count) {
         in += 64U;
         count -= 64U;
     }
-#endif
+    if (count >= 32U) {
+        aarch64_copy32(out, in);
+        out += 32U;
+        in += 32U;
+        count -= 32U;
+    }
+#else
     while (count >= 4U * sizeof(RtWord)) {
         volatile RtWord *to = (volatile RtWord *)out;
         const volatile RtWord *from = (const volatile RtWord *)in;
@@ -248,6 +252,7 @@ static void *rt_copy_forward(void *dst, const void *src, size_t count) {
         in += 4U * sizeof(RtWord);
         count -= 4U * sizeof(RtWord);
     }
+#endif
     while (count >= sizeof(RtWord)) {
         *(volatile RtWord *)out = *(const volatile RtWord *)in;
         out += sizeof(RtWord);
@@ -371,12 +376,10 @@ void rt_memset(void *buffer, int byte_value, size_t count) {
 }
 
 static void *rt_malloc_unlocked(size_t size) {
-    unsigned int class_index;
-
     if (size == 0U) return 0;
-    class_index = rt_class_for_size(size);
-    if (class_index < RT_SMALL_CLASS_COUNT) {
-        RtSmallBlock *block = rt_small_free[class_index];
+    if (size <= RT_SMALL_MAX_SIZE) {
+        unsigned int class_index = rt_class_for_size(size);
+        RtHeapBlock *block = rt_small_free[class_index];
         if (block) {
             rt_small_free[class_index] = block->next;
         } else {
@@ -388,19 +391,21 @@ static void *rt_malloc_unlocked(size_t size) {
         return (void *)(block + 1);
     }
 
-    if (size > ((size_t)-1) - sizeof(RtLargeBlock)) return 0;
+    if (size > ((size_t)-1) - sizeof(RtHeapBlock)) return 0;
     {
-        size_t mapping_size = rt_page_align(sizeof(RtLargeBlock) + size);
-        RtLargeBlock *block;
+        size_t mapping_size = rt_page_align(sizeof(RtHeapBlock) + size);
+        RtHeapBlock *block;
         if (mapping_size < size) return 0;
         block = rt_large_cache_take(mapping_size);
-        if (block == 0) block = (RtLargeBlock *)platform_allocate_pages(mapping_size);
-        if (block == 0) return 0;
-        block->next = 0;
+        if (!block) {
+            block = (RtHeapBlock *)platform_allocate_pages(mapping_size);
+            if (!block) return 0;
+            block->next = 0;
+            block->mapping_size = mapping_size;
+            block->class_index = RT_SMALL_CLASS_COUNT;
+            block->magic = RT_LARGE_MAGIC;
+        }
         block->requested = size;
-        if (block->mapping_size == 0U) block->mapping_size = mapping_size;
-        block->class_index = RT_SMALL_CLASS_COUNT;
-        block->magic = RT_LARGE_MAGIC;
         return (void *)(block + 1);
     }
 }
@@ -415,22 +420,15 @@ void *rt_malloc(size_t size) {
 }
 
 static void rt_free_unlocked(void *ptr) {
-    RtSmallBlock *small;
-    RtLargeBlock *large;
-
     if (ptr == 0) return;
-    small = ((RtSmallBlock *)ptr) - 1;
-    if (small->magic == RT_SMALL_MAGIC && small->class_index < RT_SMALL_CLASS_COUNT) {
-        unsigned int class_index = small->class_index;
-        small->requested = 0U;
-        small->next = rt_small_free[class_index];
-        rt_small_free[class_index] = small;
-        return;
-    }
-
-    large = ((RtLargeBlock *)ptr) - 1;
-    if (large->magic == RT_LARGE_MAGIC) {
-        if (!rt_large_cache_put(large)) (void)platform_free_pages(large, large->mapping_size);
+    RtHeapBlock *block = (RtHeapBlock *)ptr - 1;
+    if (block->magic == RT_SMALL_MAGIC && block->class_index < RT_SMALL_CLASS_COUNT) {
+        unsigned int class_index = block->class_index;
+        block->requested = 0U;
+        block->next = rt_small_free[class_index];
+        rt_small_free[class_index] = block;
+    } else if (block->magic == RT_LARGE_MAGIC) {
+        if (!rt_large_cache_put(block)) (void)platform_free_pages(block, block->mapping_size);
     }
 }
 
@@ -441,9 +439,6 @@ void rt_free(void *ptr) {
 }
 
 void *rt_realloc(void *ptr, size_t size) {
-    RtSmallBlock *small;
-    RtLargeBlock *large;
-    size_t old_size;
     void *next;
 
     if (ptr == 0) return rt_malloc(size);
@@ -453,26 +448,21 @@ void *rt_realloc(void *ptr, size_t size) {
     }
 
     rt_alloc_lock();
-    small = ((RtSmallBlock *)ptr) - 1;
-    if (small->magic == RT_SMALL_MAGIC && small->class_index < RT_SMALL_CLASS_COUNT) {
-        old_size = small->requested;
-        if (size <= rt_small_classes[small->class_index]) {
-            small->requested = size;
-            rt_alloc_unlock();
-            return ptr;
-        }
+    RtHeapBlock *block = (RtHeapBlock *)ptr - 1;
+    size_t old_size = block->requested;
+    int fits;
+    if (block->magic == RT_SMALL_MAGIC && block->class_index < RT_SMALL_CLASS_COUNT) {
+        fits = size <= rt_small_classes[block->class_index];
+    } else if (block->magic == RT_LARGE_MAGIC) {
+        fits = size > RT_SMALL_MAX_SIZE && size <= block->mapping_size - sizeof(*block);
     } else {
-        large = ((RtLargeBlock *)ptr) - 1;
-        if (large->magic != RT_LARGE_MAGIC) {
-            rt_alloc_unlock();
-            return 0;
-        }
-        old_size = large->requested;
-        if (size > RT_SMALL_MAX_SIZE && size <= large->mapping_size - sizeof(RtLargeBlock)) {
-            large->requested = size;
-            rt_alloc_unlock();
-            return ptr;
-        }
+        rt_alloc_unlock();
+        return 0;
+    }
+    if (fits) {
+        block->requested = size;
+        rt_alloc_unlock();
+        return ptr;
     }
 
     next = rt_malloc_unlocked(size);

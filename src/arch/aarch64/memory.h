@@ -17,6 +17,14 @@ static inline void aarch64_copy64(volatile unsigned char *dst, const volatile un
     out[3] = d;
 }
 
+static inline void aarch64_copy32(volatile unsigned char *dst, const volatile unsigned char *src) {
+    const volatile RtVector *in = (const volatile RtVector *)src;
+    volatile RtVector *out = (volatile RtVector *)dst;
+    uint8x16_t a = in[0], b = in[1];
+    out[0] = a;
+    out[1] = b;
+}
+
 static inline int aarch64_compare_bytes(const unsigned char *a, const unsigned char *b, size_t n) {
     size_t i = 0;
     while (n - i >= 64U) {
