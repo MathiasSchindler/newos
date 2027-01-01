@@ -83,7 +83,8 @@ int main(void) {
 }
 EOF
 
-"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -I"$ROOT_DIR/src/shared" \
+# This hosted fixture uses libc memory functions, not the wide scans in memory.c.
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror -iquote "$ROOT_DIR/src/shared" -DNEWOS_CHECKED_STRINGS=1 \
     "$WORK_DIR/runtime_io_test.c" "$ROOT_DIR/src/shared/runtime/io.c" \
     "$ROOT_DIR/src/shared/runtime/string.c" "$ROOT_DIR/src/shared/runtime/parse.c" \
     -o "$WORK_DIR/runtime_io_test"

@@ -59,5 +59,5 @@ if [ "$(uname -s 2>/dev/null || echo unknown)" = Linux ] && [ "$(uname -m 2>/dev
 	assert_command_succeeds "$PROFILE_BUILD_DIR/profiler" --csv --sort total -m "$PROFILE_BUILD_DIR/.maps/cat.map" "$WORK_DIR/cat.nprof" > "$WORK_DIR/profile-cat.csv" 2> "$WORK_DIR/profile-cat.err"
 	assert_file_contains "$WORK_DIR/cat.nprof" '^enter [0-9][0-9]* [0-9][0-9]* 0x[0-9a-f][0-9a-f]*$' "Linux PROFILE=1 runtime did not emit enter events"
 	assert_file_contains "$WORK_DIR/profile-cat.csv" ',main$' "profiler did not symbolize Linux newlinker map main"
-	assert_file_contains "$WORK_DIR/profile-cat.csv" ',cat_' "profiler did not symbolize Linux newlinker text-section functions"
+	assert_file_contains "$WORK_DIR/profile-cat.csv" ',tool_cat_raw$' "profiler did not symbolize the raw cat path from the Linux newlinker map"
 fi

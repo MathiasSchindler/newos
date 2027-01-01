@@ -31,9 +31,15 @@ For example, the 25th percentile of `1 3 5 7` is `2.5`.
   Duplicates are printed once, in increasing order.
 - `-s`, `--sample` - use sample standard deviation (divisor `n - 1`).
   Requires at least two observations.
-- `--json` - emit one `summary` event using the `newos.tool.v1` JSON Lines
-  envelope. The `data` object has numeric report fields plus a `sample` boolean.
+- `--json` - print the summary as JSON Lines.
 - `-h`, `--help` - show usage. `--` ends option processing.
+
+## JSON Output
+
+`--json` emits one `summary` event using the `newos.tool.v1` JSON Lines
+envelope. The `data` object contains the numeric report fields, including
+the selected percentiles, and a `sample` boolean indicating whether `-s`
+was used.
 
 ## EXAMPLES
 

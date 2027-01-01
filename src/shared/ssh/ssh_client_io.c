@@ -2,11 +2,18 @@
 
 #include "ssh_transport.h"
 
-int ssh_read_exact(int fd, void *buffer, size_t count) {
+static int ssh_read_exact_until(int fd, void *buffer, size_t count, unsigned long long deadline_ns) {
     unsigned char *data = (unsigned char *)buffer;
     size_t offset = 0U;
 
     while (offset < count) {
+        if (deadline_ns != 0U) {
+            unsigned long long now = platform_get_monotonic_time_ns();
+            size_t ready;
+            if (now >= deadline_ns) return -1;
+            int remaining_ms = (int)((deadline_ns - now + 999999ULL) / 1000000ULL);
+            if (platform_poll_fds(&fd, 1U, &ready, remaining_ms) <= 0) return -1;
+        }
         long bytes = platform_read(fd, data + offset, count - offset);
         if (bytes <= 0) {
             return -1;
@@ -14,6 +21,10 @@ int ssh_read_exact(int fd, void *buffer, size_t count) {
         offset += (size_t)bytes;
     }
     return 0;
+}
+
+int ssh_read_exact(int fd, void *buffer, size_t count) {
+    return ssh_read_exact_until(fd, buffer, count, 0U);
 }
 
 static int ssh_discard_exact(int fd, size_t count) {
@@ -179,13 +190,14 @@ int ssh_send_encrypted_packet(int fd, const unsigned char key[64], unsigned int 
     return 0;
 }
 
-int ssh_read_encrypted_packet(
+int ssh_read_encrypted_packet_until(
     int fd,
     const unsigned char key[64],
     unsigned int seqnr,
     unsigned char *payload,
     size_t payload_capacity,
-    size_t *payload_len_out
+    size_t *payload_len_out,
+    unsigned long long deadline_ns
 ) {
     unsigned char packet[SSH_PACKET_BUFFER_CAPACITY];
     unsigned char plain_len[4];
@@ -197,7 +209,7 @@ int ssh_read_encrypted_packet(
     if (payload == 0 || payload_len_out == 0) {
         return -1;
     }
-    if (ssh_read_exact(fd, packet, 4U) != 0) {
+    if (ssh_read_exact_until(fd, packet, 4U, deadline_ns) != 0) {
         return -1;
     }
 
@@ -206,8 +218,8 @@ int ssh_read_encrypted_packet(
     if (packet_len > 35000U || packet_len < 5U || packet_len + 4U > sizeof(packet)) {
         return -1;
     }
-    if (ssh_read_exact(fd, packet + 4U, (size_t)packet_len) != 0 ||
-        ssh_read_exact(fd, tag, sizeof(tag)) != 0) {
+    if (ssh_read_exact_until(fd, packet + 4U, (size_t)packet_len, deadline_ns) != 0 ||
+        ssh_read_exact_until(fd, tag, sizeof(tag), deadline_ns) != 0) {
         return -1;
     }
     if (crypto_ssh_chachapoly_decrypt_packet(key, seqnr, packet, 4U + (size_t)packet_len, tag) != 0) {
@@ -228,6 +240,10 @@ int ssh_read_encrypted_packet(
     }
     *payload_len_out = payload_len;
     return 0;
+}
+
+int ssh_read_encrypted_packet(int fd, const unsigned char key[64], unsigned int seqnr, unsigned char *payload, size_t payload_capacity, size_t *payload_len_out) {
+    return ssh_read_encrypted_packet_until(fd, key, seqnr, payload, payload_capacity, payload_len_out, 0U);
 }
 
 int ssh_read_banner(int fd, char *buffer, size_t buffer_size) {

@@ -934,6 +934,7 @@ if [ -x "${TEST_BIN_DIR}/sshd" ] && command -v git >/dev/null 2>&1 && command -v
     assert_file_contains "$WORK_DIR/git-ssh-push.out" '^Pushed main to refs/heads/main$' "git SSH push did not report success"
     assert_file_contains "$WORK_DIR/git-ssh-clone.out" '^Cloned remote repository to ' "git SSH clone did not report success"
     assert_files_equal "$ff_repo/f.txt" "$ssh_git_clone/f.txt" "git SSH clone did not fetch and check out the pushed file"
+    assert_files_equal "$ff_repo/large.bin" "$ssh_git_clone/large.bin" "git SSH clone did not preserve the multi-packet file"
 else
     note "skipping git SSH transport smoke; git, timeout, and built sshd are required"
 fi

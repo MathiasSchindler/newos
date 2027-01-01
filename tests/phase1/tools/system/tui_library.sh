@@ -29,19 +29,6 @@ int platform_terminal_restore_mode(int fd, const PlatformTerminalState *state) {
 long platform_read(int fd, void *buffer, size_t count) { (void)fd; (void)buffer; (void)count; return -1; }
 
 void rt_memset(void *buffer, int value, size_t count) { (void)memset(buffer, value, count); }
-size_t rt_strlen(const char *text) { return strlen(text); }
-int rt_strcmp(const char *left, const char *right) { return strcmp(left, right); }
-int rt_strncmp(const char *left, const char *right, size_t count) { return strncmp(left, right, count); }
-void rt_unsigned_to_string(unsigned long long value, char *buffer, size_t size) {
-    char reversed[32];
-    size_t count = 0U;
-    size_t index;
-    if (size == 0U) return;
-    do { reversed[count++] = (char)('0' + value % 10ULL); value /= 10ULL; } while (value != 0ULL && count < sizeof(reversed));
-    index = count < size - 1U ? count : size - 1U;
-    buffer[index] = '\0';
-    while (index > 0U) { index -= 1U; buffer[index] = reversed[count - index - 1U]; }
-}
 int rt_write_all(int fd, const void *data, size_t count) { (void)fd; (void)data; (void)count; return 0; }
 unsigned long long rt_text_display_width_n_mode(const char *text, size_t length, unsigned long long initial, unsigned int tab_width, unsigned int ambiguous_width) {
     (void)text;
@@ -100,7 +87,8 @@ int main(void) {
 }
 EOF
 
-cc -std=c11 -Wall -Wextra -Wpedantic -Isrc/shared \
-    "$WORK_DIR/tui_test.c" src/shared/tui.c \
+# This hosted fixture uses libc memory functions, not the wide scans in memory.c.
+"${CC:-cc}" -std=c11 -Wall -Wextra -Wpedantic -iquote src/shared -DNEWOS_CHECKED_STRINGS=1 \
+    "$WORK_DIR/tui_test.c" src/shared/tui.c src/shared/runtime/string.c src/shared/runtime/parse.c \
     -o "$WORK_DIR/tui_test"
 assert_command_succeeds "$WORK_DIR/tui_test"

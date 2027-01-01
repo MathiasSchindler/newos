@@ -25,7 +25,7 @@ enum {
 
 static void make_font(unsigned char data[TEST_FONT_SIZE]) {
     static const struct {
-        const char *tag;
+        char tag[5];
         unsigned int offset;
         unsigned int size;
     } tables[] = {

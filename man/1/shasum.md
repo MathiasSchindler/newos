@@ -48,6 +48,11 @@ marker and the exact file name. A leading backslash indicates that newlines
 and backslashes in the name are written as `\n` and `\\`. Blank lines and
 lines beginning with `#` are ignored when checking.
 
+## JSON Output
+
+JSON mode limitation: `shasum` does not accept `--json`. Use the checksum
+records described above, or `-c --status` to check a manifest silently.
+
 ## EXAMPLES
 
 ```

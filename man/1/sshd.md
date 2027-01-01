@@ -35,6 +35,8 @@ and bounded `exec` requests. It does not implement a generic PTY API, so
 `pty-req` and interactive `shell` requests are rejected with channel failure.
 Exec sessions forward channel stdin to the child process and stdout back to the
 client, which is enough for simple Git upload-pack and receive-pack testing.
+After sending the exit status and closing the channel, the server waits up
+to one second for the client's close reply before closing the TCP connection.
 
 This tool is experimental and does not provide privilege separation, sandboxing,
 account lookup, public-key authentication, or rekeying.

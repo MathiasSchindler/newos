@@ -14,6 +14,7 @@ typedef struct {
     int fd;
     unsigned int send_seq;
     unsigned int recv_seq;
+    unsigned long long read_deadline_ns;
     unsigned char session_id[32];
     SshTransportKeys keys;
 } SshdTransport;
@@ -91,7 +92,8 @@ static int sshd_send_encrypted(SshdTransport *transport, const unsigned char *pa
 }
 
 static int sshd_read_encrypted(SshdTransport *transport, unsigned char *payload, size_t cap, size_t *len_out) {
-    if (ssh_read_encrypted_packet(transport->fd, transport->keys.key_c_to_s, transport->recv_seq, payload, cap, len_out) != 0) {
+    if (ssh_read_encrypted_packet_until(transport->fd, transport->keys.key_c_to_s, transport->recv_seq,
+                                        payload, cap, len_out, transport->read_deadline_ns) != 0) {
         return -1;
     }
     transport->recv_seq += 1U;
@@ -374,20 +376,14 @@ static int sshd_send_exit_and_close(SshdTransport *t, unsigned int recipient, in
     return 0;
 }
 
-static void sshd_drain_pending_channel_input(SshdTransport *t) {
+static void sshd_wait_channel_close(SshdTransport *t) {
     unsigned char payload[SSH_PACKET_BUFFER_CAPACITY];
     size_t len = 0U;
-    unsigned int drained = 0U;
 
-    while (drained < 8U) {
-        size_t ready = 0U;
-        if (platform_poll_fds(&t->fd, 1U, &ready, 0) <= 0) {
-            return;
-        }
-        if (sshd_read_encrypted(t, payload, sizeof(payload), &len) != 0 || len < 1U) {
-            return;
-        }
-        drained += 1U;
+    /* Closing TCP with unread window adjustments can reset the connection
+       before the client receives the last output and exit status. */
+    t->read_deadline_ns = platform_get_monotonic_time_ns() + 1000000000ULL;
+    while (sshd_read_encrypted(t, payload, sizeof(payload), &len) == 0 && len != 0U) {
         if (payload[0] == SSH_MSG_CHANNEL_CLOSE) {
             return;
         }
@@ -563,9 +559,11 @@ static int sshd_run_exec(SshdTransport *t, const SshdConfig *config, unsigned in
     } else {
         (void)platform_wait_process(pid, &exit_status);
     }
-    if (channel_failed) return -1;
-    sshd_drain_pending_channel_input(t);
-    return sshd_send_exit_and_close(t, remote_channel, exit_status);
+    if (channel_failed || sshd_send_exit_and_close(t, remote_channel, exit_status) != 0) {
+        return -1;
+    }
+    sshd_wait_channel_close(t);
+    return 0;
 }
 
 static int sshd_handle_channel(SshdTransport *t, const SshdConfig *config) {

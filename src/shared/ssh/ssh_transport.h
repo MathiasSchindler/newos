@@ -51,6 +51,7 @@ int ssh_send_packet(int fd, const unsigned char *payload, size_t payload_len);
 int ssh_read_packet(int fd, unsigned char *payload, size_t payload_capacity, size_t *payload_len_out);
 int ssh_send_encrypted_packet(int fd, const unsigned char key[64], unsigned int seqnr, const unsigned char *payload, size_t payload_len);
 int ssh_read_encrypted_packet(int fd, const unsigned char key[64], unsigned int seqnr, unsigned char *payload, size_t payload_capacity, size_t *payload_len_out);
+int ssh_read_encrypted_packet_until(int fd, const unsigned char key[64], unsigned int seqnr, unsigned char *payload, size_t payload_capacity, size_t *payload_len_out, unsigned long long deadline_ns);
 int ssh_read_banner(int fd, char *buffer, size_t buffer_size);
 
 #endif
