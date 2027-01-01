@@ -464,7 +464,7 @@ static int parse_array_sizeof_value(CompilerParser *parser, long long *value_out
     return -1;
 }
 
-static int array_bound_has_conditional(const CompilerParser *parser) {
+static int array_bound_needs_expression(const CompilerParser *parser) {
     const char *cursor;
     int bracket_depth = 0;
     int in_string = 0;
@@ -491,7 +491,7 @@ static int array_bound_has_conditional(const CompilerParser *parser) {
                     return 0;
                 }
                 bracket_depth -= 1;
-            } else if (*cursor == '?') {
+            } else if (*cursor == '?' || *cursor == '(') {
                 return 1;
             }
         }
@@ -521,7 +521,7 @@ static int maybe_capture_array_length(CompilerParser *parser, unsigned long long
         return 0;
     }
 
-    if (current_is_punct(parser, "-") || array_bound_has_conditional(parser)) {
+    if (current_is_punct(parser, "-") || array_bound_needs_expression(parser)) {
         saved_lexer = parser->lexer;
         saved_token = parser->current;
         rt_copy_string(saved_error, sizeof(saved_error), parser->error_message);

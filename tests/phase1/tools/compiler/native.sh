@@ -1197,6 +1197,18 @@ EOF
 
 compile_and_check_native "$WORK_DIR/shifted_array_bound.c" "$WORK_DIR/shifted_array_bound_bin" "0" "compiler mis-sized array bounds containing shifts"
 
+cat > "$WORK_DIR/grouped_array_bound.c" <<'EOF'
+#define SYMBOLS 4096
+#define SECTIONS (SYMBOLS + 4)
+int main(void) {
+    static unsigned char symbols[(SYMBOLS + 1) * 24U];
+    static unsigned char names[SECTIONS * (2 * 64 + 32) + 64];
+    return sizeof(symbols) == 98328 && sizeof(names) == 656064 ? 0 : 1;
+}
+EOF
+
+compile_and_check_native "$WORK_DIR/grouped_array_bound.c" "$WORK_DIR/grouped_array_bound_bin" "0" "compiler ignored parentheses in static array bounds"
+
 cat > "$WORK_DIR/compound_shift_assignment.c" <<'EOF'
 typedef struct {
     unsigned int bit_buffer;
@@ -1536,6 +1548,28 @@ int main(void) {
 EOF
 
 compile_and_check_native "$WORK_DIR/local_struct_init.c" "$WORK_DIR/local_struct_init_bin" "0" "compiler failed on a function-local aggregate initializer"
+
+cat > "$WORK_DIR/local_aggregate_arrays.c" <<'EOF'
+typedef struct { char *text; int flag; } Match;
+typedef union { long number; char *text; } Value;
+
+int main(void) {
+    for (int pass = 0; pass < 2; ++pass) {
+        Match matches[128] = {0};
+        Value values[3] = { 0, };
+        for (int i = 0; i < 128; ++i) {
+            if (matches[i].text || matches[i].flag) return 1;
+            matches[i].text = "used";
+            matches[i].flag = 1;
+        }
+        if (values[2].number) return 2;
+        values[2].number = 42;
+    }
+    return 0;
+}
+EOF
+
+compile_and_check_native "$WORK_DIR/local_aggregate_arrays.c" "$WORK_DIR/local_aggregate_arrays_bin" "0" "compiler did not zero local arrays of structs and unions on each initialization"
 
 cat > "$WORK_DIR/posix_addrinfo_fields.c" <<'EOF'
 #include <netdb.h>

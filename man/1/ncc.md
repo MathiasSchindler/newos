@@ -54,6 +54,8 @@ choices are isolated in the backend and target-description layers under
 - file-scope and local static initializers support integer constant expressions,
   binary64 literals, strings, symbol addresses with constant offsets, and
   designated array and structure elements
+- parenthesized integer constant expressions in array bounds preserve grouping;
+  `{0}` clears an entire local array, including arrays of structures or unions
 
 ## OPTIONS
 

@@ -4136,9 +4136,15 @@ static int emit_offset_address(BackendState *state, const char *name, int offset
 }
 
 static int zero_initializer(BackendState *state, const char *name, int bytes) {
-    if (bytes > 0 && backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name)) {
+    if (bytes > 0 && (backend_is_aarch64(state) || bytes > 8) &&
+        !compiler_ir_mentions_volatile(state->ir, name)) {
         if (emit_address_of_name(state, name)) return -1;
-        return arm_bulk(state, bytes, 0, ARM_NO_REG);
+        if (backend_is_aarch64(state)) return arm_bulk(state, bytes, 0, ARM_NO_REG);
+        if (emit_instruction(state, "movq %rax, %rdi") ||
+            emit_load_immediate_register(state, "%rcx", bytes) ||
+            emit_load_immediate(state, 0) || emit_instruction(state, "rep stosb")) return -1;
+        backend_invalidate_block_cache(state);
+        return 0;
     }
     for (int i = 0; i < bytes;) {
         int left = bytes - i;
@@ -4150,6 +4156,17 @@ static int zero_initializer(BackendState *state, const char *name, int bytes) {
     return 0;
 }
 
+static int consume_zero_initializer(ExprParser *parser) {
+    ExprParser probe = *parser;
+    if (!expr_match_punct(&probe, "{") || probe.current.kind != EXPR_TOKEN_NUMBER ||
+        probe.current.number_is_floating || probe.current.number_value != 0) return 0;
+    expr_next(&probe);
+    expr_match_punct(&probe, ",");
+    if (!expr_match_punct(&probe, "}")) return 0;
+    *parser = probe;
+    return 1;
+}
+
 static int emit_initializer_value_at_offset(ExprParser *parser,
                                             BackendState *state,
                                             const char *name,
@@ -4157,6 +4174,9 @@ static int emit_initializer_value_at_offset(ExprParser *parser,
                                             const char *type_text) {
     const char *type = skip_spaces(type_text != 0 ? type_text : "");
 
+    /* The enclosing object is already clear. In particular, {0} for an
+       array of structs does not copy a struct from the expression 0. */
+    if (consume_zero_initializer(parser)) return 0;
     if (!text_contains(type, "[") && !text_contains(type, "*") &&
         (starts_with(type, "struct:") || starts_with(type, "union:"))) {
         if (!expr_match_punct(parser, "{")) {
@@ -4166,15 +4186,6 @@ static int emit_initializer_value_at_offset(ExprParser *parser,
         }
         const char *tag = type + (starts_with(type, "struct:") ? 7 : 6);
         size_t index = 0;
-        if (parser->current.kind == EXPR_TOKEN_NUMBER && names_equal(parser->current.text, "0")) {
-            ExprParser probe = *parser;
-            expr_next(&probe);
-            expr_match_punct(&probe, ",");
-            if (expr_match_punct(&probe, "}")) {
-                *parser = probe;
-                return 0;
-            }
-        }
         while (parser->current.kind != EXPR_TOKEN_EOF && !names_equal(parser->current.text, "}")) {
             int designated = expr_match_punct(parser, ".");
             if (designated) index = 0;
@@ -4476,7 +4487,7 @@ int emit_array_initializer_store(BackendState *state, const char *name, const ch
         storage_bytes = BACKEND_ARRAY_STACK_BYTES;
     }
     int bulk = backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name);
-    if (bulk && (names_equal(expr, "{0}") || names_equal(expr, "{ 0 }")))
+    if (bulk && consume_zero_initializer(&parser) && parser.current.kind == EXPR_TOKEN_EOF)
         return zero_initializer(state, name, storage_bytes);
     if (element_scale > 8 || starts_with(target_type, "struct:") || starts_with(target_type, "union:") ||
         text_contains(target_type, "][") || text_contains(expr, "] =") ||
@@ -4635,15 +4646,14 @@ int emit_object_initializer_store(BackendState *state, const char *name, const c
 
     element_scale = byte_sized != 0 ? byte_sized : 8;
     if (zero_initializer(state, name, (int)backend_type_storage_bytes(state, object_type))) return -1;
-    if (names_equal(expr, "{0}") || names_equal(expr, "{ 0 }")) return 0;
+    expr_begin(&parser, state, expr);
+    if (consume_zero_initializer(&parser) && parser.current.kind == EXPR_TOKEN_EOF) return 0;
 
     if ((starts_with(skip_spaces(object_type), "struct:") || starts_with(skip_spaces(object_type), "union:")) &&
         !text_contains(skip_spaces(object_type), "*") &&
         emit_named_object_initializer_store(state, name, object_type, expr) == 0) {
         return 0;
     }
-
-    expr_begin(&parser, state, expr);
 
     index = 0ULL;
     if (emit_flat_initializer_store(&parser, state, name, element_scale, byte_sized, &index, slot_count) != 0) {
