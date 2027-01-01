@@ -242,6 +242,32 @@ fi
 "${TEST_BIN_DIR}/hexdump" "$WORK_DIR/sample_macos.o" > "$WORK_DIR/sample_macos_hex.out"
 assert_file_contains "$WORK_DIR/sample_macos_hex.out" 'cf fa ed fe' "compiler macOS object writer did not emit Mach-O magic"
 
+cat > "$WORK_DIR/arm64_refs.c" <<'EOF'
+extern int consume(const char *text, int value);
+static int count;
+int next(int n) {
+    if (n > 0) count += n;
+    return consume("item", count);
+}
+EOF
+mkdir -p "$WORK_DIR/no-assembler"
+PATH="$WORK_DIR/no-assembler" "$TEST_BIN_DIR/ncc" --target linux-x86_64 -c "$WORK_DIR/sample.c" -o "$WORK_DIR/immediate.o"
+"$TEST_BIN_DIR/hexdump" "$WORK_DIR/immediate.o" > "$WORK_DIR/immediate.hex"
+assert_file_contains "$WORK_DIR/immediate.hex" '6a 2a 58 48 63 c0' "internal x86 writer did not encode push/pop and movslq"
+for target in macos-aarch64 linux-aarch64; do
+    printf '%s\t%s\n' "$WORK_DIR/arm64_refs.c" "$WORK_DIR/refs.o" \
+        "$WORK_DIR/sample.c" "$WORK_DIR/after.o" > "$WORK_DIR/objects.lst"
+    PATH="$WORK_DIR/no-assembler" "$TEST_BIN_DIR/ncc" --target "$target" --compile-manifest "$WORK_DIR/objects.lst"
+    PATH="$WORK_DIR/no-assembler" "$TEST_BIN_DIR/ncc" --target "$target" -c "$WORK_DIR/sample.c" -o "$WORK_DIR/fresh.o"
+    cmp "$WORK_DIR/after.o" "$WORK_DIR/fresh.o" || fail "stale state in $target manifest compilation"
+    "$TEST_BIN_DIR/hexdump" "$WORK_DIR/refs.o" > "$WORK_DIR/refs.hex"
+    if [ "$target" = linux-aarch64 ]; then
+        assert_file_contains "$WORK_DIR/refs.hex" '01 00 b7 00' "expected AArch64 ELF relocatable"
+    else
+        assert_file_contains "$WORK_DIR/refs.hex" 'cf fa ed fe 0c 00 00 01' "expected ARM64 Mach-O object"
+    fi
+done
+
 cat > "$WORK_DIR/flow.c" <<'EOF'
 int adjust(int value) {
     if (value < 5) {

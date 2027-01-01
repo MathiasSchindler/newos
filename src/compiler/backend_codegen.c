@@ -1068,9 +1068,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                         state->globals[global_index].init_value = value;
                         state->globals[global_index].initialized = 1;
                     } else if (next[0] != '\0') {
-                        rt_copy_string(state->globals[global_index].init_text,
-                                       sizeof(state->globals[global_index].init_text),
-                                       next);
+                        state->globals[global_index].init_text = next;
                         maybe_apply_array_initializer_length(state->globals[global_index].type_text,
                                                              sizeof(state->globals[global_index].type_text),
                                                              next);
@@ -1094,9 +1092,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     state->globals[global_index].init_value = value;
                     state->globals[global_index].initialized = 1;
                 } else if (expr[0] != '\0') {
-                    rt_copy_string(state->globals[global_index].init_text,
-                                   sizeof(state->globals[global_index].init_text),
-                                   expr);
+                    state->globals[global_index].init_text = expr;
                     maybe_apply_array_initializer_length(state->globals[global_index].type_text,
                                                          sizeof(state->globals[global_index].type_text),
                                                          expr);
@@ -1878,14 +1874,15 @@ void compiler_backend_init(CompilerBackend *backend, CompilerTarget target, int 
     backend->data_sections = data_sections;
 }
 
-int compiler_backend_emit_assembly(CompilerBackend *backend, const CompilerIr *ir, int fd) {
+static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtArena *literals) {
     static BackendState state;
     size_t i;
 
-    rt_memset(&state, 0, sizeof(state));
+    rt_memset(&state, 0, (size_t)((unsigned char *)state.functions - (unsigned char *)&state));
     state.backend = backend;
     state.ir = ir;
-    state.fd = fd;
+    state.literals = literals;
+    tool_output_buffer_init(&state.output, fd);
     state.block_cache_local = -1;
     state.current_ir_index = -1;
 
@@ -2233,8 +2230,20 @@ int compiler_backend_emit_assembly(CompilerBackend *backend, const CompilerIr *i
     if (emit_string_literals(&state) != 0) {
         return -1;
     }
+    if (!backend->object_line && tool_output_buffer_flush(&state.output)) {
+        backend_set_error(backend, "failed to flush assembly output");
+        return -1;
+    }
 
     return 0;
+}
+
+int compiler_backend_emit_assembly(CompilerBackend *backend, const CompilerIr *ir, int fd) {
+    RtArena literals;
+    rt_arena_init(&literals, 16384);
+    int status = emit_unit(backend, ir, fd, &literals);
+    rt_arena_destroy(&literals);
+    return status;
 }
 
 const char *compiler_backend_error_message(const CompilerBackend *backend) {

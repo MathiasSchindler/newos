@@ -13,21 +13,23 @@ typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
 typedef long long int64_t;
 
-#define OBJECT_WRITER_MAX_TEXT 262144
-#define OBJECT_WRITER_MAX_DATA 65536
-#define OBJECT_WRITER_MAX_SYMBOLS 1024
-#define OBJECT_WRITER_SYMBOL_INDEX_CAPACITY 2048
-#define OBJECT_WRITER_MAX_LABELS 2048
-#define OBJECT_WRITER_LABEL_INDEX_CAPACITY 4096
-#define OBJECT_WRITER_MAX_FIXUPS 4096
-#define OBJECT_WRITER_MAX_RELOCS 4096
-#define OBJECT_WRITER_MAX_OUTPUT (OBJECT_WRITER_MAX_TEXT + OBJECT_WRITER_MAX_DATA + 65536)
+#define OBJECT_WRITER_MAX_TEXT 2097152
+#define OBJECT_WRITER_MAX_DATA 1048576
+#define OBJECT_WRITER_MAX_SYMBOLS 4096
+#define OBJECT_WRITER_SYMBOL_INDEX_CAPACITY 8192
+#define OBJECT_WRITER_MAX_LABELS 16384
+#define OBJECT_WRITER_LABEL_INDEX_CAPACITY 32768
+#define OBJECT_WRITER_MAX_FIXUPS 32768
+#define OBJECT_WRITER_MAX_RELOCS 32768
+#define OBJECT_WRITER_MAX_OUTPUT (OBJECT_WRITER_MAX_TEXT + OBJECT_WRITER_MAX_DATA + \
+    OBJECT_WRITER_MAX_RELOCS * 24 + OBJECT_WRITER_MAX_SYMBOLS * (COMPILER_IR_NAME_CAPACITY + 24) + 4096)
 
 #define ELFCLASS64 2U
 #define ELFDATA2LSB 1U
 #define EV_CURRENT 1U
 #define ET_REL 1U
 #define EM_X86_64 62U
+#define EM_AARCH64 183U
 
 #define SHT_NULL 0U
 #define SHT_PROGBITS 1U
@@ -73,13 +75,13 @@ typedef struct {
 } ObjectSymbol;
 
 typedef struct {
-    char name[COMPILER_IR_NAME_CAPACITY];
+    char name[128];
     ObjectSection section;
     size_t offset;
 } ObjectLabel;
 
 typedef struct {
-    char name[COMPILER_IR_NAME_CAPACITY];
+    char name[128];
     size_t offset;
     uint32_t type;
     int64_t addend;
@@ -114,6 +116,10 @@ typedef struct {
 } ObjectAssembler;
 
 void object_writer_set_error(CompilerObjectWriter *writer, const char *message);
+ObjectAssembler *object_writer_begin(CompilerObjectWriter *writer);
+int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int machine);
+int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir,
+                        int fd, int function_sections, int data_sections);
 int object_writer_find_symbol(const ObjectAssembler *assembler, const char *name);
 int object_writer_get_symbol(ObjectAssembler *assembler, const char *name);
 int object_writer_find_label(const ObjectAssembler *assembler, const char *name);

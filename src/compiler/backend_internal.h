@@ -3,6 +3,7 @@
 
 #include "backend.h"
 #include "runtime.h"
+#include "tool_util.h"
 
 #define COMPILER_BACKEND_MAX_FUNCTIONS 1024
 #define COMPILER_BACKEND_MAX_GLOBALS 2048
@@ -44,7 +45,7 @@ typedef struct {
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
     char type_text[128];
-    char init_text[COMPILER_IR_LINE_CAPACITY];
+    const char *init_text;
     long long init_value;
     int initialized;
     int is_array;
@@ -72,7 +73,7 @@ typedef struct {
 
 typedef struct {
     char label[32];
-    char text[COMPILER_IR_LINE_CAPACITY];
+    char *text;
     size_t length;
 } BackendStringLiteral;
 
@@ -107,26 +108,21 @@ typedef struct {
 typedef struct {
     CompilerBackend *backend;
     const CompilerIr *ir;
-    int fd;
-    BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];
+    ToolOutputBuffer output;
+    RtArena *literals;
+    const char *prefix;
     unsigned int function_index[COMPILER_BACKEND_FUNCTION_INDEX_CAPACITY];
     size_t function_count;
-    BackendGlobal globals[COMPILER_BACKEND_MAX_GLOBALS];
     unsigned int global_index[COMPILER_BACKEND_GLOBAL_INDEX_CAPACITY];
     size_t global_count;
-    BackendStringLiteral strings[COMPILER_BACKEND_MAX_STRINGS];
     unsigned int string_index[COMPILER_BACKEND_STRING_INDEX_CAPACITY];
     size_t string_count;
-    BackendConstant constants[COMPILER_BACKEND_MAX_CONSTANTS];
     unsigned int constant_index[COMPILER_BACKEND_CONSTANT_INDEX_CAPACITY];
     size_t constant_count;
-    BackendAggregate aggregates[COMPILER_BACKEND_MAX_AGGREGATES];
     unsigned int aggregate_index[COMPILER_BACKEND_AGGREGATE_INDEX_CAPACITY];
     size_t aggregate_count;
-    BackendAggregateMember aggregate_members[COMPILER_BACKEND_MAX_AGGREGATE_MEMBERS];
     unsigned int aggregate_member_index[COMPILER_BACKEND_AGGREGATE_MEMBER_INDEX_CAPACITY];
     size_t aggregate_member_count;
-    BackendLocal locals[COMPILER_BACKEND_MAX_LOCALS];
     unsigned int local_index[COMPILER_BACKEND_LOCAL_INDEX_CAPACITY];
     size_t local_count;
     size_t local_scope_markers[COMPILER_BACKEND_MAX_LOCAL_SCOPES];
@@ -149,6 +145,14 @@ typedef struct {
     int block_cache_local;
     int current_ir_index;
     unsigned int label_counter;
+    /* Only live entries are initialized. Keep these tables after the reset prefix. */
+    BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];
+    BackendGlobal globals[COMPILER_BACKEND_MAX_GLOBALS];
+    BackendStringLiteral strings[COMPILER_BACKEND_MAX_STRINGS];
+    BackendConstant constants[COMPILER_BACKEND_MAX_CONSTANTS];
+    BackendAggregate aggregates[COMPILER_BACKEND_MAX_AGGREGATES];
+    BackendAggregateMember aggregate_members[COMPILER_BACKEND_MAX_AGGREGATE_MEMBERS];
+    BackendLocal locals[COMPILER_BACKEND_MAX_LOCALS];
 } BackendState;
 
 typedef enum {

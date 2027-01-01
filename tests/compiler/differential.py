@@ -54,6 +54,20 @@ CASES = {
 }
 
 PROGRAMS = {
+    "byte_initializer": """
+        static const unsigned char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        int main(void) {return alphabet[0] + alphabet[25] + alphabet[26];}
+    """,
+    "branch_compaction": """
+        int select(int x) {
+            int n=3;
+            if (0) { n=7; if (x) return 91; }
+            if (x) { int n=8; if (1) return n; n=20; }
+            while (n<6) { n++; if (n==4) continue; x+=n; }
+            return x;
+        }
+        int main(void) { return select(0)+select(1); }
+    """,
     "inline_conversion": """
         static int neg(int x) {return x<0;}
         int main(void) {unsigned int x=4294967295U; return neg(x);}

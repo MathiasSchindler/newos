@@ -20,7 +20,7 @@ compiler.
   empty external declarations at translation-unit scope
 - assembly generation for `linux-x86_64`, `linux-aarch64`, and
   `macos-aarch64`
-- object emission for Linux/x86-64 ELF and macOS/AArch64 Mach-O
+- object emission for Linux x86-64 and AArch64 ELF and macOS AArch64 Mach-O
 - self-hosted rebuilds of all 214 current tools as static no-libc Linux/x86-64
   executables, including `ncc` itself, using the in-tree linker for final links
 - Linux/x86-64 binary64 scalar arithmetic and calls, local aggregate member
@@ -48,7 +48,7 @@ Compilation proceeds in these layers:
 5. `semantic.c` — type checking and semantic validation
 6. `ir.c` — lowering to the internal linear IR
 7. `backend*.c` — target-specific code generation
-8. `object_writer.c` — object-file serialization
+8. `object_writer*.c` — instruction encoding, relocation and object serialization
 9. `driver.c` — command-line handling and orchestration
 
 The current optimization work should stay in the target-neutral layers when
@@ -69,6 +69,20 @@ potentially volatile names conservatively, so a shadowed name or hash
 collision may inhibit a rewrite without disabling unrelated optimizations.
 Object layout uses eight-byte pointers on both architectures, independently
 of the stack slots used for temporary values.
+
+Each translation unit owns an arena for IR strings. After inlining, the
+optimizer decodes instruction kinds, declaration widths, operand spans and
+function-scoped branch targets. Dropping an edge updates its target count.
+Dead instructions are marked in place and the live sequence is compacted
+once. Expression bodies still use the textual representation.
+
+Assembly and IR dumps use checked buffered output. For AArch64 C object
+output, the backend instead delivers instructions and directives directly
+to `object_writer_arm64.c`. It resolves local branches and sends relocations
+to the shared ELF writer or the Mach-O writer. This encoder accepts the
+backend's instruction subset, not arbitrary `.s` input. The backend resets
+counts and indexes per unit, borrows global initializers from the IR and
+allocates literal bytes only for live strings.
 
 ## SELF-HOSTING STAGES
 
@@ -99,7 +113,8 @@ Bash orchestration, or the external assembler used for `.S` sources.
 
 - `ncc` targets the project's C subset, not full ISO C11 compatibility
 - floating-point support is a subset, not full ISO C floating-point semantics
-- `linux-aarch64` assembly generation exists, but direct object emission is not finished yet
+- `linux-aarch64` supports direct `-c` output but not in-tree executable
+  linking or per-function/per-data ELF sections
 - Optimization, debug-info emission, and linker sophistication are still modest
 
 ## SEE ALSO

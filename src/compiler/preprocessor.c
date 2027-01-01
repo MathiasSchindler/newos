@@ -490,7 +490,10 @@ static int could_be_builtin_macro(const char *input, size_t index) {
 }
 
 void compiler_preprocessor_init(CompilerPreprocessor *preprocessor) {
-    rt_memset(preprocessor, 0, sizeof(*preprocessor));
+    preprocessor->include_dir_count = preprocessor->macro_count = 0;
+    rt_memset(preprocessor->macro_index, 0, sizeof(preprocessor->macro_index));
+    preprocessor->error_path[0] = preprocessor->error_message[0] = '\0';
+    preprocessor->error_line = 0;
 }
 
 int compiler_preprocessor_add_include_dir(CompilerPreprocessor *preprocessor, const char *path) {
@@ -1242,7 +1245,8 @@ static int preprocess_file_internal(
 int compiler_preprocess_file(CompilerPreprocessor *preprocessor, const char *path, CompilerSource *source_out) {
     size_t offset = 0;
 
-    rt_memset(source_out, 0, sizeof(*source_out));
+    source_out->size = 0;
+    source_out->data[0] = '\0';
     rt_copy_string(source_out->path, sizeof(source_out->path), path);
 
     if (preprocess_file_internal(preprocessor, path, source_out, &offset, 0) != 0) {

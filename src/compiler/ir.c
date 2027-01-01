@@ -1,4 +1,5 @@
 #include "ir_internal.h"
+#include "tool_util.h"
 
 int ir_text_equals(const char *lhs, const char *rhs);
 int ir_starts_with(const char *text, const char *prefix);
@@ -11,8 +12,6 @@ static int ir_copy_identifier(char *buffer, size_t buffer_size, const char *star
 static void ir_clear_local_values(IrOptimizerState *state);
 static void ir_invalidate_local_value(IrOptimizerState *state, const char *name);
 static int ir_starts_block_boundary(const char *line);
-static int ir_is_terminator_line(const char *line);
-static int ir_label_is_referenced(const CompilerIr *ir, const char *label, size_t skip_index);
 static const char *ir_find_separator_outside_quotes(const char *text, const char *separator);
 static const char *ir_trim_trailing_spaces(const char *start, const char *end);
 static int ir_strip_outer_parens(const char *expr, char *buffer, size_t buffer_size);
@@ -38,12 +37,8 @@ static int ir_assignment_op_is_noop(const char *op, const char *rhs, const IrOpt
 static int ir_rewrite_expr_line(CompilerIr *ir, size_t index, const char *prefix, const char *expr);
 static int ir_rewrite_branch_line(CompilerIr *ir, size_t index, const char *expr, const char *label);
 static int ir_rewrite_jump_line(CompilerIr *ir, size_t index, const char *label);
-static void ir_remove_line(CompilerIr *ir, size_t index);
-static void ir_remove_unreachable_after_terminator(CompilerIr *ir, size_t index);
 static int ir_extract_store_parts(const char *line, char *name, size_t name_size, const char **expr_out);
 static int ir_extract_assignment_parts(const char *expr, char *name, size_t name_size, char *op, size_t op_size, const char **rhs_out);
-static int ir_extract_branch_parts(const char *line, char *label, size_t label_size, char *expr, size_t expr_size);
-static int ir_extract_jump_target(const char *line, char *label, size_t label_size);
 static int ir_extract_const_parts(const char *line, char *name, size_t name_size, const char **expr_out);
 static int ir_reserve_lines(CompilerIr *ir, size_t needed);
 static char *ir_build_line(CompilerIr *ir, const char *lhs, const char *mid, const char *rhs, const char *tail);
@@ -288,7 +283,7 @@ static char *ir_build_line(CompilerIr *ir, const char *lhs, const char *mid, con
         set_error(ir, "IR instruction text exceeded addressable size");
         return 0;
     }
-    line = (char *)rt_malloc(length + 1U);
+    line = rt_arena_alloc(&ir->storage, length + 1U);
     if (line == 0) {
         set_error(ir, "out of memory while storing IR instruction");
         return 0;
@@ -298,7 +293,6 @@ static char *ir_build_line(CompilerIr *ir, const char *lhs, const char *mid, con
         (mid != 0 && append_text(line, length + 1U, &offset, mid) != 0) ||
         (rhs != 0 && append_text(line, length + 1U, &offset, rhs) != 0) ||
         (tail != 0 && append_text(line, length + 1U, &offset, tail) != 0)) {
-        rt_free(line);
         set_error(ir, "IR instruction text exceeded line capacity");
         return 0;
     }
@@ -316,7 +310,6 @@ static int ir_replace_line(CompilerIr *ir, size_t index, const char *line) {
     if (copy == 0) {
         return -1;
     }
-    rt_free(ir->lines[index]);
     ir->lines[index] = copy;
     return 0;
 }
@@ -340,10 +333,6 @@ static int ir_replace_line_with_lines(CompilerIr *ir, size_t index, char (*lines
     for (i = 0; i < line_count; ++i) {
         copies[i] = ir_build_line(ir, lines[i], 0, 0, 0);
         if (copies[i] == 0) {
-            while (i > 0U) {
-                i -= 1U;
-                rt_free(copies[i]);
-            }
             rt_free(copies);
             return -1;
         }
@@ -352,9 +341,6 @@ static int ir_replace_line_with_lines(CompilerIr *ir, size_t index, char (*lines
     old_count = ir->count;
     tail_count = old_count - index - 1U;
     if (ir_reserve_lines(ir, old_count + line_count - 1U) != 0) {
-        for (i = 0; i < line_count; ++i) {
-            rt_free(copies[i]);
-        }
         rt_free(copies);
         return -1;
     }
@@ -363,7 +349,6 @@ static int ir_replace_line_with_lines(CompilerIr *ir, size_t index, char (*lines
             ir->lines[index + line_count - 1U + i] = ir->lines[index + i];
         }
     }
-    rt_free(ir->lines[index]);
     for (i = 0; i < line_count; ++i) {
         ir->lines[index + i] = copies[i];
     }
@@ -1664,18 +1649,15 @@ static void format_type(const CompilerType *type, char *buffer, size_t buffer_si
 
 void compiler_ir_init(CompilerIr *ir) {
     rt_memset(ir, 0, sizeof(*ir));
+    rt_arena_init(&ir->storage, 16384);
     compiler_ir_mark_volatile(ir, "volatile");
 }
 
 void compiler_ir_destroy(CompilerIr *ir) {
-    size_t i;
-
     if (ir == 0) {
         return;
     }
-    for (i = 0; i < ir->count; ++i) {
-        rt_free(ir->lines[i]);
-    }
+    rt_arena_destroy(&ir->storage);
     rt_free(ir->lines);
     rt_memset(ir, 0, sizeof(*ir));
 }
@@ -1707,37 +1689,6 @@ static int ir_starts_block_boundary(const char *line) {
            ir_starts_with(line, "case ") ||
            ir_text_equals(line, "default") ||
            ir_starts_with(line, "endswitch");
-}
-
-static int ir_is_terminator_line(const char *line) {
-    return ir_text_equals(line, "ret") ||
-           ir_starts_with(line, "ret ") ||
-           ir_starts_with(line, "jump ");
-}
-
-static int ir_label_is_referenced(const CompilerIr *ir, const char *label, size_t skip_index) {
-    size_t i;
-    char line_buffer[COMPILER_IR_LINE_CAPACITY];
-
-    rt_copy_string(line_buffer, sizeof(line_buffer), "jump ");
-    rt_copy_string(line_buffer + rt_strlen(line_buffer), sizeof(line_buffer) - rt_strlen(line_buffer), label);
-    for (i = 0; i < ir->count; ++i) {
-        if (i == skip_index) {
-            continue;
-        }
-        if (ir_text_equals(ir->lines[i], line_buffer)) {
-            return 1;
-        }
-        if (ir_starts_with(ir->lines[i], "brfalse ")) {
-            char branch_label[COMPILER_IR_NAME_CAPACITY];
-            char expr[COMPILER_IR_LINE_CAPACITY];
-            if (ir_extract_branch_parts(ir->lines[i], branch_label, sizeof(branch_label), expr, sizeof(expr)) == 0 &&
-                ir_text_equals(branch_label, label)) {
-                return 1;
-            }
-        }
-    }
-    return 0;
 }
 
 static const char *ir_trim_trailing_spaces(const char *start, const char *end) {
@@ -2500,34 +2451,128 @@ static int ir_set_tracked_value(IrTrackedValue *values, size_t *count, const cha
     return 0;
 }
 
-/* Only track a scalar whose declaration and assignment conversion we know.
-   Do not carry facts out of a shadowing scope or across a function boundary. */
+typedef enum {
+    IR_OTHER, IR_BOUNDARY, IR_ENTER, IR_EXIT, IR_DECL, IR_STORE, IR_EVAL,
+    IR_RETURN, IR_BRANCH, IR_JUMP, IR_LABEL
+} IrOpcode;
+
+typedef enum {
+    IR_UNKNOWN, IR_I8, IR_U8, IR_I16, IR_U16, IR_I32, IR_U32, IR_I64, IR_U64
+} IrScalar;
+
+typedef struct {
+    const char *name;
+    size_t function;
+    size_t incoming;
+} IrTarget;
+
+typedef struct IrInstruction {
+    IrOpcode op;
+    IrScalar scalar;
+    const char *name;
+    const char *expression;
+    IrTarget *target;
+    const struct IrInstruction *previous;
+} IrInstruction;
+
+static IrScalar ir_scalar(const char *type) {
+    if (ir_text_equals(type, "int")) return IR_I32;
+    if (ir_text_equals(type, "unsigned int")) return IR_U32;
+    if (ir_text_equals(type, "char")) return IR_I8;
+    if (ir_text_equals(type, "unsigned char")) return IR_U8;
+    if (ir_text_equals(type, "short")) return IR_I16;
+    if (ir_text_equals(type, "unsigned short")) return IR_U16;
+    if (ir_text_equals(type, "long")) return IR_I64;
+    if (ir_text_equals(type, "unsigned long")) return IR_U64;
+    return IR_UNKNOWN;
+}
+
+/* Decode after inlining, when positions are stable. Operands borrow arena
+   strings, so rewriting a line cannot invalidate an index entry. */
+static IrInstruction *ir_decode(CompilerIr *ir) {
+    size_t targets = 0, capacity = 8, function = 0;
+    IrInstruction *ops = rt_arena_alloc_array(&ir->storage, ir->count, sizeof(*ops));
+    if (!ops) return 0;
+    rt_memset(ops, 0, ir->count * sizeof(*ops));
+    for (size_t i = 0; i < ir->count; ++i) {
+        const char *line = ir->lines[i];
+        IrInstruction *op = &ops[i];
+        if (ir_starts_with(line, "label ")) {
+            op->op = IR_LABEL;
+            op->name = line + 6;
+        } else if (ir_starts_with(line, "jump ")) {
+            op->op = IR_JUMP;
+            op->name = line + 5;
+        } else if (ir_starts_with(line, "brfalse ")) {
+            const char *arrow = ir_find_separator_outside_quotes(line + 8, " -> ");
+            if (!arrow) return 0;
+            op->op = IR_BRANCH;
+            op->name = arrow + 4;
+            op->expression = line + 8;
+        } else if (ir_starts_with(line, "decl ")) {
+            char id[COMPILER_IR_NAME_CAPACITY], type[128];
+            op->op = IR_DECL;
+            op->name = line + rt_strlen(line);
+            while (op->name > line && op->name[-1] != ' ') --op->name;
+            if (!ir_parse_decl_type_and_name(line, "decl local obj ", type, sizeof(type), id, sizeof(id)) ||
+                !ir_parse_decl_type_and_name(line, "decl param obj ", type, sizeof(type), id, sizeof(id)))
+                op->scalar = ir_scalar(type);
+        } else if (ir_starts_with(line, "store ")) {
+            op->op = IR_STORE;
+            op->name = line + 6;
+            const char *end = op->name;
+            while (ir_is_identifier_char(*end)) ++end;
+            if (ir_starts_with(end, " <- ")) op->expression = end + 4;
+        } else if (ir_starts_with(line, "eval ")) {
+            op->op = IR_EVAL;
+            op->expression = line + 5;
+        } else if (ir_text_equals(line, "ret") || ir_starts_with(line, "ret ")) {
+            op->op = IR_RETURN;
+            if (line[3]) op->expression = line + 4;
+        } else if (ir_starts_with(line, "scope-enter")) op->op = IR_ENTER;
+        else if (ir_starts_with(line, "scope-exit")) op->op = IR_EXIT;
+        else if (ir_starts_block_boundary(line)) op->op = IR_BOUNDARY;
+        if (op->op >= IR_BRANCH) ++targets;
+    }
+    if (!targets) return ops;
+    while (capacity < targets * 2) capacity *= 2;
+    IrTarget *table = rt_arena_alloc_array(&ir->storage, capacity, sizeof(*table));
+    if (!table) return 0;
+    rt_memset(table, 0, capacity * sizeof(*table));
+    for (size_t i = 0; i < ir->count; ++i) {
+        IrInstruction *op = &ops[i];
+        if (op->op == IR_BOUNDARY && ir_starts_with(ir->lines[i], "func ")) ++function;
+        if (op->op < IR_BRANCH) continue;
+        size_t hash = function;
+        for (const char *p = op->name; *p; ++p) hash = hash * 33 + (unsigned char)*p;
+        IrTarget *slot = &table[hash & (capacity - 1)];
+        while (slot->name && (slot->function != function || !ir_text_equals(slot->name, op->name)))
+            slot = &table[++hash & (capacity - 1)];
+        slot->function = function;
+        slot->name = op->name;
+        op->target = slot;
+        if (op->op != IR_LABEL) ++slot->incoming;
+    }
+    return ops;
+}
+
 static void track_local(IrOptimizerState *state, const char *name, long long value) {
     ir_invalidate_local_value(state, name);
     if (state->disabled & COMPILER_DISABLE_PROPAGATION) return;
-    size_t depth = 0;
-    for (size_t i = state->position; i > 0; --i) {
-        const char *line = state->ir->lines[i - 1];
-        if (ir_starts_with(line, "func ") || ir_starts_with(line, "endfunc ")) break;
-        if (ir_starts_with(line, "scope-exit")) { ++depth; continue; }
-        if (ir_starts_with(line, "scope-enter") && depth) { --depth; continue; }
-        if (depth || !ir_starts_with(line, "decl ")) continue;
-        char id[COMPILER_IR_NAME_CAPACITY], type[128];
-        if (ir_copy_last_identifier(line, id, sizeof(id), 0) || !ir_text_equals(id, name)) continue;
-        if (ir_parse_decl_type_and_name(line, "decl local obj ", type, sizeof(type), id, sizeof(id)) &&
-            ir_parse_decl_type_and_name(line, "decl param obj ", type, sizeof(type), id, sizeof(id))) return;
+    for (const IrInstruction *decl = state->declarations; decl; decl = decl->previous) {
+        if (decl->op != IR_DECL || !ir_text_equals(decl->name, name)) continue;
         IrInteger converted = {value, IR_INT};
-        if (ir_text_equals(type, "int")) converted.value = (int)value;
-        else if (ir_text_equals(type, "unsigned int")) {
-            converted.value = (unsigned int)value;
-            converted.type = IR_UINT;
-        } else if (ir_text_equals(type, "unsigned char")) converted.value = (unsigned char)value;
-        else if (ir_text_equals(type, "char")) converted.value = (signed char)value;
-        else if (ir_text_equals(type, "unsigned short")) converted.value = (unsigned short)value;
-        else if (ir_text_equals(type, "short")) converted.value = (short)value;
-        else if (ir_text_equals(type, "long")) converted.type = IR_LONG;
-        else if (ir_text_equals(type, "unsigned long")) converted.type = IR_ULONG;
-        else return;
+        switch (decl->scalar) {
+            case IR_I8: converted.value = (signed char)value; break;
+            case IR_U8: converted.value = (unsigned char)value; break;
+            case IR_I16: converted.value = (short)value; break;
+            case IR_U16: converted.value = (unsigned short)value; break;
+            case IR_I32: converted.value = (int)value; break;
+            case IR_U32: converted.value = (unsigned int)value; converted.type = IR_UINT; break;
+            case IR_I64: converted.type = IR_LONG; break;
+            case IR_U64: converted.type = IR_ULONG; break;
+            default: return;
+        }
         /* A full table only loses an optimization opportunity. */
         (void)ir_set_tracked_value(state->local_values, &state->local_value_count, name, converted);
         return;
@@ -2564,22 +2609,6 @@ static int ir_rewrite_branch_line(CompilerIr *ir, size_t index, const char *expr
 
 static int ir_rewrite_jump_line(CompilerIr *ir, size_t index, const char *label) {
     return ir_rewrite_expr_line(ir, index, "jump ", label);
-}
-
-static void ir_remove_line(CompilerIr *ir, size_t index) {
-    size_t i;
-
-    if (index >= ir->count) {
-        return;
-    }
-    rt_free(ir->lines[index]);
-    for (i = index + 1U; i < ir->count; ++i) {
-        ir->lines[i - 1U] = ir->lines[i];
-    }
-    if (ir->count > 0) {
-        ir->count -= 1U;
-        ir->lines[ir->count] = 0;
-    }
 }
 
 static const char *ir_find_separator_outside_quotes(const char *text, const char *separator) {
@@ -2619,19 +2648,6 @@ static const char *ir_find_separator_outside_quotes(const char *text, const char
     return last;
 }
 
-static void ir_remove_unreachable_after_terminator(CompilerIr *ir, size_t index) {
-    size_t cursor = index + 1U;
-
-    while (cursor < ir->count && !ir_starts_block_boundary(ir->lines[cursor])) {
-        if (ir_starts_with(ir->lines[cursor], "scope-enter") ||
-            ir_starts_with(ir->lines[cursor], "scope-exit")) {
-            cursor += 1U;
-        } else {
-            ir_remove_line(ir, cursor);
-        }
-    }
-}
-
 static int ir_extract_name_after_prefix(const char *cursor, char *name, size_t name_size, const char *separator, const char **expr_out) {
     const char *name_end = cursor;
     while (ir_is_identifier_char(*name_end)) {
@@ -2649,30 +2665,6 @@ static int ir_extract_name_after_prefix(const char *cursor, char *name, size_t n
 
 static int ir_extract_store_parts(const char *line, char *name, size_t name_size, const char **expr_out) {
     return ir_extract_name_after_prefix(line + 6, name, name_size, " <- ", expr_out);
-}
-
-static int ir_extract_branch_parts(const char *line, char *label, size_t label_size, char *expr, size_t expr_size) {
-    const char *expr_start = line + 8;
-    const char *arrow = ir_find_separator_outside_quotes(expr_start, " -> ");
-
-    if (arrow != 0) {
-        if (ir_copy_identifier(label, label_size, arrow + 4, arrow + 4 + rt_strlen(arrow + 4)) != 0) {
-            return -1;
-        }
-        if (ir_copy_identifier(expr, expr_size, expr_start, arrow) != 0) {
-            return -1;
-        }
-        return 0;
-    }
-
-    return -1;
-}
-
-static int ir_extract_jump_target(const char *line, char *label, size_t label_size) {
-    const char *start = ir_skip_spaces(line + 5);
-    const char *end = ir_trim_trailing_spaces(start, start + rt_strlen(start));
-
-    return ir_copy_identifier(label, label_size, start, end);
 }
 
 static int ir_extract_const_parts(const char *line, char *name, size_t name_size, const char **expr_out) {
@@ -2731,69 +2723,64 @@ static int ir_assignment_op_is_noop(const char *op, const char *rhs, const IrOpt
 
 int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
     IrOptimizerState state;
+    IrTrackedValue globals[COMPILER_IR_TRACKED_VALUE_CAPACITY], locals[COMPILER_IR_TRACKED_VALUE_CAPACITY];
     size_t i = 0;
 
+    if (!ir->count) return 0;
     if (!(disabled & COMPILER_DISABLE_INLINE) && ir_inline_calls(ir) != 0) {
         return -1;
     }
 
     rt_memset(&state, 0, sizeof(state));
-    state.ir = ir;
+    state.global_constants = globals;
+    state.local_values = locals;
     state.disabled = disabled;
+    IrInstruction *ops = ir_decode(ir);
+    if (!ops) {
+        set_error(ir, "failed to index IR operands");
+        return -1;
+    }
+    size_t terminator = ir->count;
 
     while (i < ir->count) {
         char *line = ir->lines[i];
-        state.position = i;
-
-        if (ir_starts_with(line, "label ")) {
-            if (i > 0U && ir_starts_with(ir->lines[i - 1U], "jump ")) {
-                char current_label[COMPILER_IR_NAME_CAPACITY];
-                char previous_target[COMPILER_IR_NAME_CAPACITY];
-
-                if (ir_copy_identifier(current_label,
-                                       sizeof(current_label),
-                                       line + 6,
-                                       ir_trim_trailing_spaces(line + 6, line + rt_strlen(line))) == 0 &&
-                    ir_extract_jump_target(ir->lines[i - 1U], previous_target, sizeof(previous_target)) == 0 &&
-                    ir_text_equals(current_label, previous_target)) {
-                    ir_remove_line(ir, i - 1U);
-                    i -= 1U;
-                    continue;
-                }
+        IrInstruction *op = &ops[i];
+        if (op->op == IR_LABEL) {
+            if (terminator < i && ops[terminator].op == IR_JUMP && ops[terminator].target == op->target) {
+                ir->lines[terminator] = 0;
+                --op->target->incoming;
+                terminator = ir->count;
             }
-            {
-                char label[COMPILER_IR_NAME_CAPACITY];
-
-                if (ir_copy_identifier(label,
-                                       sizeof(label),
-                                       line + 6,
-                                       ir_trim_trailing_spaces(line + 6, line + rt_strlen(line))) == 0 &&
-                    !ir_label_is_referenced(ir, label, i)) {
-                    size_t previous = i;
-
-                    ir_remove_line(ir, i);
-                    while (previous > 0U &&
-                           (ir_starts_with(ir->lines[previous - 1U], "scope-enter") ||
-                            ir_starts_with(ir->lines[previous - 1U], "scope-exit"))) {
-                        previous -= 1U;
-                    }
-                    if (previous > 0U && ir_is_terminator_line(ir->lines[previous - 1U])) {
-                        ir_remove_unreachable_after_terminator(ir, previous - 1U);
-                    }
-                    continue;
-                }
+            if (!op->target->incoming) {
+                ir->lines[i++] = 0;
+                continue;
             }
+            terminator = ir->count;
             ir_clear_local_values(&state);
             i += 1U;
             continue;
         }
 
-        if (ir_starts_with(line, "func ") || ir_starts_with(line, "endfunc ") ||
-            ir_starts_with(line, "switch ") || ir_starts_with(line, "case ") ||
-            ir_text_equals(line, "default") || ir_starts_with(line, "endswitch") ||
-            ir_starts_with(line, "scope-enter") || ir_starts_with(line, "scope-exit")) {
+        if (op->op == IR_ENTER || op->op == IR_EXIT || op->op == IR_BOUNDARY) {
+            if (op->op == IR_ENTER) {
+                op->previous = state.declarations;
+                state.declarations = op;
+            } else if (op->op == IR_EXIT) {
+                const IrInstruction *scope = state.declarations;
+                while (scope && scope->op != IR_ENTER) scope = scope->previous;
+                state.declarations = scope ? scope->previous : 0;
+            } else if (op->op == IR_BOUNDARY) {
+                terminator = ir->count;
+                if (ir_starts_with(line, "func ") || ir_starts_with(line, "endfunc "))
+                    state.declarations = 0;
+            }
             ir_clear_local_values(&state);
             i += 1U;
+            continue;
+        }
+        if (terminator < i) {
+            if (op->target) --op->target->incoming;
+            ir->lines[i++] = 0;
             continue;
         }
 
@@ -2832,35 +2819,30 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             continue;
         }
 
-        if (ir_starts_with(line, "decl ")) {
-            const char *cursor = line + rt_strlen(line);
-            while (cursor > line && cursor[-1] != ' ') {
-                cursor -= 1;
-            }
-            if (*cursor != '\0') {
-                ir_invalidate_local_value(&state, cursor);
-            }
+        if (op->op == IR_DECL) {
+            op->previous = state.declarations;
+            state.declarations = op;
+            ir_invalidate_local_value(&state, op->name);
             i += 1U;
             continue;
         }
 
         /* The textual IR cannot disambiguate accesses through a volatile
            alias. Keep their loads and stores until we have typed operands. */
-        if (compiler_ir_mentions_volatile(ir, line) &&
-            (ir_starts_with(line, "store ") || ir_starts_with(line, "eval ") ||
-             ir_starts_with(line, "brfalse ") || ir_starts_with(line, "ret "))) {
+        if (op->op == IR_RETURN || op->op == IR_JUMP) terminator = i;
+        if (op->op >= IR_STORE && op->op <= IR_BRANCH && compiler_ir_mentions_volatile(ir, line)) {
             ir_clear_local_values(&state);
             ++i;
             continue;
         }
-        if (ir_starts_with(line, "store ")) {
+        if (op->op == IR_STORE) {
             char name[COMPILER_IR_NAME_CAPACITY];
-            const char *expr = 0;
+            const char *expr = op->expression;
             long long value = 0;
             char optimized_expr[COMPILER_IR_LINE_CAPACITY];
             int expr_changed = 0;
             int expr_constant = 0;
-            int parsed_store = ir_extract_store_parts(line, name, sizeof(name), &expr) == 0;
+            int parsed_store = expr && !ir_copy_identifier(name, sizeof(name), op->name, expr - 4);
             int optimized_store = 0;
             int effects = !parsed_store || ir_expr_has_side_effect_risk(expr);
 
@@ -2870,7 +2852,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             }
 
             if (parsed_store && optimized_store && !expr_constant && ir_assignment_is_noop(name, optimized_expr)) {
-                ir_remove_line(ir, i);
+                ir->lines[i++] = 0;
                 continue;
             }
 
@@ -2918,10 +2900,10 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             continue;
         }
 
-        if (ir_starts_with(line, "eval ")) {
+        if (op->op == IR_EVAL) {
+            const char *expr = op->expression;
             char name[COMPILER_IR_NAME_CAPACITY];
             char op[4];
-            const char *expr = line + 5;
             const char *rhs = 0;
             long long value = 0;
             char optimized_expr[COMPILER_IR_LINE_CAPACITY];
@@ -2955,7 +2937,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                         i += 1U;
                         continue;
                     } else if (optimized_rhs && ir_assignment_is_noop(name, optimized_expr)) {
-                        ir_remove_line(ir, i);
+                        ir->lines[i++] = 0;
                         continue;
                     } else if (optimized_rhs && expr_changed) {
                         char rewritten[COMPILER_IR_LINE_CAPACITY];
@@ -2978,7 +2960,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                     const char *binary_op = 0;
 
                     if (ir_assignment_op_is_noop(op, rhs, &state)) {
-                        ir_remove_line(ir, i);
+                        ir->lines[i++] = 0;
                         continue;
                     }
                     if (ir_lookup_value(&state, name, &lhs) == 0 &&
@@ -3029,7 +3011,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             if (ir_optimize_expr_text(expr, &state, optimized_expr, sizeof(optimized_expr), &expr_changed, &expr_constant, &value) == 0) {
                 if (expr_constant) {
                     if (!ir_expr_has_side_effect_risk(expr)) {
-                        ir_remove_line(ir, i);
+                        ir->lines[i++] = 0;
                         continue;
                     }
                     char number[32];
@@ -3038,7 +3020,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                         return -1;
                     }
                 } else if (!ir_expr_has_side_effect_risk(optimized_expr) && ir_expr_is_trivial_value(optimized_expr)) {
-                    ir_remove_line(ir, i);
+                    ir->lines[i++] = 0;
                     continue;
                 } else if (expr_changed && ir_rewrite_expr_line(ir, i, "eval ", optimized_expr) != 0) {
                     return -1;
@@ -3048,37 +3030,20 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             continue;
         }
 
-        if (ir_starts_with(line, "jump ")) {
-            char label[COMPILER_IR_NAME_CAPACITY];
-            char next_label[COMPILER_IR_NAME_CAPACITY];
-
-            if (ir_extract_jump_target(line, label, sizeof(label)) == 0 &&
-                i + 1U < ir->count &&
-                ir_starts_with(ir->lines[i + 1U], "label ") &&
-                ir_copy_identifier(next_label,
-                                   sizeof(next_label),
-                                   ir->lines[i + 1U] + 6,
-                                   ir_trim_trailing_spaces(ir->lines[i + 1U] + 6,
-                                                           ir->lines[i + 1U] + rt_strlen(ir->lines[i + 1U]))) == 0 &&
-                ir_text_equals(label, next_label)) {
-                ir_remove_line(ir, i);
-                continue;
-            }
-
+        if (op->op == IR_JUMP) {
             ir_clear_local_values(&state);
-            ir_remove_unreachable_after_terminator(ir, i);
             i += 1U;
             continue;
         }
 
-        if (ir_text_equals(line, "ret") || ir_starts_with(line, "ret ")) {
+        if (op->op == IR_RETURN) {
             long long value = 0;
             char optimized_expr[COMPILER_IR_LINE_CAPACITY];
             int expr_changed = 0;
             int expr_constant = 0;
 
-            if (ir_starts_with(line, "ret ") &&
-                ir_optimize_expr_text(line + 4, &state, optimized_expr, sizeof(optimized_expr), &expr_changed, &expr_constant, &value) == 0) {
+            if (op->expression &&
+                ir_optimize_expr_text(op->expression, &state, optimized_expr, sizeof(optimized_expr), &expr_changed, &expr_constant, &value) == 0) {
                 if (expr_constant) {
                     char number[32];
                     ir_format_signed_value(value, number, sizeof(number));
@@ -3090,30 +3055,31 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                 }
             }
             ir_clear_local_values(&state);
-            ir_remove_unreachable_after_terminator(ir, i);
             i += 1U;
             continue;
         }
 
-        if (ir_starts_with(line, "brfalse ")) {
-            char label[COMPILER_IR_NAME_CAPACITY];
+        if (op->op == IR_BRANCH) {
+            const char *label = op->name;
             char expr[COMPILER_IR_LINE_CAPACITY];
             long long value = 0;
             char optimized_expr[COMPILER_IR_LINE_CAPACITY];
             int expr_changed = 0;
             int expr_constant = 0;
 
-            if (ir_extract_branch_parts(line, label, sizeof(label), expr, sizeof(expr)) == 0 &&
+            if (ir_copy_identifier(expr, sizeof(expr), op->expression, label - 4) == 0 &&
                 ir_optimize_expr_text(expr, &state, optimized_expr, sizeof(optimized_expr), &expr_changed, &expr_constant, &value) == 0) {
                 if (expr_constant) {
                     if (value == 0) {
                         if (ir_rewrite_jump_line(ir, i, label) != 0) {
                             return -1;
                         }
+                        op->op = IR_JUMP;
                         ir_clear_local_values(&state);
                         continue;
                     }
-                    ir_remove_line(ir, i);
+                    --op->target->incoming;
+                    ir->lines[i++] = 0;
                     continue;
                 }
                 if (expr_changed && ir_rewrite_branch_line(ir, i, optimized_expr, label) != 0) {
@@ -3129,6 +3095,11 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
         i += 1U;
     }
 
+    size_t live = 0;
+    for (i = 0; i < ir->count; ++i) {
+        if (ir->lines[i]) ir->lines[live++] = ir->lines[i];
+    }
+    ir->count = live;
     return 0;
 }
 
@@ -3226,14 +3197,17 @@ int compiler_ir_emit_note(CompilerIr *ir, const char *keyword, const char *detai
 
 int compiler_ir_write_dump(const CompilerIr *ir, int fd) {
     size_t i;
+    ToolOutputBuffer output;
+    tool_output_buffer_init(&output, fd);
 
     for (i = 0; i < ir->count; ++i) {
-        if (rt_write_line(fd, ir->lines[i]) != 0) {
+        if (tool_output_buffer_write_cstr(&output, ir->lines[i]) ||
+            tool_output_buffer_write_char(&output, '\n')) {
             return -1;
         }
     }
 
-    return 0;
+    return tool_output_buffer_flush(&output);
 }
 
 const char *compiler_ir_error_message(const CompilerIr *ir) {

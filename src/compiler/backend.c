@@ -27,14 +27,39 @@ void backend_set_error_with_line(CompilerBackend *backend, const char *message, 
 }
 
 int emit_text(BackendState *state, const char *text) {
-    return rt_write_cstr(state->fd, text);
+    if (state->backend->object_line) {
+        state->prefix = text;
+        return 0;
+    }
+    if (!tool_output_buffer_write_cstr(&state->output, text)) return 0;
+    backend_set_error(state->backend, "failed to write assembly output");
+    return -1;
 }
 
 int emit_line(BackendState *state, const char *text) {
-    return rt_write_line(state->fd, text);
+    if (state->backend->object_line) {
+        char line[256];
+        if (state->prefix) {
+            size_t length = rt_strlen(state->prefix);
+            if (length + rt_strlen(text) >= sizeof(line)) {
+                backend_set_error(state->backend, "assembly label too long");
+                return -1;
+            }
+            memcpy(line, state->prefix, length);
+            rt_copy_string(line + length, sizeof(line) - length, text);
+            state->prefix = 0;
+            text = line;
+        }
+        return state->backend->object_line(state->backend->object_context, text);
+    }
+    if (!emit_text(state, text) && !tool_output_buffer_write_char(&state->output, '\n')) return 0;
+    backend_set_error(state->backend, "failed to write assembly output");
+    return -1;
 }
 
 int emit_instruction(BackendState *state, const char *text) {
+    if (state->backend->object_line)
+        return state->backend->object_line(state->backend->object_context, text);
     if (emit_text(state, "    ") != 0 || emit_line(state, text) != 0) {
         backend_set_error(state->backend, "failed to write assembly output");
         return -1;

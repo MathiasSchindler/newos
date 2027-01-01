@@ -101,7 +101,7 @@ static int parse_signed_value(const char *text, long long *value_out) {
         return -1;
     }
 
-    *value_out = negative ? -(long long)magnitude : (long long)magnitude;
+    *value_out = (long long)(negative ? 0ULL - magnitude : magnitude);
     return 0;
 }
 
@@ -762,6 +762,16 @@ static int assemble_instruction(ObjectAssembler *assembler, const char *line) {
         const char *rest;
         const char *operand = skip_spaces(line + (starts_with(line, "pushq ") ? 6 : 5));
 
+        if (*operand == '$' && starts_with(line, "pushq ")) {
+            long long value;
+            if (parse_signed_value(operand + 1, &value) || value < -2147483648LL || value > 2147483647LL) {
+                set_error(assembler->writer, "invalid pushq immediate");
+                return -1;
+            }
+            if (value >= -128 && value <= 127) return encode_push_imm8(assembler, value);
+            return append_byte(assembler, OBJECT_SECTION_TEXT, 0x68) ||
+                   append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)value) ? -1 : 0;
+        }
         if (parse_register(operand, &reg, &is_byte, &rest) != 0 || *rest != '\0') {
             set_error(assembler->writer, "unsupported register push/pop form");
             return -1;
@@ -1177,11 +1187,14 @@ static int assemble_instruction(ObjectAssembler *assembler, const char *line) {
         }
         rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
 
-        if (parse_local_mem(left, &disp, &base_reg) == 0 &&
-            parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 1, dst_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x63U) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp) == 0 ? 0 : -1;
+        if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && !is_byte && *rest == '\0') {
+            int direct = parse_register32(left, &base_reg, &rest) == 0 && *rest == '\0';
+            if (direct || parse_local_mem(left, &disp, &base_reg) == 0) {
+                if (append_rex(assembler, 1, dst_reg, 0, base_reg) ||
+                    append_byte(assembler, OBJECT_SECTION_TEXT, 0x63U)) return -1;
+                if (direct) return append_modrm(assembler, 3U, (unsigned int)dst_reg, (unsigned int)base_reg);
+                return append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp);
+            }
         }
 
         set_error(assembler->writer, "unsupported movslq instruction in object writer");
@@ -1828,13 +1841,13 @@ static size_t align_up(size_t value, size_t alignment) {
     return (value + alignment - 1U) & ~(alignment - 1U);
 }
 
-static int build_elf_object(ObjectAssembler *assembler, int fd) {
-    unsigned char file[OBJECT_WRITER_MAX_OUTPUT];
-    unsigned char strtab[16384];
+int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int machine) {
+    static unsigned char file[OBJECT_WRITER_MAX_OUTPUT];
+    static unsigned char strtab[OBJECT_WRITER_MAX_SYMBOLS * COMPILER_IR_NAME_CAPACITY + 1];
     unsigned char shstrtab[256];
-    unsigned char symtab[OBJECT_WRITER_MAX_SYMBOLS * 24];
-    unsigned char rela_text[OBJECT_WRITER_MAX_RELOCS * 24];
-    unsigned char rela_data[OBJECT_WRITER_MAX_RELOCS * 24];
+    static unsigned char symtab[(OBJECT_WRITER_MAX_SYMBOLS + 4) * ELF64_SYMBOL_SIZE];
+    static unsigned char rela_text[OBJECT_WRITER_MAX_RELOCS * 24];
+    static unsigned char rela_data[OBJECT_WRITER_MAX_RELOCS * 24];
     size_t file_size = 0;
     size_t strtab_size = 1;
     size_t shstrtab_size = 1;
@@ -1901,7 +1914,7 @@ static int build_elf_object(ObjectAssembler *assembler, int fd) {
         return -1;
     }
 
-    if (resolve_fixups(assembler) != 0) {
+    if (machine == EM_X86_64 && resolve_fixups(assembler) != 0) {
         return -1;
     }
 
@@ -1990,14 +2003,14 @@ static int build_elf_object(ObjectAssembler *assembler, int fd) {
         return -1;
     }
 
-    data_offset = align_up(file_size, 8U);
+    data_offset = align_up(file_size, machine == EM_AARCH64 ? 16U : 8U);
     while (file_size < data_offset) file[file_size++] = 0U;
     if (append_bytes(file, &file_size, sizeof(file), assembler->data, assembler->data_size) != 0) {
         set_error(assembler->writer, "ELF data section exceeded object writer capacity");
         return -1;
     }
 
-    bss_offset = align_up(file_size, 8U);
+    bss_offset = align_up(file_size, machine == EM_AARCH64 ? 16U : 8U);
 
     rela_text_offset = align_up(file_size, 8U);
     while (file_size < rela_text_offset) file[file_size++] = 0U;
@@ -2046,7 +2059,7 @@ static int build_elf_object(ObjectAssembler *assembler, int fd) {
     file[6] = EV_CURRENT;
     file[7] = 0U;
     write_u16_le(file + 16, ET_REL);
-    write_u16_le(file + 18, EM_X86_64);
+    write_u16_le(file + 18, (uint16_t)machine);
     write_u32_le(file + 20, EV_CURRENT);
     write_u64_le(file + 24, 0U);
     write_u64_le(file + 32, 0U);
@@ -2088,7 +2101,7 @@ static int build_elf_object(ObjectAssembler *assembler, int fd) {
         (uint64_t)assembler->data_size,
         0U,
         0U,
-        8U,
+        machine == EM_AARCH64 ? 16U : 8U,
         0U
     );
 
@@ -2102,7 +2115,7 @@ static int build_elf_object(ObjectAssembler *assembler, int fd) {
         (uint64_t)assembler->bss_size,
         0U,
         0U,
-        8U,
+        machine == EM_AARCH64 ? 16U : 8U,
         0U
     );
 
@@ -2184,6 +2197,18 @@ void compiler_object_writer_init(CompilerObjectWriter *writer) {
     rt_memset(writer, 0, sizeof(*writer));
 }
 
+ObjectAssembler *object_writer_begin(CompilerObjectWriter *writer) {
+    static ObjectAssembler a;
+    compiler_object_writer_init(writer);
+    a.writer = writer;
+    a.text_size = a.data_size = a.bss_size = 0;
+    a.symbol_count = a.label_count = a.fixup_count = a.reloc_count = 0;
+    a.current_section = OBJECT_SECTION_NONE;
+    rt_memset(a.symbol_index, 0, sizeof(a.symbol_index));
+    rt_memset(a.label_index, 0, sizeof(a.label_index));
+    return &a;
+}
+
 static int emit_backend_assembly_to_temp(
     CompilerObjectWriter *writer,
     CompilerTarget target,
@@ -2210,23 +2235,33 @@ static int emit_backend_assembly_to_temp(
         return -1;
     }
 
-    (void)platform_close(temp_fd);
+    if (platform_close(temp_fd) != 0) {
+        (void)platform_remove_file(temp_path);
+        set_error(writer, "failed to close temporary assembly file");
+        return -1;
+    }
     return 0;
 }
 
 static int write_external_elf_object(CompilerObjectWriter *writer, const char *asm_path, int fd) {
     char object_path[COMPILER_PATH_CAPACITY];
     unsigned char buffer[16384];
-    char *argv[] = {
-        "cc",
-        "-x",
-        "assembler",
-        "-c",
-        (char *)asm_path,
-        "-o",
-        object_path,
-        0
-    };
+    char *argv[10];
+    size_t argc = 0;
+    if (compiler_target_default() == COMPILER_TARGET_LINUX_X86_64) {
+        argv[argc++] = "cc";
+    } else {
+        argv[argc++] = "clang";
+        argv[argc++] = "-target";
+        argv[argc++] = (char *)compiler_target_get_info(COMPILER_TARGET_LINUX_X86_64)->clang_triple;
+    }
+    argv[argc++] = "-x";
+    argv[argc++] = "assembler";
+    argv[argc++] = "-c";
+    argv[argc++] = (char *)asm_path;
+    argv[argc++] = "-o";
+    argv[argc++] = object_path;
+    argv[argc] = 0;
     int object_fd;
     int pid;
     int exit_status = 0;
@@ -2281,13 +2316,9 @@ static int write_external_elf_object(CompilerObjectWriter *writer, const char *a
 
 int compiler_object_write_elf64_x86_64(CompilerObjectWriter *writer, const CompilerIr *ir, int fd, int function_sections, int data_sections) {
     static CompilerSource source;
-    ObjectAssembler assembler;
+    ObjectAssembler *assembler = object_writer_begin(writer);
     char temp_path[COMPILER_PATH_CAPACITY];
     char internal_error[COMPILER_ERROR_CAPACITY];
-
-    compiler_object_writer_init(writer);
-    rt_memset(&assembler, 0, sizeof(assembler));
-    assembler.writer = writer;
 
     if (emit_backend_assembly_to_temp(writer, COMPILER_TARGET_LINUX_X86_64, ir, temp_path, sizeof(temp_path), function_sections, data_sections) != 0) {
         return -1;
@@ -2305,7 +2336,7 @@ int compiler_object_write_elf64_x86_64(CompilerObjectWriter *writer, const Compi
         return fallback_status;
     }
 
-    if (assemble_from_source(&assembler, &source) != 0) {
+    if (assemble_from_source(assembler, &source) != 0) {
         rt_copy_string(internal_error, sizeof(internal_error), writer->error_message);
         int fallback_status = write_external_elf_object(writer, temp_path, fd);
         (void)platform_remove_file(temp_path);
@@ -2315,7 +2346,7 @@ int compiler_object_write_elf64_x86_64(CompilerObjectWriter *writer, const Compi
         return fallback_status;
     }
 
-    if (build_elf_object(&assembler, fd) != 0) {
+    if (object_writer_build_elf(assembler, fd, EM_X86_64) != 0) {
         rt_copy_string(internal_error, sizeof(internal_error), writer->error_message);
         int fallback_status = write_external_elf_object(writer, temp_path, fd);
         (void)platform_remove_file(temp_path);
@@ -2331,99 +2362,20 @@ int compiler_object_write_elf64_x86_64(CompilerObjectWriter *writer, const Compi
 
 int compiler_object_assemble_elf64_x86_64(CompilerObjectWriter *writer, const char *asm_path, int fd) {
     static CompilerSource source;
-    ObjectAssembler assembler;
-
-    compiler_object_writer_init(writer);
-    rt_memset(&assembler, 0, sizeof(assembler));
-    assembler.writer = writer;
+    ObjectAssembler *assembler = object_writer_begin(writer);
 
     if (compiler_load_source(asm_path, &source) != 0) {
         set_error(writer, "failed to read assembly source");
         return -1;
     }
-    if (assemble_from_source(&assembler, &source) != 0) {
+    if (assemble_from_source(assembler, &source) != 0) {
         return -1;
     }
-    return build_elf_object(&assembler, fd);
+    return object_writer_build_elf(assembler, fd, EM_X86_64);
 }
 
 int compiler_object_write_macho64_aarch64(CompilerObjectWriter *writer, const CompilerIr *ir, int fd, int function_sections, int data_sections) {
-    char asm_path[COMPILER_PATH_CAPACITY];
-    char object_path[COMPILER_PATH_CAPACITY];
-    char *argv[] = {
-        "clang",
-        "-target",
-        "arm64-apple-darwin",
-        "-x",
-        "assembler",
-        "-c",
-        asm_path,
-        "-o",
-        object_path,
-        0
-    };
-    int object_fd;
-    int pid;
-    char buffer[4096];
-    long bytes_read;
-    int exit_status = 0;
-
-    compiler_object_writer_init(writer);
-
-    if (emit_backend_assembly_to_temp(writer, COMPILER_TARGET_MACOS_AARCH64, ir, asm_path, sizeof(asm_path), function_sections, data_sections) != 0) {
-        return -1;
-    }
-
-    object_fd = platform_create_temp_file(object_path, sizeof(object_path), "/tmp/newos-ncc-obj-", 0600U);
-    if (object_fd < 0) {
-        (void)platform_remove_file(asm_path);
-        set_error(writer, "failed to create temporary Mach-O object file");
-        return -1;
-    }
-    (void)platform_close(object_fd);
-
-    if (platform_spawn_process(argv, -1, -1, 0, 0, 0, &pid) != 0) {
-        (void)platform_remove_file(asm_path);
-        (void)platform_remove_file(object_path);
-        set_error(writer, "failed to invoke clang for Mach-O object emission");
-        return -1;
-    }
-    if (platform_wait_process(pid, &exit_status) != 0) {
-        (void)platform_remove_file(asm_path);
-        (void)platform_remove_file(object_path);
-        set_error(writer, "failed while waiting for Mach-O object emission");
-        return -1;
-    }
-    (void)platform_remove_file(asm_path);
-
-    if (exit_status != 0) {
-        (void)platform_remove_file(object_path);
-        set_error(writer, "clang could not assemble macOS AArch64 output");
-        return -1;
-    }
-
-    object_fd = platform_open_read(object_path);
-    if (object_fd < 0) {
-        (void)platform_remove_file(object_path);
-        set_error(writer, "failed to read generated Mach-O object");
-        return -1;
-    }
-    while ((bytes_read = platform_read(object_fd, buffer, sizeof(buffer))) > 0) {
-        if (rt_write_all(fd, buffer, (size_t)bytes_read) != 0) {
-            (void)platform_close(object_fd);
-            (void)platform_remove_file(object_path);
-            set_error(writer, "failed while writing Mach-O object output");
-            return -1;
-        }
-    }
-    (void)platform_close(object_fd);
-    (void)platform_remove_file(object_path);
-    if (bytes_read < 0) {
-        set_error(writer, "failed while reading generated Mach-O object");
-        return -1;
-    }
-
-    return 0;
+    return object_writer_arm64(writer, COMPILER_TARGET_MACOS_AARCH64, ir, fd, function_sections, data_sections);
 }
 
 int compiler_object_write_target(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir, int fd, int function_sections, int data_sections) {
@@ -2441,6 +2393,8 @@ int compiler_object_write_target(CompilerObjectWriter *writer, CompilerTarget ta
         return compiler_object_write_macho64_aarch64(writer, ir, fd, function_sections, data_sections);
     }
 
+    if (target == COMPILER_TARGET_LINUX_AARCH64)
+        return object_writer_arm64(writer, target, ir, fd, function_sections, data_sections);
     set_error(writer, "object emission is not implemented yet for this target");
     return -1;
 }

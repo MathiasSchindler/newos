@@ -364,7 +364,7 @@ static int emit_global_initializer_array(BackendState *state,
     (void)parse_array_length_text(type_text, &length);
     element_size = (unsigned long long)global_type_storage_bytes(state, element_type);
 
-    if (parser->kind == GLOBAL_INIT_STRING && starts_with(skip_spaces(type_text), "char[")) {
+    if (parser->kind == GLOBAL_INIT_STRING && element_size == 1 && text_contains(element_type, "char")) {
         unsigned long long total = length > 0ULL
                                        ? clamp_array_product(length, element_size, (unsigned long long)BACKEND_MAX_OBJECT_STACK_BYTES)
                                        : ((unsigned long long)parser->text_length + 1ULL);
@@ -1075,7 +1075,7 @@ int emit_globals(BackendState *state) {
         rt_copy_string(line, sizeof(line), "    .quad ");
         if (state->globals[i].init_value < 0) {
             rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "-");
-            rt_unsigned_to_string((unsigned long long)(-state->globals[i].init_value), digits, sizeof(digits));
+            rt_unsigned_to_string(0ULL - (unsigned long long)state->globals[i].init_value, digits, sizeof(digits));
         } else {
             rt_unsigned_to_string((unsigned long long)state->globals[i].init_value, digits, sizeof(digits));
         }
@@ -1167,9 +1167,7 @@ void collect_global_initializers(BackendState *state, const CompilerIr *ir) {
                 state->globals[global_index].init_value = value;
                 state->globals[global_index].initialized = 1;
             } else if (expr[0] != '\0') {
-                rt_copy_string(state->globals[global_index].init_text,
-                               sizeof(state->globals[global_index].init_text),
-                               expr);
+                state->globals[global_index].init_text = expr;
                 state->globals[global_index].initialized = 1;
             }
         }

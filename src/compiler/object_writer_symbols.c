@@ -55,20 +55,7 @@ static void remember_symbol_index(ObjectAssembler *assembler, const char *name, 
 }
 
 int object_writer_find_symbol(const ObjectAssembler *assembler, const char *name) {
-    int indexed = find_symbol_indexed(assembler, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-
-    for (i = 0; i < assembler->symbol_count; ++i) {
-        if (object_writer_names_equal(assembler->symbols[i].name, name)) {
-            return (int)i;
-        }
-    }
-
-    return -1;
+    return find_symbol_indexed(assembler, name);
 }
 
 int object_writer_get_symbol(ObjectAssembler *assembler, const char *name) {
@@ -134,19 +121,7 @@ static void remember_label_index(ObjectAssembler *assembler, const char *name, u
 }
 
 int object_writer_find_label(const ObjectAssembler *assembler, const char *name) {
-    int indexed = find_label_indexed(assembler, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-
-    for (i = 0; i < assembler->label_count; ++i) {
-        if (object_writer_names_equal(assembler->labels[i].name, name)) {
-            return (int)i;
-        }
-    }
-    return -1;
+    return find_label_indexed(assembler, name);
 }
 
 int object_writer_add_label(ObjectAssembler *assembler, const char *name, ObjectSection section, size_t offset) {

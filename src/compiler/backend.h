@@ -9,6 +9,8 @@ typedef struct {
     CompilerTarget target;
     int function_sections;
     int data_sections;
+    int (*object_line)(void *context, const char *line);
+    void *object_context;
     char error_message[COMPILER_ERROR_CAPACITY];
 } CompilerBackend;
 

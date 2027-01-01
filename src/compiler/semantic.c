@@ -82,7 +82,9 @@ void compiler_type_init(CompilerType *type) {
 }
 
 void compiler_semantic_init(CompilerSemantic *semantic) {
-    rt_memset(semantic, 0, sizeof(*semantic));
+    semantic->symbol_count = 0;
+    semantic->in_function = 0;
+    semantic->error_message[0] = '\0';
     semantic->scope_count = 1U;
     semantic->scope_markers[0] = 0U;
 }
@@ -172,6 +174,7 @@ int compiler_semantic_declare(
     semantic->symbols[semantic->symbol_count].type = *type;
     semantic->symbols[semantic->symbol_count].scope_level = semantic->scope_count - 1U;
     semantic->symbols[semantic->symbol_count].defined = is_definition;
+    semantic->symbols[semantic->symbol_count].has_constant_value = 0;
     semantic->symbol_count += 1U;
     return 0;
 }

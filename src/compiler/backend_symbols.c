@@ -375,6 +375,7 @@ int add_function_name(BackendState *state, const char *name, int global, const c
     state->functions[state->function_count].callret_bytes = 0;
     state->functions[state->function_count].has_call = 0;
     state->functions[state->function_count].unused_param_mask = 0;
+    state->functions[state->function_count].wide_param_mask = 0;
     state->functions[state->function_count].cached_param_mask = 0;
     state->functions[state->function_count].cached_local_mask = 0;
     state->functions[state->function_count].cached_param_count = 0;
@@ -649,7 +650,7 @@ int add_global(
 
     rt_copy_string(state->globals[state->global_count].name, sizeof(state->globals[state->global_count].name), name);
     rt_copy_string(state->globals[state->global_count].type_text, sizeof(state->globals[state->global_count].type_text), type_text != 0 ? type_text : "");
-    state->globals[state->global_count].init_text[0] = '\0';
+    state->globals[state->global_count].init_text = "";
     state->globals[state->global_count].init_value = 0;
     state->globals[state->global_count].initialized = 0;
     state->globals[state->global_count].is_array = is_array;
@@ -852,18 +853,7 @@ const char *lookup_name_type_text(const BackendState *state, const char *name) {
 }
 
 int find_string_literal(const BackendState *state, const char *text) {
-    int indexed = find_string_indexed(state, text);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    for (i = 0; i < state->string_count; ++i) {
-        if (names_equal(state->strings[i].text, text)) {
-            return (int)i;
-        }
-    }
-    return -1;
+    return find_string_indexed(state, text);
 }
 
 int add_string_literal(BackendState *state, const char *text) {
@@ -877,7 +867,7 @@ int add_string_literal_bytes(BackendState *state, const char *text, size_t lengt
     size_t i;
 
     text = text != 0 ? text : "";
-    if (length + 1U > sizeof(state->strings[0].text)) {
+    if (length >= COMPILER_IR_LINE_CAPACITY) {
         backend_set_error(state->backend, "string literal too large for backend");
         return -1;
     }
@@ -904,6 +894,11 @@ int add_string_literal_bytes(BackendState *state, const char *text, size_t lengt
     rt_copy_string(state->strings[index].label + 3U,
                    sizeof(state->strings[index].label) - 3U,
                    digits);
+    state->strings[index].text = rt_arena_alloc(state->literals, length + 1);
+    if (!state->strings[index].text) {
+        backend_set_error(state->backend, "out of memory storing string literal");
+        return -1;
+    }
     memcpy(state->strings[index].text, text, length);
     state->strings[index].text[length] = '\0';
     state->strings[index].length = length;

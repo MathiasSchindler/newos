@@ -27,7 +27,9 @@ choices are isolated in the backend and target-description layers under
 
 - preprocessing with `-E` and additional include or define options
 - token, AST, and IR dumps for compiler debugging
-- assembly output with `-S` and object output with `-c`
+- assembly output with `-S` and object output with `-c`. For C inputs,
+  both AArch64 targets encode instructions and relocations in-process,
+  without writing temporary assembly or invoking a host assembler
 - default executable output on supported targets when linking succeeds
 - opt-in `-flto` multi-source linking that combines eligible C inputs into one
   optimized ncc IR object before the final link, renaming file-scope `static`
@@ -95,8 +97,9 @@ an individual pass and compare `--dump-ir` or the executable's result.
   relocatable objects, and Unix `ar` archives, but it is still narrower than a
   system linker and does not yet implement the full relocation surface of
   clang/lld
-- Linux x86-64 is the best-supported target today; Linux AArch64 object output
-  and native linking still report "not implemented yet"
+- Linux AArch64 produces relocatable ELF64 objects. The in-tree linker does
+  not yet link Linux AArch64 executables. Its object writer uses standard
+  text, data and BSS sections, not separate ELF sections per symbol
 - macOS/AArch64 hosted self-builds are progressing with native object and
   executable validation, but some real-world sources may still expose unsupported
   C constructs or backend gaps

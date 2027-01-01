@@ -545,7 +545,14 @@ void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, 
     };
     size_t i;
 
-    rt_memset(parser, 0, sizeof(*parser));
+    parser->error_message[0] = '\0';
+    parser->error_line = parser->error_column = 0;
+    parser->typedef_count = 0;
+    parser->pending_function_scope = 0;
+    parser->pending_parameter_count = 0;
+    parser->pending_function_name[0] = '\0';
+    parser->loop_depth = parser->initializer_depth = 0;
+    parser->aggregate_layout_count = parser->aggregate_field_count = 0;
     parser->source = source;
     parser->dump_ast = dump_ast;
     parser->dump_ir = dump_ir;

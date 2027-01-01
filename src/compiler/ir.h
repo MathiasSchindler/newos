@@ -4,11 +4,13 @@
 #include <stddef.h>
 
 #include "semantic.h"
+#include "runtime.h"
 
 #define COMPILER_IR_LINE_CAPACITY 8192
 #define COMPILER_IR_NAME_CAPACITY 64
 
 typedef struct {
+    RtArena storage;
     char **lines;
     size_t count;
     size_t capacity;

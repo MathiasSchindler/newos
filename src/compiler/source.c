@@ -79,7 +79,8 @@ int compiler_load_source(const char *path, CompilerSource *source_out) {
         return -1;
     }
 
-    rt_memset(source_out, 0, sizeof(*source_out));
+    source_out->size = 0;
+    source_out->data[0] = '\0';
     rt_copy_string(source_out->path, sizeof(source_out->path), (path != 0) ? path : "-");
 
     if (source_cache_enabled) {

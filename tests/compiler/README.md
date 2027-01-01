@@ -17,6 +17,16 @@ and verifies that compatibility `-O` spellings do not change the output.
 Failures include the C input and flags. Temporary builds live in `tests/tmp`.
 These checks exercise individual semantics, not a self-hosting build.
 
+Run `make test-phase1 PHASE1_FILTER='tools/compiler/frontend tools/compiler/codegen tools/compiler/native'`
+after a freestanding build for driver, object and native linkage coverage.
+The codegen group also compiles with an empty assembler search path and
+compares manifest output against a fresh invocation to detect stale state.
+
+For compiler throughput, measure `ncc --time` with `-fsyntax-only`, `-S`
+and `-c` separately. Use `--dump-ir -o FILE` for optimizer scaling; a
+syntax-only check skips optimization. The benchmark below instead times
+the programs the compiler generates.
+
 ## Synthetic benchmarks
 
 Run the compiler code-quality benchmark suite from the repository root with:

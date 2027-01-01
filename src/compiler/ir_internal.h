@@ -23,12 +23,11 @@ typedef struct {
 } IrTrackedValue;
 
 typedef struct {
-    IrTrackedValue global_constants[COMPILER_IR_TRACKED_VALUE_CAPACITY];
+    IrTrackedValue *global_constants;
     size_t global_constant_count;
-    IrTrackedValue local_values[COMPILER_IR_TRACKED_VALUE_CAPACITY];
+    IrTrackedValue *local_values;
     size_t local_value_count;
-    const CompilerIr *ir;
-    size_t position;
+    const struct IrInstruction *declarations;
     unsigned int disabled;
 } IrOptimizerState;
 

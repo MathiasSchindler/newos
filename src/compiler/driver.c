@@ -488,7 +488,7 @@ static int driver_ir_append_line(CompilerIr *dst, const char *line) {
     if (driver_ir_reserve_lines(dst, dst->count + 1U) != 0) {
         return -1;
     }
-    copy = (char *)rt_malloc(length + 1U);
+    copy = rt_arena_alloc(&dst->storage, length + 1U);
     if (copy == 0) {
         return -1;
     }
@@ -723,12 +723,11 @@ static int lto_replace_ir_line(CompilerIr *ir, size_t index, const char *line) {
     char *copy;
     size_t length = rt_strlen(line);
 
-    copy = (char *)rt_malloc(length + 1U);
+    copy = rt_arena_alloc(&ir->storage, length + 1U);
     if (copy == 0) {
         return -1;
     }
     memcpy(copy, line, length + 1U);
-    rt_free(ir->lines[index]);
     ir->lines[index] = copy;
     return 0;
 }
@@ -2031,8 +2030,9 @@ static int parse_translation_unit(const CompilerOptions *options) {
 
     after_output = platform_get_monotonic_time_ns();
 
-    if (should_close) {
-        (void)platform_close(out_fd);
+    if (should_close && platform_close(out_fd) != 0) {
+        tool_write_error(options->program_name, "failed to close output file ", output_path);
+        return 1;
     }
 
     write_time_report(options,

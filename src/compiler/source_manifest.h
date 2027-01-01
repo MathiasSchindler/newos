@@ -56,6 +56,7 @@
     X("src/compiler/linker_macho.c") \
     X("src/compiler/linker_pe.c") \
     X("src/compiler/object_writer.c") \
+    X("src/compiler/object_writer_arm64.c") \
     X("src/compiler/object_writer_symbols.c") \
     X("src/compiler/parser.c") \
     X("src/compiler/parser_types.c") \
