@@ -5,8 +5,9 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-static int tool_cat_raw(int out, int count, char **paths) {
-    char buffer[65536];
+#define TOOL_CAT_BLOCK_SIZE 65536U
+
+static int tool_cat_raw(int out, int count, char **paths, char *buffer) {
     int status = 0;
     for (int i = 0; i < (count ? count : 1); ++i) {
         const char *path = count ? paths[i] : "-";
@@ -17,7 +18,7 @@ static int tool_cat_raw(int out, int count, char **paths) {
             continue;
         }
         long n;
-        while ((n = platform_read(fd, buffer, sizeof(buffer))) > 0) {
+        while ((n = platform_read(fd, buffer, TOOL_CAT_BLOCK_SIZE)) > 0) {
             if (rt_write_all(out, buffer, (size_t)n)) {
                 tool_close_input(fd, close);
                 tool_write_error("cat", "write error", 0);

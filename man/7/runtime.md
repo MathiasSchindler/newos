@@ -33,7 +33,9 @@ hosted and freestanding builds.
   common prefix. Small arrays and allocation failures use `rt_sort` directly.
 - `string.c` — string copying, comparison, parsing, and path joining helpers.
   `rt_unsigned_to_string` returns the number of digits written, excluding
-  the terminator, so callers can append without scanning the result.
+  the terminator, so callers can append without scanning the result. It
+  writes one- and two-digit numbers directly when given at least three
+  bytes. A short buffer retains the least significant digits.
   The little-endian AArch64 NEON and x86-64 SSE2/AVX2 string scanners may load
   beyond a terminator within one readable 4 KiB subpage, never beyond an
   explicit count. Other targets and checked builds with address or memory
@@ -47,6 +49,9 @@ hosted and freestanding builds.
   streaming remain in `tool_io.c`. `rt_write_line` submits text shorter than
   256 bytes together with its newline. This does not defer output; callers
   using `ToolOutputBuffer` must explicitly flush and check the result.
+  Standalone `echo`, `printf`, raw `cat` and `wc` supply zero-initialized
+  scratch storage so short calls need not touch every stack page of a
+  large buffer. The shell passes per-call scratch to the same helpers.
   Fixed and growable record readers search bounded chunks for the delimiter;
   both set `reader.record_length` to the payload size in bytes, including
   embedded NULs but excluding the delimiter and final terminator. Check
@@ -90,13 +95,21 @@ hosted and freestanding builds.
 - `simple_config.*` and `server_log.*` — small config parsing and escaped server logging used by daemon-style tools
 - `tui.*` — terminal UI helpers used by interactive tools such as `editor` and `mail`
 - `compression/` — reusable compression-adjacent primitives including CRC32,
-  LZSS, zlib, and zstd support used by archive, metadata, and media tools
+  LZSS, zlib, and zstd support used by archive, metadata, and media tools.
+  On supported x86-64 CPUs, IEEE CRC-32 folds groups of 64 bytes using
+  PCLMULQDQ for inputs of at least 256 bytes. The portable table handles
+  the reduction and remaining bytes. This is not CRC-32C.
 - `archive_util.*` — archive-format helpers and compatibility wrappers used by
   tar and compression tools
 - `hash_util.*` and `crypto/` — MD5, SHA-2, public-key, ECDSA, X25519/Ed25519,
   ChaCha20-Poly1305, AES-GCM, X.509, and protocol-specific crypto helpers;
   RSA-compatible modular exponentiation uses Montgomery arithmetic for odd
-  moduli and falls back to the generic reducer otherwise
+  moduli and falls back to the generic reducer otherwise. SHA-256 processes
+  complete blocks in batches. The x86-64 implementation checks for both
+  SHA and SSSE3 before using SHA-NI. The optional ARM SHA path remains
+  controlled by `NEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA`. The portable C
+  implementation remains available. Use `NEWOS_DISABLE_SHA_NI` and
+  `NEWOS_DISABLE_PCLMUL` to test the x86-64 fallbacks.
 - `tls/` — compact TLS 1.2/1.3 client-side machinery used through the platform
   TLS interface; X.509 verification caches the loaded trust bundle and parsed
   trust anchors within a process so tools with multiple HTTPS/TLS connections

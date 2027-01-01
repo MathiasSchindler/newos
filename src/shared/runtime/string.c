@@ -48,16 +48,24 @@ size_t rt_unsigned_to_string(unsigned long long value, char *buffer, size_t buff
         "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
         "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
         "8081828384858687888990919293949596979899";
-    char storage[20], *end = storage + sizeof(storage), *p = end;
     if (!buffer_size) return 0;
+    char storage[20], *end = storage + sizeof(storage), *p = end;
     while (value >= 100U) {
-        unsigned int i = (unsigned int)(value % 100U) * 2U;
-        *--p = pairs[i + 1U];
-        *--p = pairs[i];
+        unsigned int pair = 2U * (unsigned int)(value % 100U);
+        *--p = pairs[pair + 1];
+        *--p = pairs[pair];
         value /= 100U;
     }
-    *--p = (char)('0' + value % 10U);
-    if (value >= 10U) *--p = (char)('0' + value / 10U);
+    unsigned int pair = 2U * (unsigned int)value;
+    if (p == end && buffer_size >= 3) {
+        size_t leading = value >= 10U;
+        buffer[0] = pairs[pair];
+        buffer[leading] = pairs[pair + 1];
+        buffer[leading + 1] = '\0';
+        return leading + 1;
+    }
+    *--p = pairs[pair + 1];
+    if (value >= 10U) *--p = pairs[pair];
     size_t digits = (size_t)(end - p);
     if (digits >= buffer_size) digits = buffer_size - 1U;
     memcpy(buffer, end - digits, digits);

@@ -95,7 +95,7 @@ static int write_escaped_text(const char *text, ToolOutputBuffer *output, int *s
     return 0;
 }
 
-static int tool_echo(int fd, int argc, char **argv) {
+static int tool_echo(int fd, int argc, char **argv, ToolOutputBuffer *output) {
     int i = 1;
     int trailing_newline = 1;
     int interpret_escapes = 0;
@@ -120,29 +120,28 @@ static int tool_echo(int fd, int argc, char **argv) {
     if (i == argc) return trailing_newline && rt_write_char(fd, '\n') != 0;
     if (!interpret_escapes && !trailing_newline && argc - i == 1) return rt_write_cstr(fd, argv[i]) != 0;
 
-    ToolOutputBuffer output;
-    tool_output_buffer_init(&output, fd);
+    tool_output_buffer_init(output, fd);
     for (; i < argc && !stop_output; ++i) {
-        if (!first_argument && tool_output_buffer_write_char(&output, ' ') != 0) {
+        if (!first_argument && tool_output_buffer_write_char(output, ' ') != 0) {
             return 1;
         }
 
         if (interpret_escapes) {
-            if (write_escaped_text(argv[i], &output, &stop_output) != 0) {
+            if (write_escaped_text(argv[i], output, &stop_output) != 0) {
                 return 1;
             }
-        } else if (tool_output_buffer_write_cstr(&output, argv[i])) return 1;
+        } else if (tool_output_buffer_write_cstr(output, argv[i])) return 1;
 
         first_argument = 0;
     }
 
     if (trailing_newline && !stop_output) {
-        if (tool_output_buffer_write_char(&output, '\n') != 0) {
+        if (tool_output_buffer_write_char(output, '\n') != 0) {
             return 1;
         }
     }
 
-    return tool_output_buffer_flush(&output) != 0;
+    return tool_output_buffer_flush(output) != 0;
 }
 
 #endif

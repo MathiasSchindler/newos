@@ -54,6 +54,15 @@ printf 'one:two\0alpha:beta\0' > "$WORK_DIR/nul_fields.txt"
 printf 'two\0beta\0' > "$WORK_DIR/nul_fields.expected"
 assert_files_equal "$WORK_DIR/nul_fields.expected" "$WORK_DIR/nul_fields.out" "cut -z did not use NUL-terminated records"
 
+printf '%08191d::skip:%017000d:\n::skip::' 0 0 > "$WORK_DIR/split-fields"
+"$TEST_BIN_DIR/cut" -f 1,2,4,5 -d : "$WORK_DIR/split-fields" > "$WORK_DIR/split.out"
+printf '%08191d::%017000d:\n:::' 0 0 > "$WORK_DIR/split.expected"
+assert_files_equal "$WORK_DIR/split.expected" "$WORK_DIR/split.out" "cut lost split, empty or unterminated fields"
+if "$TEST_BIN_DIR/cut" -f 1 < "$WORK_DIR/fields.txt" 1<&0 2> "$WORK_DIR/write.err"; then
+    fail "cut ignored an output flush failure"
+fi
+assert_file_contains "$WORK_DIR/write.err" 'I/O error' "cut did not report an output failure"
+
 printf 'ÄÖ\n' > "$WORK_DIR/byte_mode.txt"
 "${TEST_BIN_DIR}/cut" -b 1 "$WORK_DIR/byte_mode.txt" > "$WORK_DIR/byte_mode.out"
 printf '\303\n' > "$WORK_DIR/byte_mode.expected"

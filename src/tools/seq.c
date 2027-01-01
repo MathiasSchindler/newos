@@ -638,12 +638,37 @@ static int should_continue(const Bignum *current, const Bignum *last, const Bign
     return step->is_negative ? comparison >= 0 : comparison <= 0;
 }
 
+/* For consecutive nonnegative integers, only the suffix after the last carry changes. */
+static int write_consecutive(ToolOutputBuffer *out, unsigned long long first,
+                             unsigned long long remaining, char separator) {
+    char digits[21];
+    size_t n = rt_unsigned_to_string(first, digits, sizeof(digits));
+    for (;;) {
+        if (sizeof(out->buffer) - out->length <= n && tool_output_buffer_flush(out)) return -1;
+        char *dest = out->buffer + out->length;
+        for (size_t j = 0; j < n; ++j) dest[j] = digits[j];
+        dest[n] = remaining ? separator : '\n';
+        out->length += n + 1;
+        if (!remaining) return 0;
+        --remaining;
+        size_t i = n;
+        while (i && digits[i - 1] == '9') digits[--i] = '0';
+        if (i) ++digits[i - 1];
+        else {
+            digits[0] = '1';
+            digits[n++] = '0';
+        }
+    }
+}
+
 static int write_integer_range(ToolOutputBuffer *out, long long value, long long step, long long last,
                                const char *separator, size_t separator_length) {
     if (step > 0 ? value > last : value < last) return 0;
     /* Unsigned distances cover the full signed range, including a step of LLONG_MIN. */
     unsigned long long remaining = step > 0 ? (unsigned long long)last - value : (unsigned long long)value - last;
     unsigned long long stride = step > 0 ? (unsigned long long)step : 0ULL - (unsigned long long)step;
+    if (value >= 0 && step == 1 && separator_length == 1)
+        return write_consecutive(out, (unsigned long long)value, remaining, *separator);
     for (;;) {
         if (sizeof(out->buffer) - out->length < 21 && tool_output_buffer_flush(out)) return -1;
         unsigned long long magnitude = (unsigned long long)value;
@@ -666,32 +691,26 @@ static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-w] [-s SEP] [-f FORMAT] [FIRST [STEP]] LAST");
 }
 
+static int plain_integer(const char *text, long long *out) {
+    unsigned long long magnitude;
+    int negative = *text == '-';
+    if (negative || *text == '+') ++text;
+    if (rt_strlen(text) > 19 || rt_parse_uint(text, &magnitude) ||
+        magnitude > (unsigned long long)LLONG_MAX + negative) return 0;
+    if (magnitude > (unsigned long long)LLONG_MAX) *out = LLONG_MIN;
+    else *out = negative ? -(long long)magnitude : (long long)magnitude;
+    return 1;
+}
+
+static int decimal_range(int number_count, char **args, const char *separator, int equal_width,
+                         const FormatSpec *format, ToolOutputBuffer *output);
+
 int main(int argc, char **argv) {
     const char *separator = "\n";
     int equal_width = 0;
     int argi = 1;
-    DecimalValue parsed_first;
-    DecimalValue parsed_step;
-    DecimalValue parsed_last;
     FormatSpec format;
-    unsigned int scale = 0U;
-    int number_count;
-    int implicit_step = 0;
-    Bignum current;
-    Bignum first;
-    Bignum step;
-    Bignum last;
-    int wrote_any = 0;
-    int width = 0;
-    int default_precision;
-    char width_text[SEQ_TEXT_CAPACITY];
-
-    bn_from_int(&parsed_first.coefficient, 1LL);
-    parsed_first.scale = 0U;
-    bn_from_int(&parsed_step.coefficient, 1LL);
-    parsed_step.scale = 0U;
-    bn_zero(&parsed_last.coefficient);
-    parsed_last.scale = 0U;
+    static ToolOutputBuffer output;
     rt_memset(&format, 0, sizeof(format));
     format.precision = -1;
 
@@ -725,26 +744,51 @@ int main(int argc, char **argv) {
         break;
     }
 
-    number_count = argc - argi;
+    int number_count = argc - argi;
     if (number_count < 1 || number_count > 3) {
         print_usage(argv[0]);
         return 1;
     }
+    tool_output_buffer_init(&output, 1);
+    long long start = 1, increment = 1, end;
+    if (!equal_width && !format.enabled && plain_integer(argv[argc - 1], &end) &&
+        (number_count == 1 || plain_integer(argv[argi], &start)) &&
+        (number_count < 3 || (plain_integer(argv[argi + 1], &increment) && increment))) {
+        if (number_count < 3 && start > end) increment = -1;
+        if (write_integer_range(&output, start, increment, end, separator, rt_strlen(separator)) ||
+            tool_output_buffer_flush(&output)) {
+            tool_write_error("seq", "format or write error", 0);
+            return 1;
+        }
+        return 0;
+    }
+    return decimal_range(number_count, argv + argi, separator, equal_width, &format, &output);
+}
+
+/* Keep the large decimal workspace out of the ordinary integer launch path. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int decimal_range(int number_count, char **args, const char *separator, int equal_width,
+                         const FormatSpec *format, ToolOutputBuffer *output) {
+    DecimalValue parsed_first, parsed_step, parsed_last;
+    unsigned int scale;
+    int implicit_step = number_count < 3;
+    Bignum current, first, step, last;
+    int wrote_any = 0, width = 0, default_precision;
+    char width_text[SEQ_TEXT_CAPACITY];
+
+    bn_from_int(&parsed_first.coefficient, 1LL);
+    parsed_first.scale = 0U;
+    parsed_step.scale = 0U;
     if (number_count == 1) {
-        if (parse_decimal_value(argv[argi], &parsed_last) != 0) {
-            tool_write_error("seq", "invalid number: ", argv[argi]);
+        if (parse_decimal_value(args[0], &parsed_last) != 0) {
+            tool_write_error("seq", "invalid number: ", args[0]);
             return 1;
         }
-        implicit_step = 1;
-    } else if (number_count == 2) {
-        if (parse_decimal_value(argv[argi], &parsed_first) != 0 || parse_decimal_value(argv[argi + 1], &parsed_last) != 0) {
-            tool_write_error("seq", "invalid number", 0);
-            return 1;
-        }
-        implicit_step = 1;
-    } else if (parse_decimal_value(argv[argi], &parsed_first) != 0 ||
-               parse_decimal_value(argv[argi + 1], &parsed_step) != 0 ||
-               parse_decimal_value(argv[argi + 2], &parsed_last) != 0) {
+    } else if (parse_decimal_value(args[0], &parsed_first) != 0 ||
+               (!implicit_step && parse_decimal_value(args[1], &parsed_step) != 0) ||
+               parse_decimal_value(args[number_count - 1], &parsed_last) != 0) {
         tool_write_error("seq", "invalid number", 0);
         return 1;
     }
@@ -789,22 +833,20 @@ int main(int argc, char **argv) {
         }
     }
 
-    ToolOutputBuffer output;
-    tool_output_buffer_init(&output, 1);
     size_t separator_length = rt_strlen(separator);
     long long start, increment, end;
-    if (!scale && !equal_width && !format.enabled && !bn_to_ll(&first, &start) &&
+    if (!scale && !equal_width && !format->enabled && !bn_to_ll(&first, &start) &&
         !bn_to_ll(&step, &increment) && !bn_to_ll(&last, &end)) {
-        if (write_integer_range(&output, start, increment, end, separator, separator_length) ||
-            tool_output_buffer_flush(&output)) goto write_error;
+        if (write_integer_range(output, start, increment, end, separator, separator_length) ||
+            tool_output_buffer_flush(output)) goto write_error;
         return 0;
     }
     current = first;
     while (should_continue(&current, &last, &step)) {
         Bignum next;
 
-        if (wrote_any && tool_output_buffer_write(&output, separator, separator_length)) goto write_error;
-        if (write_formatted_value(&output, &current, scale, default_precision, equal_width, width, &format))
+        if (wrote_any && tool_output_buffer_write(output, separator, separator_length)) goto write_error;
+        if (write_formatted_value(output, &current, scale, default_precision, equal_width, width, format))
             goto write_error;
         wrote_any = 1;
         if (decimal_compare_scaled(&current, &last) == 0) {
@@ -820,8 +862,8 @@ int main(int argc, char **argv) {
         current = next;
     }
 
-    if ((wrote_any && tool_output_buffer_write_char(&output, '\n')) ||
-        tool_output_buffer_flush(&output)) goto write_error;
+    if ((wrote_any && tool_output_buffer_write_char(output, '\n')) ||
+        tool_output_buffer_flush(output)) goto write_error;
     return 0;
 write_error:
     tool_write_error("seq", "format or write error", 0);

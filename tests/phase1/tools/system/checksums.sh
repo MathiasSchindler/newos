@@ -24,6 +24,10 @@ assert_command_succeeds "${TEST_BIN_DIR}/sha256sum" "$WORK_DIR/sample.txt" > "$W
 assert_file_contains "$WORK_DIR/sha256.out" '^[0-9a-f]\{64\}  .*/sample.txt$' "sha256sum did not print a 64-hex digest"
 assert_command_succeeds "${TEST_BIN_DIR}/sha256sum" -c "$WORK_DIR/sha256.out" > "$WORK_DIR/sha256_check.out"
 assert_file_contains "$WORK_DIR/sha256_check.out" 'OK$' "sha256sum -c did not verify the checksum file"
+printf '%056d' 0 | "$TEST_BIN_DIR/sha256sum" > "$WORK_DIR/padded.sha256"
+assert_file_contains "$WORK_DIR/padded.sha256" '^bd03ac1428f0ea86f4b83a731ffc7967bb82866d8545322f888d2f6e857ffc18  -$' "SHA-256 two-block padding failed"
+printf '%065537d' 0 | "$TEST_BIN_DIR/sha256sum" > "$WORK_DIR/blocks.sha256"
+assert_file_contains "$WORK_DIR/blocks.sha256" '^59732891bebcc7c674d5a0e92e0a4e0408f21d9e6cceca1face03cc1ab1cb67a  -$' "SHA-256 full blocks plus tail failed"
 
 assert_command_succeeds "${TEST_BIN_DIR}/sha512sum" "$WORK_DIR/sample.txt" > "$WORK_DIR/sha512.out"
 assert_file_contains "$WORK_DIR/sha512.out" '^[0-9a-f]\{128\}  .*/sample.txt$' "sha512sum did not print a 128-hex digest"

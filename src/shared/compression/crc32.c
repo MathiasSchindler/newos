@@ -1,6 +1,7 @@
 #include "compression/crc32.h"
+#include "../../platform/common/crc32.h"
 
-unsigned int compression_crc32_update(unsigned int crc, const unsigned char *data, size_t length) {
+static unsigned int crc32_bytes(unsigned int crc, const unsigned char *data, size_t length) {
     static const unsigned int table[256] = {
         0x00000000U, 0x77073096U, 0xee0e612cU, 0x990951baU, 0x076dc419U, 0x706af48fU, 0xe963a535U, 0x9e6495a3U, 0x0edb8832U, 0x79dcb8a4U, 0xe0d5e91eU, 0x97d2d988U, 0x09b64c2bU, 0x7eb17cbdU, 0xe7b82d07U, 0x90bf1d91U,
         0x1db71064U, 0x6ab020f2U, 0xf3b97148U, 0x84be41deU, 0x1adad47dU, 0x6ddde4ebU, 0xf4d4b551U, 0x83d385c7U, 0x136c9856U, 0x646ba8c0U, 0xfd62f97aU, 0x8a65c9ecU, 0x14015c4fU, 0x63066cd9U, 0xfa0f3d63U, 0x8d080df5U,
@@ -25,6 +26,17 @@ unsigned int compression_crc32_update(unsigned int crc, const unsigned char *dat
         crc = (crc >> 8U) ^ table[(crc ^ (unsigned int)data[index]) & 0xffU];
     }
     return crc;
+}
+
+unsigned int compression_crc32_update(unsigned int crc, const unsigned char *data, size_t length) {
+    unsigned char tail[16];
+    size_t folded = platform_crc32_fold(crc, data, length, tail);
+    if (folded) {
+        crc = crc32_bytes(0, tail, sizeof(tail));
+        data += folded;
+        length -= folded;
+    }
+    return crc32_bytes(crc, data, length);
 }
 
 unsigned int compression_crc32_finish(unsigned int crc) {

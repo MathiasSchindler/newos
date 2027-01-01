@@ -23,6 +23,9 @@ descending ranges. All values may be decimal fractions.
 - checked signed 64-bit stepping for plain integer ranges, including custom
   separators; larger values, fractional scales, `-w` and `-f` use the exact
   decimal implementation
+- plain integer arguments are checked before allocating the decimal
+  workspace; consecutive nonnegative values with a single-byte separator
+  update the decimal digits in place
 - custom separator string
 - equal-width zero-padded output
 - printf-style `f`, `e`, `E`, `g`, and `G` format strings with common flags,

@@ -100,7 +100,9 @@ def main():
     if not success:
         raise SystemExit("guest checks failed:\n" + log[-1500:])
     rows = list(csv.DictReader(table.splitlines()))
-    cases = "fork-exit true false echo printf basename cat head wc mkdir sh resident-wc external-wc resident-mkdir external-mkdir"
+    cases = ("fork-exit true false echo printf basename cat head wc mkdir sh "
+             "resident-wc external-wc resident-mkdir external-mkdir "
+             "resident-echo external-echo resident-true external-true")
     expected = {(str(i), case) for i in range(args.rounds + 1) for case in cases.split()}
     if len(rows) != len(expected) or {(r["round"], r["case"]) for r in rows} != expected or any(
         r["method"] != "fork" or int(r["total_ns"]) != int(r["parent_ns"]) + int(r["wait_ns"])

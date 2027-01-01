@@ -106,14 +106,13 @@ static size_t scan_text(const char *buffer, size_t length, int eof, unsigned int
     return i;
 }
 
-static int count_text(int fd, unsigned int flags, unsigned int ambiguous_width, WcStats *stats) {
-    char buffer[PLATFORM_WC_BLOCK_SIZE];
+static int count_text(int fd, unsigned int flags, unsigned int ambiguous_width, WcStats *stats, char *buffer) {
     WcDisplay display = {0};
     size_t carry = 0U;
     display.ambiguous_width = ambiguous_width;
 
     for (;;) {
-        long bytes = platform_read(fd, buffer + carry, sizeof(buffer) - carry);
+        long bytes = platform_read(fd, buffer + carry, PLATFORM_WC_BLOCK_SIZE - carry);
         if (bytes < 0) return -1;
         size_t length = carry + (size_t)bytes;
         stats->bytes += (unsigned long long)bytes;
@@ -169,6 +168,7 @@ int main(int argc, char **argv) {
     if (tool_json_is_enabled()) flags = WC_ALL;
     unsigned int ambiguous_width = flags & WC_WIDTH ? tool_unicode_ambiguous_width() : 1U;
     int files = argc - opt.argi;
+    static char buffer[PLATFORM_WC_BLOCK_SIZE];
     for (int i = 0; i < (files ? files : 1); ++i) {
         const char *name = files ? argv[opt.argi + i] : 0;
         int fd, should_close;
@@ -179,9 +179,9 @@ int main(int argc, char **argv) {
             continue;
         }
         if (flags & (WC_WORDS | WC_CHARS | WC_WIDTH))
-            result = count_text(fd, flags, ambiguous_width, &stats);
+            result = count_text(fd, flags, ambiguous_width, &stats, buffer);
         else
-            result = tool_wc_count_raw(fd, &stats.bytes, flags & WC_LINES ? &stats.text.lines : 0);
+            result = tool_wc_count_raw(fd, &stats.bytes, flags & WC_LINES ? &stats.text.lines : 0, buffer);
         tool_close_input(fd, should_close);
         if (result != 0) {
             tool_write_error("wc", "read error on ", name ? name : "stdin");

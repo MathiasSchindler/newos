@@ -126,9 +126,11 @@ On macOS, single-command rows alternate fork/exec and an experimental direct
 Darwin spawn syscall in the same parent. This is not a replacement for the
 shell's signal, redirection, job or environment handling. `resident-*` and
 `external-*` always launch one newos shell by fork/exec. It runs 16 operations
-in a loop (`wc -l` on EOF or `mkdir -p .`) using either the builtin or an
+in a loop (`true`, `echo hello`, `wc -l` on EOF or `mkdir -p .`) using either the builtin or an
 absolute executable path. Divide total time by `operations` for the
-amortized cost including the outer shell. Standalone `wc` uses `-c`.
+amortized cost including the outer shell. Use `resident-true` as a control
+for the loop and shell startup, not a direct measurement of parsing time.
+Standalone `wc` uses `-c`.
 
 The [macOS loader benchmark](macos_loader.sh) uses a hosted measurement
 parent, a freestanding project-linked entry probe and a system-linked

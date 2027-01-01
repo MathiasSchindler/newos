@@ -13,6 +13,12 @@ assert_command_succeeds "${TEST_BIN_DIR}/gzip" -c "$WORK_DIR/sample.txt" > "$WOR
 assert_command_succeeds "${TEST_BIN_DIR}/gunzip" -c "$WORK_DIR/sample.txt.gz" > "$WORK_DIR/gzip.out"
 assert_files_equal "$WORK_DIR/sample.txt" "$WORK_DIR/gzip.out" "gzip/gunzip -c did not preserve file contents"
 
+printf '%065537d' 0 > "$WORK_DIR/crc.input"
+"$TEST_BIN_DIR/gzip" -c "$WORK_DIR/crc.input" > "$WORK_DIR/crc.gz"
+tail -c 8 "$WORK_DIR/crc.gz" > "$WORK_DIR/trailer"
+printf '\370\117\141\143\001\000\001\000' > "$WORK_DIR/trailer.expected"
+assert_files_equal "$WORK_DIR/trailer.expected" "$WORK_DIR/trailer" "gzip emitted an incorrect IEEE CRC-32 or size across blocks"
+
 cp "$WORK_DIR/sample.txt" "$WORK_DIR/bzip-input.txt"
 assert_command_succeeds "${TEST_BIN_DIR}/bzip2" "$WORK_DIR/bzip-input.txt"
 [ -f "$WORK_DIR/bzip-input.txt.bz2" ] || fail "bzip2 did not create a .bz2 file"

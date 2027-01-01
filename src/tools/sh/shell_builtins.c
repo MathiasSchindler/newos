@@ -250,13 +250,14 @@ static int mkdir_start(int argc, char **args) {
 }
 
 static int wc_single(int output_fd, int lines_only, const char *name) {
+    char buffer[PLATFORM_WC_BLOCK_SIZE];
     int fd, close_fd;
     if (tool_open_input(name, &fd, &close_fd)) {
         tool_write_error("wc", "cannot open ", name);
         return 1;
     }
     unsigned long long bytes = 0, lines = 0;
-    int error = tool_wc_count_raw(fd, &bytes, lines_only ? &lines : 0);
+    int error = tool_wc_count_raw(fd, &bytes, lines_only ? &lines : 0, buffer);
     tool_close_input(fd, close_fd);
     if (error) {
         tool_write_error("wc", "read error on ", name ? name : "stdin");
@@ -284,14 +285,26 @@ ToolBuiltin sh_resolve_builtin(const ShCommand *cmd) {
     return id;
 }
 
+static int print_builtin(ToolBuiltin id, int fd, int argc, char **argv) {
+    ToolOutputBuffer output;
+    if (id == TOOL_BUILTIN_ECHO) return tool_echo(fd, argc, argv, &output);
+    return tool_printf(fd, argc, argv, &output);
+}
+
+static int cat_builtin(int fd, int argc, char **argv) {
+    char buffer[TOOL_CAT_BLOCK_SIZE];
+    int start = argc > 1 && !rt_strcmp(argv[1], "--") ? 2 : 1;
+    return tool_cat_raw(fd, argc - start, argv + start, buffer);
+}
+
 static int run(ShCommand *cmd, ToolBuiltin id, int output_fd) {
     char **argv = cmd->argv;
     int argc = cmd->argc;
     unsigned long long value = 0;
     if (id == TOOL_BUILTIN_COLON || id == TOOL_BUILTIN_TRUE) return 0;
     if (id == TOOL_BUILTIN_FALSE) return 1;
-    if (id == TOOL_BUILTIN_ECHO) return tool_echo(output_fd, argc, argv);
-    if (id == TOOL_BUILTIN_PRINTF) return tool_printf(output_fd, argc, argv);
+    if (id == TOOL_BUILTIN_ECHO || id == TOOL_BUILTIN_PRINTF)
+        return print_builtin(id, output_fd, argc, argv);
     if (id == TOOL_BUILTIN_PWD) return tool_pwd(argc, argv, sh_value("PWD"));
     if (id == TOOL_BUILTIN_DIRNAME || id == TOOL_BUILTIN_BASENAME)
         return tool_path_names(argc, argv, id == TOOL_BUILTIN_BASENAME);
@@ -300,10 +313,7 @@ static int run(ShCommand *cmd, ToolBuiltin id, int output_fd) {
         return tool_mkdir_paths(argc - start, argv + start, !rt_strcmp(argv[1], "-p"), TOOL_MKDIR_DEFAULT_MODE, 0);
     }
     if (id == TOOL_BUILTIN_WC) return wc_single(output_fd, argv[1][1] == 'l', argc == 3 ? argv[2] : 0);
-    if (id == TOOL_BUILTIN_CAT) {
-        int start = argc > 1 && !rt_strcmp(argv[1], "--") ? 2 : 1;
-        return tool_cat_raw(output_fd, argc - start, argv + start);
-    }
+    if (id == TOOL_BUILTIN_CAT) return cat_builtin(output_fd, argc, argv);
     if (id == TOOL_BUILTIN_CMP) {
         ToolCmpOptions options = {.limit = ~0ULL, .silent = 1};
         return tool_cmp_files(argv + 2, &options);

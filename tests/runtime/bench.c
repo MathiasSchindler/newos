@@ -531,6 +531,13 @@ static int numeric_cases(void) {
         RUN("parse.decimal", n, n, parse_uint, 1);
         RUN("format.decimal", n, n, format_uint, n);
         CHECK(format_uint(n) == n && !strcmp(digits, decimal));
+#ifndef LIBC_BASELINE
+        for (size_t width = 1; width <= n; ++width) {
+            digits[width] = '!';
+            CHECK(rt_unsigned_to_string(number, digits, width) == width - 1);
+            CHECK(!strcmp(digits, decimal + n - width + 1) && digits[width] == '!');
+        }
+#endif
     }
     decimal = "18446744073709551616";
     RUN("parse.overflow", 20, 20, parse_uint, 0);

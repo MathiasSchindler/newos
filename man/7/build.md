@@ -62,6 +62,14 @@ The Linux freestanding build is the primary Linux target without libc.
   CRT environment store and slot when section GC finds no environment users.
 - defaults to static ELF output with section garbage collection, safe ICF,
   entry-rooted call-graph ordering, and page-separated RX/RW load segments
+- The Linux x86-64 project link gives each syscall stub its own section.
+  GCC and Clang builds reuse compact scalar memory and string objects for
+  selected argument-oriented commands (including `basename`, `echo` and
+  `printf`). The selection in `scripts/build-freestanding-newlinker.sh`
+  is per executable, not per invocation. Streaming tools and `sh` keep
+  the normal runtime. `ncc` already uses the portable implementation.
+  With `LINKER_REPORTS=1`, inspect `.tool-objects/NAME.full.list` for
+  `compact__` objects and `.maps/NAME.map` for retained functions.
 - supports opt-in profile-guided final layout: build once with `PROFILE=1
   LINKER_REPORTS=1`, use `profiler --write-call-graph-profile` with the generated
   map and trace, then pass `--call-graph-profile=FILE` in `LINKER_FLAGS` for a

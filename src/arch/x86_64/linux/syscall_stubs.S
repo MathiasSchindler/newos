@@ -1,11 +1,11 @@
-.text
-
+.section .text.linux_syscall0,"ax",@progbits
 .global linux_syscall0
 linux_syscall0:
     mov %rdi, %rax
     syscall
     ret
 
+.section .text.linux_syscall1,"ax",@progbits
 .global linux_syscall1
 linux_syscall1:
     mov %rdi, %rax
@@ -13,6 +13,7 @@ linux_syscall1:
     syscall
     ret
 
+.section .text.linux_syscall2,"ax",@progbits
 .global linux_syscall2
 linux_syscall2:
     mov %rdi, %rax
@@ -21,6 +22,7 @@ linux_syscall2:
     syscall
     ret
 
+.section .text.linux_syscall3,"ax",@progbits
 .global linux_syscall3
 linux_syscall3:
     mov %rdi, %rax
@@ -30,6 +32,7 @@ linux_syscall3:
     syscall
     ret
 
+.section .text.linux_syscall4,"ax",@progbits
 .global linux_syscall4
 linux_syscall4:
     mov %rdi, %rax
@@ -40,6 +43,7 @@ linux_syscall4:
     syscall
     ret
 
+.section .text.linux_syscall5,"ax",@progbits
 .global linux_syscall5
 linux_syscall5:
     mov %rdi, %rax
@@ -51,6 +55,7 @@ linux_syscall5:
     syscall
     ret
 
+.section .text.linux_syscall6,"ax",@progbits
 .global linux_syscall6
 linux_syscall6:
     mov %rdi, %rax
@@ -63,6 +68,7 @@ linux_syscall6:
     syscall
     ret
 
+.section .text.linux_clone_thread,"ax",@progbits
 .global linux_clone_thread
 linux_clone_thread:
     sub $16, %rsi

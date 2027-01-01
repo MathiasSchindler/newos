@@ -14,6 +14,10 @@ cut [--complement] [-z|--zero-terminated] (-b LIST | -c LIST | -f LIST [-d DELIM
 
 The cut tool extracts selected bytes, character positions, or delimited fields from each input line. Ranges are 1-based and can be combined with commas.
 
+Output is buffered and flushed at the end of each input. In field mode
+selected spans can cross input buffers; selected empty fields still
+contribute separators.
+
 ## CURRENT CAPABILITIES
 
 - select byte or character ranges

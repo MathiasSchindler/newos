@@ -105,16 +105,20 @@ int main(int argc, char **argv) {
             if (measure(&out, round, tool, cmd, expected, 1, 0)) return 1;
 #endif
         }
-        for (int i = 0; i < 2; ++i) {
+        static char batches[][5][16] = {
+            {"wc", "-l", "", "resident-wc", "external-wc"},
+            {"mkdir", "-p", ".", "resident-mkdir", "external-mkdir"},
+            {"echo", "hello", "", "resident-echo", "external-echo"},
+            {"true", "", "", "resident-true", "external-true"}
+        };
+        for (size_t i = 0; i < sizeof(batches) / sizeof(batches[0]); ++i) {
+            char (*batch)[16] = batches[i];
+            if (rt_join_path(argv[1], batch[0], path, sizeof(path))) goto path_error;
             for (int j = 0; j < 2; ++j) {
                 int external = (round + j) % 2;
-                char *tool = i ? "mkdir" : "wc";
-                if (rt_join_path(argv[1], tool, path, sizeof(path))) goto path_error;
-                char *cmd[] = {shell, "-c", loop, "batch", external ? path : tool,
-                               i ? "-p" : "-l", i ? "." : 0, 0};
-                const char *label = i ? (external ? "external-mkdir" : "resident-mkdir")
-                                      : (external ? "external-wc" : "resident-wc");
-                if (measure(&out, round, label, cmd, 0, 16, 0)) return 1;
+                char *cmd[] = {shell, "-c", loop, "batch", external ? path : batch[0],
+                               batch[1][0] ? batch[1] : 0, batch[2][0] ? batch[2] : 0, 0};
+                if (measure(&out, round, batch[3 + external], cmd, 0, 16, 0)) return 1;
             }
         }
     }

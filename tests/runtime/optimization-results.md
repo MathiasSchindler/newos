@@ -293,3 +293,83 @@ static PIE files totaled 4,846,325 bytes before, 4,917,235 without AVX2
 and 5,022,542 with default dispatch (+3.64%). `true` and `ncc` were
 unchanged; `yes` grew from 747 to 1,093 bytes and `sort` from 24,588 to
 28,684 bytes. These are file sizes, not resident memory.
+
+## Linux x86-64: small tools, checksums and process overhead
+
+Compared with `6e8e1cb` on the same Ryzen 9 7900, GCC 15.2 `-Oz`,
+project-linked static PIE, warm files and `LC_ALL=C`. There are two
+different timers here. Neither subtracts process creation.
+
+### Launch and shell controls
+
+The same [launcher](../benchmarks/launch.c) measured both trees in
+alternating batches, 200 launches per case and tree, excluding warmups.
+Median wall microseconds per operation, from before fork through wait:
+
+| Case | Before | After |
+| --- | ---: | ---: |
+| Fork and exit, no exec | 61.47 | 61.47 |
+| `true` | 107.89 | 110.00 |
+| `echo hello` | 115.79 | 114.15 |
+| `printf hello` | 116.43 | 114.10 |
+| `cat`, EOF | 133.57 | 113.97 |
+| `wc -c`, EOF | 135.23 | 117.62 |
+| Shell loop, builtin / external `true` | 10.02 / 132.54 | 10.03 / 133.78 |
+| Shell loop, builtin / external `echo hello` | 10.81 / 142.05 | 10.83 / 140.03 |
+| Shell loop, builtin / external `wc -l` | 11.62 / 163.37 | 11.79 / 142.89 |
+
+Shell rows divide the entire shell launch by 16 operations. The builtin
+`echo` loop and external loop both made 16 writes. `strace -f` counted
+16 additional clones, execs and waits only for the external case.
+Avoiding the process boundary matters more than shaving a few instructions
+from `echo`. Retain normal fork semantics for pipelines and jobs.
+
+Separate Linux `perf stat -r 51` runs reported 18 to 2 minor faults for
+both `cat` and `wc` on EOF, and 5 to 2 for `echo` and `printf`. For
+`echo`, user instructions fell from 315 to 305; kernel instructions
+were about 88,000 vs 76,000. These are child event counts, not a split
+of wall time. Standalone scratch now reserves BSS instead of probing all
+pages of a stack buffer. In a 16 MiB raw `cat` run the fault count
+converged again. Small timing differences are not evidence of a speedup.
+
+### Throughput
+
+The same newos `time` measured both versions, with byte-checked output
+before timing, stdout to `/dev/null` and 15 alternating runs per version
+unless noted. All times below are median milliseconds.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| `cut -f 1`, 256 KiB | 77.557 | 0.433 |
+| `cut -b 1-60`, same file | 2.767 | 2.653 |
+| `yes` through `head -c 1048576` | 213.44 | 2.00 |
+| `yes with two words`, same consumer | 173.14 | 2.02 |
+| `sha256sum`, 16 MiB | 45.450 | 7.675 |
+| `gzip -c`, stored blocks, 16 MiB | 26.566 | 1.916 |
+| `seq 10` | 0.236 | 0.112 |
+| `seq 1000000` | 7.058 | 3.727 |
+| `seq -s , 50000 -7 -50000` | 0.322 | 0.191 |
+
+The field fixture repeats 60 `x` bytes, tab, `yz`, newline 4,096 times.
+On its first 16 KiB, `cut -f 1` made one write instead of 15,616.
+The `yes` comparisons use the same newos `head`, capture and verify the
+whole pipeline output each time and report 11 warm runs. The 16 MiB file
+repeats `first`, tab, 57 `x` bytes and newline. Checksum tests also
+compared hardware and portable outputs with independent implementations.
+
+`seq 10` used 101 runs. Its median minor faults under `time -v` went
+from 82 to 7 by avoiding the bignum workspace. A separate ten-round
+`format.decimal` probe (4 ms calibration) measured 1 / 2 / 5 / 10 / 20
+digits at 3.00 / 3.18 / 5.40 / 6.53 / 14.41 ns before and
+1.90 / 1.88 / 5.79 / 5.91 / 14.21 ns after. The consecutive range
+speedup comes from incrementing decimal digits, not generic conversion.
+
+### Size
+
+Across 216 tools, disk bytes went from 5,022,542 to 5,009,610.
+94 files shrank and 41 grew. `basename` went from 3,379 to 1,699 bytes,
+`echo` 2,807 to 1,939, `printf` 9,151 to 7,711, `yes` 1,093 to 826.
+The new code cost 575 bytes for `sha256sum`, 384 for `gzip`, 608 for
+`seq` and 224 for `wc`. Some larger images, including `ncc`, crossed a
+4 KiB file boundary. All retained separate load protections and no
+interpreter, dynamic section or load-time relocations.

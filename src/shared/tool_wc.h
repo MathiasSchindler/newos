@@ -5,15 +5,14 @@
 #include "tool_util.h"
 #include "../platform/common/wc.h"
 
-static int tool_wc_count_raw(int fd, unsigned long long *bytes, unsigned long long *lines) {
-    char buffer[PLATFORM_WC_BLOCK_SIZE];
+static int tool_wc_count_raw(int fd, unsigned long long *bytes, unsigned long long *lines, char *buffer) {
     for (;;) {
-        long n = platform_read(fd, buffer, sizeof(buffer));
+        long n = platform_read(fd, buffer, PLATFORM_WC_BLOCK_SIZE);
         if (n <= 0) return n < 0 ? -1 : 0;
         *bytes += (unsigned long long)n;
         if (lines) {
             *lines += platform_wc_newlines((const unsigned char *)buffer, (size_t)n);
-        } else if (*bytes == sizeof(buffer)) {
+        } else if (*bytes == PLATFORM_WC_BLOCK_SIZE) {
             /* Read first so directories and virtual files aren't mistaken for
                empty files. Pipes and other nonseekable streams keep scanning. */
             long long current = platform_seek(fd, 0, PLATFORM_SEEK_CUR);

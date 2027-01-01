@@ -163,62 +163,32 @@ static int cut_position_matches(unsigned long long position,
     return complement ? !included : included;
 }
 
-static int cut_byte_stream(int fd, const CutOptions *options) {
+static int cut_byte_stream(int fd, const CutOptions *options, ToolOutputBuffer *out) {
     char buffer[CUT_IO_BUFFER_SIZE];
-    char out[CUT_IO_BUFFER_SIZE];
-    size_t out_len = 0U;
     long bytes_read;
     unsigned long long position = 1;
 
     while ((bytes_read = platform_read(fd, buffer, sizeof(buffer))) > 0) {
         long i;
+        size_t used = 0;
 
         for (i = 0; i < bytes_read; ++i) {
             char ch = buffer[i];
 
             if (ch == options->line_delimiter) {
-                if (out_len + 1U > sizeof(out)) {
-                    if (rt_write_all(1, out, out_len) != 0) {
-                        return -1;
-                    }
-                    out_len = 0U;
-                }
-                out[out_len++] = options->line_delimiter;
-                if (out_len == sizeof(out) && rt_write_all(1, out, out_len) != 0) {
-                    return -1;
-                }
-                if (out_len == sizeof(out)) out_len = 0U;
+                buffer[used++] = ch;
                 position = 1;
                 continue;
             }
 
-            if (cut_position_matches(position, options->selections, options->complement)) {
-                if (out_len + 1U > sizeof(out)) {
-                    if (rt_write_all(1, out, out_len) != 0) {
-                        return -1;
-                    }
-                    out_len = 0U;
-                }
-                out[out_len++] = ch;
-                if (out_len == sizeof(out) && rt_write_all(1, out, out_len) != 0) {
-                    return -1;
-                }
-                if (out_len == sizeof(out)) out_len = 0U;
-            }
+            if (cut_position_matches(position, options->selections, options->complement)) buffer[used++] = ch;
 
             position += 1;
         }
+        if (tool_output_buffer_write(out, buffer, used)) return -1;
     }
 
-    if (bytes_read < 0) {
-        return -1;
-    }
-    return out_len > 0U ? rt_write_all(1, out, out_len) : 0;
-}
-
-static int selection_includes(unsigned long long position, const CutOptions *options) {
-    int included = range_list_contains(position, options->selections);
-    return options->complement ? !included : included;
+    return bytes_read < 0 ? -1 : 0;
 }
 
 static void remove_pending_prefix(char *pending, size_t *pending_len, size_t count) {
@@ -234,6 +204,7 @@ static int consume_pending_graphemes(char *pending,
                                      size_t *pending_len,
                                      unsigned long long *position,
                                      const CutOptions *options,
+                                     ToolOutputBuffer *out,
                                      int force) {
     if (!force && rt_text_has_incomplete_tail(pending, *pending_len)) {
         return 0;
@@ -251,7 +222,7 @@ static int consume_pending_graphemes(char *pending,
         }
         emit_len = cluster.end;
 
-        if (cut_position_matches(*position, options->selections, options->complement) && rt_write_all(1, pending, emit_len) != 0) {
+        if (cut_position_matches(*position, options->selections, options->complement) && tool_output_buffer_write(out, pending, emit_len)) {
             return -1;
         }
         remove_pending_prefix(pending, pending_len, emit_len);
@@ -261,7 +232,7 @@ static int consume_pending_graphemes(char *pending,
     return 0;
 }
 
-static int cut_codepoint_stream(int fd, const CutOptions *options) {
+static int cut_codepoint_stream(int fd, const CutOptions *options, ToolOutputBuffer *out) {
     char chunk[CUT_IO_BUFFER_SIZE];
     char *pending = 0;
     size_t pending_len = 0U;
@@ -276,8 +247,8 @@ static int cut_codepoint_stream(int fd, const CutOptions *options) {
             char ch = chunk[i];
 
             if (ch == options->line_delimiter) {
-                if (consume_pending_graphemes(pending, &pending_len, &position, options, 1) != 0 ||
-                    rt_write_char(1, options->line_delimiter) != 0) {
+                if (consume_pending_graphemes(pending, &pending_len, &position, options, out, 1) != 0 ||
+                    tool_output_buffer_write_char(out, ch)) {
                     rt_free(pending);
                     return -1;
                 }
@@ -296,7 +267,7 @@ static int cut_codepoint_stream(int fd, const CutOptions *options) {
                     pending_capacity = new_capacity;
                 }
                 pending[pending_len++] = ch;
-                if (consume_pending_graphemes(pending, &pending_len, &position, options, 0) != 0) {
+                if (consume_pending_graphemes(pending, &pending_len, &position, options, out, 0) != 0) {
                     rt_free(pending);
                     return -1;
                 }
@@ -309,7 +280,7 @@ static int cut_codepoint_stream(int fd, const CutOptions *options) {
         return -1;
     }
 
-    if (consume_pending_graphemes(pending, &pending_len, &position, options, 1) != 0) {
+    if (consume_pending_graphemes(pending, &pending_len, &position, options, out, 1) != 0) {
         rt_free(pending);
         return -1;
     }
@@ -317,91 +288,47 @@ static int cut_codepoint_stream(int fd, const CutOptions *options) {
     return 0;
 }
 
-static int field_start_selected_output(int *wrote_field, int *field_output_started, const CutOptions *options) {
-    if (!*field_output_started) {
-        if (*wrote_field && rt_write_char(1, options->delimiter) != 0) {
-            return -1;
-        }
-        *wrote_field = 1;
-        *field_output_started = 1;
-    }
-    return 0;
-}
-
-static int finish_selected_empty_field(int selected, int *wrote_field, int *field_output_started, const CutOptions *options) {
-    if (selected && !*field_output_started) {
-        if (*wrote_field && rt_write_char(1, options->delimiter) != 0) {
-            return -1;
-        }
-        *wrote_field = 1;
-    }
-    return 0;
-}
-
-static int cut_field_stream(int fd, const CutOptions *options) {
+static int cut_field_stream(int fd, const CutOptions *options, ToolOutputBuffer *out) {
     char chunk[CUT_IO_BUFFER_SIZE];
     long bytes_read;
     unsigned long long field_no = 1;
-    int wrote_field = 0;
-    int field_output_started = 0;
-    int selected = selection_includes(1ULL, options);
-    int have_record = 0;
+    int first = cut_position_matches(1, options->selections, options->complement);
+    int selected = first, wrote_field = first;
 
     while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        long i;
-
-        for (i = 0; i < bytes_read; ++i) {
-            char ch = chunk[i];
-
-            if (ch == options->line_delimiter) {
-                if (finish_selected_empty_field(selected, &wrote_field, &field_output_started, options) != 0 ||
-                    rt_write_char(1, options->line_delimiter) != 0) {
-                    return -1;
-                }
-                field_no = 1ULL;
-                wrote_field = 0;
-                field_output_started = 0;
-                selected = selection_includes(field_no, options);
-                have_record = 0;
-                continue;
-            }
-
-            have_record = 1;
-            if (ch == options->delimiter) {
-                if (finish_selected_empty_field(selected, &wrote_field, &field_output_started, options) != 0) {
-                    return -1;
-                }
-                field_no += 1ULL;
-                field_output_started = 0;
-                selected = selection_includes(field_no, options);
-            } else if (selected) {
-                if (field_start_selected_output(&wrote_field, &field_output_started, options) != 0 ||
-                    rt_write_char(1, ch) != 0) {
-                    return -1;
-                }
+        size_t i = 0, length = (size_t)bytes_read;
+        while (i < length) {
+            size_t start = i;
+            while (i < length && chunk[i] != options->delimiter && chunk[i] != options->line_delimiter) ++i;
+            if (selected && tool_output_buffer_write(out, chunk + start, i - start)) return -1;
+            if (i == length) break;
+            if (chunk[i++] == options->line_delimiter) {
+                if (tool_output_buffer_write_char(out, options->line_delimiter)) return -1;
+                field_no = 1;
+                selected = wrote_field = first;
+            } else {
+                /* Emit separators on field entry, even if the selected field is empty. */
+                selected = cut_position_matches(++field_no, options->selections, options->complement);
+                if (selected && wrote_field && tool_output_buffer_write_char(out, options->delimiter)) return -1;
+                if (selected) wrote_field = 1;
             }
         }
     }
-
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    if (have_record && finish_selected_empty_field(selected, &wrote_field, &field_output_started, options) != 0) {
-        return -1;
-    }
-
-    return 0;
+    return bytes_read < 0 ? -1 : 0;
 }
 
 static int cut_stream(int fd, const CutOptions *options) {
+    static ToolOutputBuffer out;
+    int result;
+    tool_output_buffer_init(&out, 1);
     if (options->mode == CUT_MODE_FIELDS) {
-        return cut_field_stream(fd, options);
+        result = cut_field_stream(fd, options, &out);
+    } else if (options->mode == CUT_MODE_BYTES) {
+        result = cut_byte_stream(fd, options, &out);
+    } else {
+        result = cut_codepoint_stream(fd, options, &out);
     }
-    if (options->mode == CUT_MODE_BYTES) {
-        return cut_byte_stream(fd, options);
-    }
-    return cut_codepoint_stream(fd, options);
+    return result ? result : tool_output_buffer_flush(&out);
 }
 
 static int parse_options(int argc, char **argv, CutOptions *options, int *arg_index_out) {
@@ -480,7 +407,9 @@ int main(int argc, char **argv) {
     }
 
     if (arg_index >= argc) {
-        return cut_stream(0, &options) == 0 ? 0 : 1;
+        if (!cut_stream(0, &options)) return 0;
+        rt_write_line(2, "cut: I/O error on stdin");
+        return 1;
     }
 
     for (i = arg_index; i < argc; ++i) {
@@ -495,7 +424,7 @@ int main(int argc, char **argv) {
         }
 
         if (cut_stream(fd, &options) != 0) {
-            rt_write_cstr(2, "cut: read error on ");
+            rt_write_cstr(2, "cut: I/O error on ");
             rt_write_line(2, argv[i]);
             exit_code = 1;
         }

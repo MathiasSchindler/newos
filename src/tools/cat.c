@@ -202,8 +202,10 @@ int main(int argc, char **argv) {
     }
 
     if (!options.number_all && !options.number_nonblank && !options.squeeze_blank &&
-        !options.show_nonprinting && !options.show_tabs && !options.show_ends)
-        return tool_cat_raw(1, argc - argi, argv + argi);
+        !options.show_nonprinting && !options.show_tabs && !options.show_ends) {
+        static char buffer[TOOL_CAT_BLOCK_SIZE];
+        return tool_cat_raw(1, argc - argi, argv + argi, buffer);
+    }
     if (argi >= argc) {
         if (cat_path(NULL, &options, &state) != 0) {
             rt_write_line(2, "cat: stdin: I/O error");

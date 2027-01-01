@@ -19,6 +19,8 @@ check_seq_integer() {
 }
 
 check_seq_integer 5
+check_seq_integer -s ',' 8 10001
+check_seq_integer 999999999999999998 1000000000000000001
 check_seq_integer -s '::' 3 -2
 check_seq_integer -s '' -3 2 3
 check_seq_integer 3 1 -2
@@ -93,3 +95,11 @@ assert_text_equals "$seq_signed_padded_out" '+0001.00,+0002.00,+0003.00' "seq di
 "${TEST_BIN_DIR}/yes" ok | "${TEST_BIN_DIR}/head" -n 3 > "$WORK_DIR/yes.out"
 printf 'ok\nok\nok\n' > "$WORK_DIR/yes.expected"
 assert_files_equal "$WORK_DIR/yes.expected" "$WORK_DIR/yes.out" "yes did not repeat the requested token"
+
+"$TEST_BIN_DIR/yes" a '' b | "$TEST_BIN_DIR/head" -n 4000 > "$WORK_DIR/yes-blocks"
+awk 'BEGIN {for (i=0; i<4000; ++i) print "a  b"}' > "$WORK_DIR/yes-blocks.expected"
+assert_files_equal "$WORK_DIR/yes-blocks.expected" "$WORK_DIR/yes-blocks" "yes split a repeated line across blocks"
+long=$(printf '%09000d' 1)
+"$TEST_BIN_DIR/yes" "$long" end | "$TEST_BIN_DIR/head" -n 2 > "$WORK_DIR/yes-long"
+printf '%s end\n' "$long" "$long" > "$WORK_DIR/yes-long.expected"
+assert_files_equal "$WORK_DIR/yes-long.expected" "$WORK_DIR/yes-long" "yes truncated an oversized line"

@@ -18,6 +18,8 @@ yes writes its arguments joined by spaces to standard output, followed by a newl
 
 - infinite output of a user-supplied string
 - default `y` output when no arguments are given
+- batches complete repeated lines into an 8 KiB block; longer lines are
+  streamed without truncation
 
 ## OPTIONS
 

@@ -181,16 +181,15 @@ static int render(ToolOutputBuffer *out, const char *format, int count, char **a
     return 0;
 }
 
-static int tool_printf(int fd, int argc, char **argv) {
+static int tool_printf(int fd, int argc, char **argv, ToolOutputBuffer *output) {
     int first = argc > 1 && !rt_strcmp(argv[1], "--") ? 2 : 1;
     if (argc <= first) {
         rt_write_line(2, "Usage: printf [--] FORMAT [ARG ...]");
         return 1;
     }
-    ToolOutputBuffer output;
-    tool_output_buffer_init(&output, fd);
-    int rc = render(&output, argv[first], argc - first - 1, argv + first + 1);
-    if (rc != WRITE_ERROR && tool_output_buffer_flush(&output)) rc = WRITE_ERROR;
+    tool_output_buffer_init(output, fd);
+    int rc = render(output, argv[first], argc - first - 1, argv + first + 1);
+    if (rc != WRITE_ERROR && tool_output_buffer_flush(output)) rc = WRITE_ERROR;
     if (rc >= 0) return 0;
     rt_write_line(2, rc == WRITE_ERROR ? "printf: write error" :
                      rc == NUMBER_ERROR ? "printf: invalid or out-of-range number" : "printf: invalid format or escape");

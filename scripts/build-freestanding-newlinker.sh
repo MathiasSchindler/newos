@@ -148,9 +148,10 @@ mapfile -t USB_SOURCES < <(grep -oE '"src/shared/usb_descriptor\.c"' src/compile
 mapfile -t SSH_TRANSPORT_SOURCES < <(grep -oE '"src/shared/ssh/ssh_(core|client_io)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 mapfile -t SSH_CLIENT_SOURCES < <(grep -oE '"src/shared/ssh/ssh_(core|known_hosts|client[^"]*)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 MEMORY_SOURCE=src/shared/runtime/memory.c
+STRING_SOURCE=src/shared/runtime/string.c
 REUSE_SOURCES=()
 for src in "${SHARED_SOURCES[@]}" "${PLATFORM_SOURCES[@]}" src/arch/x86_64/linux/syscall_stubs.S; do
-  [[ "$src" == "$MEMORY_SOURCE" ]] || REUSE_SOURCES+=("$src")
+  [[ "$src" == "$MEMORY_SOURCE" || "$src" == "$STRING_SOURCE" ]] || REUSE_SOURCES+=("$src")
 done
 SSH_CRYPTO_SOURCES=("${CRYPTO_SOURCES[@]}" src/shared/crypto/curve25519.c src/shared/crypto/ed25519.c src/shared/crypto/chacha20_poly1305.c src/shared/crypto/ssh_kdf.c)
 HASH_SOURCES=(src/shared/hash_util.c src/shared/crypto/md5.c src/shared/crypto/sha1.c src/shared/crypto/sha256.c src/shared/crypto/sha512.c)
@@ -235,6 +236,14 @@ first_line() { local f="$1"; grep -m1 -E 'error:|undefined reference|multiple de
 tool_stem() { local n="$1"; if [[ "$n" == "[" ]]; then printf 'lbracket'; else n="${n//\//_}"; n="${n//[/lb}"; n="${n//]/rb}"; printf '%s' "$n"; fi; }
 variant_for_tool_source() {
   local tool="$1" src="$2"
+  # These tools mostly scan arguments. echo also inlines the escape scanner.
+  if [[ "$NEWLINKER_IS_NCC" != 1 && ( "$src" == "$MEMORY_SOURCE" || "$src" == "$STRING_SOURCE" || "$src" == src/tools/echo.c ) ]]; then
+    case "$tool" in
+      basename|clear|dirname|echo|env|groups|hostname|id|kill|ln|mkdir|mktemp|\
+      printenv|printf|pwd|readlink|realpath|rmdir|sleep|sync|touch|truncate|uname|whoami|yes)
+        printf 'compact'; return 0 ;;
+    esac
+  fi
   if [[ "$src" == "$MEMORY_SOURCE" ]]; then
     if tool_needs_allocator_lock "$tool"; then printf 'alloc-lock'; else printf 'alloc-none'; fi
     return 0
@@ -258,6 +267,7 @@ compile_direct() {
   cflags=("${CFLAGS[@]}"); asmflags=("${ASMFLAGS[@]}")
   case "$variant" in
     alloc-lock) cflags+=(-DNEWOS_RUNTIME_ALLOC_LOCK=1) ;;
+    compact) cflags+=(-DNEWOS_MEMORY_DISABLE_SSE2 -DNEWOS_STRING_DISABLE_SSE2) ;;
     linker-core) cflags+=(-DCOMPILER_LINKER_ENABLE_REPORTING=0); asmflags+=(-DCOMPILER_LINKER_ENABLE_REPORTING=0) ;;
     linker-report) cflags+=(-DCOMPILER_LINKER_ENABLE_REPORTING=1); asmflags+=(-DCOMPILER_LINKER_ENABLE_REPORTING=1) ;;
   esac
@@ -605,6 +615,7 @@ for tool in $TOOLS; do
   else compile_fail=$((compile_fail+1)); printf 'compile\t%s\t%s\n' "$tool" "missing main source" >> "$FAILFILE"; continue
   fi
   append_unique_source tool_sources "$MEMORY_SOURCE"
+  append_unique_source tool_sources "$STRING_SOURCE"
   case "$tool" in
     sql)
       ;;
