@@ -10,6 +10,31 @@ static inline unsigned x86_mask(X86Bytes lanes) {
     return (unsigned)__builtin_ia32_pmovmskb128(lanes);
 }
 
+/* n is a multiple of 16. Each match contributes 255 to the sum of absolute differences from zero. */
+static inline size_t x86_count_byte(const unsigned char *p, size_t n, unsigned char byte) {
+    typedef long long Sums __attribute__((__vector_size__(16)));
+    Sums sums = {0, 0};
+    for (size_t i = 0; i < n; i += 16U) {
+        X86Bytes v = *(const X86Bytes *)(p + i);
+        sums += __builtin_ia32_psadbw128((X86Bytes)(v == (char)byte), (X86Bytes){0});
+    }
+    return (size_t)(sums[0] + sums[1]) / 255U;
+}
+
+/* n counts possible starts, so the second load also ends within the input. */
+static inline size_t x86_literal_candidate(const char *p, size_t n, const char *needle, size_t last) {
+    size_t i = 0;
+    while (n - i >= 16U) {
+        X86Bytes a = *(const X86Bytes *)(p + i);
+        X86Bytes b = *(const X86Bytes *)(p + i + last);
+        unsigned hits = x86_mask((X86Bytes)((a == needle[0]) & (b == needle[last])));
+        if (hits) return i + __builtin_ctz(hits);
+        i += 16U;
+    }
+    while (i < n && (p[i] != needle[0] || p[i + last] != needle[last])) ++i;
+    return i;
+}
+
 static inline X86Bytes x86_min_bytes(X86Bytes x, X86Bytes y) {
     __asm__("pminub %1, %0" : "+x"(x) : "x"(y));
     return x;

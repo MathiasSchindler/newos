@@ -705,12 +705,17 @@ static void rt_partition_sort(unsigned char *base, size_t n, size_t size, int (*
         size_t less = 0, i = 1, greater = n;
         while (i < greater) {
             int order = cmp(base + i * size, base);
-            if (order > 0)
-                rt_sort_swap(base + i * size, base + --greater * size, size);
-            else {
-                if (order < 0) rt_sort_swap(base + ++less * size, base + i * size, size);
-                ++i;
+            if (order > 0) {
+                /* Skip keys already on the right instead of swapping them back through i. */
+                do {
+                    if (--greater == i) break;
+                    order = cmp(base + greater * size, base);
+                } while (order > 0);
+                if (greater == i) break;
+                rt_sort_swap(base + i * size, base + greater * size, size);
             }
+            if (order < 0 && ++less != i) rt_sort_swap(base + less * size, base + i * size, size);
+            ++i;
         }
         rt_sort_swap(base, base + less * size, size);
         /* Only recurse into the smaller side to bound stack use. */
@@ -735,19 +740,16 @@ static void rt_partition_sort(unsigned char *base, size_t n, size_t size, int (*
 void rt_sort(void *ptr, size_t n, size_t size, int (*cmp)(const void *, const void *)) {
     unsigned char *base = ptr;
     if (!base || n < 2 || !size || !cmp || n > (size_t)-1 / size) return;
-    int descending = cmp(base, base + size) > 0;
-    size_t i = 2;
-    for (; i < n; ++i) {
-        int order = cmp(base + (i - 1) * size, base + i * size);
-        if (descending ? order <= 0 : order > 0) break;
-    }
-    if (i == n) {
+    unsigned char *p = base + size, *last = base + (n - 1) * size;
+    int descending = cmp(base, p) > 0;
+    while (p != last && (cmp(p, p + size) > 0) == descending) p += size;
+    if (p == last) {
         if (descending)
-            for (i = 0; i < n / 2; ++i) rt_sort_swap(base + i * size, base + (n - 1 - i) * size, size);
+            for (size_t i = 0; i < n / 2; ++i) rt_sort_swap(base + i * size, base + (n - 1 - i) * size, size);
         return;
     }
     size_t depth = 0;
-    for (i = n; i > 1; i >>= 1) depth += 2;
+    for (size_t i = n; i > 1; i >>= 1) depth += 2;
     rt_partition_sort(base, n, size, cmp, depth);
 }
 

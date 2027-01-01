@@ -966,7 +966,14 @@ static unsigned long long parse_guard_limit(unsigned long long digit) {
     return (18446744073709551615ULL - digit) / 10ULL;
 }
 
+static int overflows(unsigned long long prefix, unsigned digit) {
+    return prefix > 18446744073709551615ULL / 10ULL ||
+           (prefix == 18446744073709551615ULL / 10ULL && digit > 18446744073709551615ULL % 10ULL);
+}
+
 int main(void) {
+    if (overflows(8, 0) || overflows(1844674407370955161ULL, 5) ||
+        !overflows(1844674407370955161ULL, 6) || !overflows(1844674407370955162ULL, 0)) return 2;
     return parse_guard_limit(1ULL) == 1844674407370955161ULL ? 0 : 1;
 }
 EOF

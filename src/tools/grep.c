@@ -283,16 +283,18 @@ static int find_next_match(const GrepOptions *options, const char *line, size_t 
         size_t n = search->longest;
         if (n > length - pos) return 0;
         if (n <= 16) {
-            unsigned char first = (unsigned char)*needle;
             unsigned int misses = 0;
             while (pos <= length - n) {
-                pos += platform_grep_skip(line + pos, length - n - pos + 1, first, first);
+                size_t skipped = platform_grep_candidate(line + pos, length - n - pos + 1, needle, n);
+                pos += skipped;
                 if (pos > length - n) return 0;
                 if (n == 1 || !memcmp(line + pos + 1, needle + 1, n - 1)) {
                     *match = (GrepMatch){pos, pos + n};
                     return 1;
                 }
                 ++pos;
+                /* Keep the filter while it skips more than a table lookup could. */
+                if (skipped >= n) misses = 0;
                 if (n > 4 && ++misses == 4) break;
             }
         }

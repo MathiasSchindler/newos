@@ -87,6 +87,8 @@ bytes=$(cat "$WORK_DIR/word" | "$wc_bin" -c)
 assert_text_equals "$bytes" '131077' "wc -c did not consume a pipe through EOF"
 printf '%065536d' 0 | tr 0 '\n' | "$wc_bin" -l > "$WORK_DIR/all-lines"
 assert_file_contains "$WORK_DIR/all-lines" '^65536$' "wc -l overflowed a full newline block"
+counts=$(printf '\n%014d\n\n\000\nend' 0 | "$wc_bin" -lc)
+assert_text_equals "$counts" '4 22' "wc -lc missed a newline in a vector or its trailing bytes"
 
 printf 'ab\r\n' | "$wc_bin" --json -c - "$WORK_DIR/title" > "$WORK_DIR/events"
 assert_file_contains "$WORK_DIR/events" '"file":null,"lines":1,"words":1,"chars":4,"bytes":4,"max_line_length":2' \

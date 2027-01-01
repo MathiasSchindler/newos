@@ -14,6 +14,10 @@ typedef struct {
 #if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_WC_DISABLE_NEON)
 #include "../../arch/aarch64/wc.h"
 #define NEWOS_WC_NEON 1
+#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(NEWOS_WC_DISABLE_SSE2)
+#include "../../arch/x86_64/scan.h"
+#define NEWOS_WC_SSE2 1
 #endif
 
 static inline size_t platform_wc_newlines(const unsigned char *data, size_t length) {
@@ -22,6 +26,9 @@ static inline size_t platform_wc_newlines(const unsigned char *data, size_t leng
 #if defined(NEWOS_WC_NEON)
     i = length - length % 16U;
     count = aarch64_wc_newlines(data, i);
+#elif defined(NEWOS_WC_SSE2)
+    i = length - length % 16U;
+    count = x86_count_byte(data, i, '\n');
 #endif
     for (; i < length; ++i) count += data[i] == '\n';
     return count;

@@ -180,3 +180,68 @@ Times include startup, with output redirected to `/dev/null`.
 The shared scans did not materially improve `wc -l` or `head`. The 216
 executables grew from 4,721,878 to 4,844,349 bytes (+2.59%). `true`,
 `sort` and `ncc` were unchanged; `basename` grew from 1,841 to 2,495 bytes.
+
+## Linux x86-64: partitioning and command loops
+
+Follow-up on the same machine, compared to `e57bc22`. GCC 15.2 `-Oz`,
+LTO for the native probes and the project linker without LTO for commands.
+The following medians rotate the order of the original, changed and
+reference binaries. They are not a comparison to the earlier Clang build.
+
+### Sorting
+
+Twelve rounds of the `sort.` probes at 4 ms calibration. The reference
+is glibc 2.43 `qsort`. The changed partition leaves keys greater than the
+pivot in place on the right and skips self-swaps on the left. This is the
+shared `rt_sort`, not the `sort` command's private algorithm.
+
+| 4,096 unsigned integers | Before (us) | After (us) | glibc (us) |
+| --- | ---: | ---: | ---: |
+| Shuffled | 164.38 | 104.14 | 114.01 |
+| Eight distinct keys | 44.51 | 31.99 | 92.72 |
+| Already sorted | 5.11 | 5.56 | 62.13 |
+| Reverse | 7.23 | 7.85 | 63.52 |
+
+There are tradeoffs for small inputs. With 32 integers the shuffled case
+improved from 420 to 333 ns but the eight-key case rose from 284 to 324 ns.
+Sorting 32 shared-prefix names took 904 vs 1,099 ns; at 512 names it took
+12.57 vs 11.54 us.
+
+### Commands
+
+Hosted `gprof` showed six million copies for one million `seq` values,
+including the bignum and formatting work. The new loop converts the parsed
+values once, checks the remaining distance before each signed addition,
+and writes digits into the output buffer. The exact decimal path remains
+the reference for integer output via `-f '%.0f'`.
+
+`wc -l` now sums SSE2 newline masks. `grep` checks both ends of short
+literals before comparing their interiors and keeps filtering while
+candidates are sparse. `NEWOS_WC_DISABLE_SSE2` and `NEWOS_GREP_DISABLE_SSE2`
+disable the respective specializations.
+
+| Command | Before (ms) | After (ms) | GNU (ms) | Speedup vs before |
+| --- | ---: | ---: | ---: | ---: |
+| `seq 1 1000000` | 441.87 | 7.33 | 5.02 | 60.3x |
+| `seq 10` | 0.262 | 0.265 | 0.389 | 0.99x |
+| `wc -l`, 64 B rows | 9.76 | 1.46 | 1.60 | 6.68x |
+| `wc -l`, 4 KiB rows | 9.45 | 1.41 | 1.68 | 6.68x |
+| `grep -Fc needle`, sparse | 7.92 | 2.14 | 5.39 | 3.70x |
+| Same, every row matches | 4.49 | 3.67 | 8.47 | 1.22x |
+| Same, frequent `n` prefix | 9.10 | 2.84 | 7.21 | 3.20x |
+| Same, sparse 4 KiB rows | 6.84 | 2.02 | 1.76 | 3.39x |
+
+Used `LC_ALL=C`, GNU coreutils 9.7 and GNU grep 3.12. The two `seq`
+cases used 7 and 51 runs respectively, with stdout checked before timing
+and redirected to `/dev/null` during timing. Counts used 21 runs on warm
+16 MiB files of 64-byte rows unless noted: `x` padding, `absent` and a
+newline, replacing `absent` with `needle` every 1,024th row. The frequent
+prefix case uses `n` padding. Captured and checked count output **on every
+run**, ignoring only leading `wc` padding in the GNU comparison. Do not
+time `grep -c` with stdout sent to `/dev/null`: `strace` showed just 5
+reads for GNU grep on the dense sample versus 176 with the count consumed.
+
+The 216 static PIE files grew by 1,976 bytes in total (+0.04%). `seq`
+grew by 640 bytes, `wc` by 120 and `grep` by 224. The accompanying `ncc`
+fix preserves unsigned division and remainder in immediate expressions;
+otherwise the compiler folded the decimal overflow cutoff to zero.

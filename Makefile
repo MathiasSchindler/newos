@@ -966,8 +966,8 @@ $(addprefix $(INCEPTION_BUILD_DIR)/,$(INCEPTION_UNICODE_TOOLS)): $(INCEPTION_BUI
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(INCEPTION_REUSABLE_OBJECTS) $(INCEPTION_UNICODE_OBJECT) $(PROFILE_RUNTIME_SOURCE) $(TARGET_ARCH_DIR)/syscall_stubs.S $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/base64 $(MACOS_BUILD_DIR)/.obj/src/tools/base64.lto.o): src/platform/common/base64.h src/arch/aarch64/base64.h
-$(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_wc.h src/platform/common/wc.h src/arch/aarch64/wc.h
-$(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h
+$(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_wc.h src/platform/common/wc.h src/arch/aarch64/wc.h src/arch/x86_64/scan.h
+$(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/memory.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/memory.lto.o: $(MEMORY_HEADERS)

@@ -12,13 +12,17 @@ seq [-w] [-s SEP] [-f FORMAT] [FIRST [STEP]] LAST
 
 ## DESCRIPTION
 
-seq prints a sequence of numbers from FIRST to LAST, incrementing by STEP. FIRST defaults to 1 and STEP defaults to 1. All values may be decimal fractions.
+seq prints a sequence of numbers from FIRST to LAST, incrementing by STEP.
+FIRST defaults to 1. An omitted STEP is 1 for ascending ranges and -1 for
+descending ranges. All values may be decimal fractions.
 
 ## CURRENT CAPABILITIES
 
 - integer and fixed-decimal sequences
 - scientific notation input
-- large decimal arithmetic backed by the project bignum implementation
+- checked signed 64-bit stepping for plain integer ranges, including custom
+  separators; larger values, fractional scales, `-w` and `-f` use the exact
+  decimal implementation
 - custom separator string
 - equal-width zero-padded output
 - printf-style `f`, `e`, `E`, `g`, and `G` format strings with common flags,

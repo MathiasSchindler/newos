@@ -23,9 +23,10 @@ hosted and freestanding builds.
   use 16-byte lanes for bulk copies, moves, comparisons and byte searches.
   Bounded scans never load past the supplied count. Define
   `NEWOS_MEMORY_DISABLE_SSE2` to compare with the word-at-a-time path.
-  The generic `rt_sort` recognizes ordered and
-  strictly descending inputs, partitions equal keys together, and falls back
-  to heapsort at its depth limit. It does not guarantee stable order.
+  The generic `rt_sort` recognizes ordered and strictly descending inputs.
+  Its partition scans from both ends to avoid moving keys already on the
+  correct side, groups equal keys together, and falls back to heapsort at
+  its depth limit. It does not guarantee stable order.
   `rt_sort_strings` orders pointers to NUL-terminated strings by unsigned
   byte value. Large unsorted arrays are grouped by the byte after their
   common prefix. Small arrays and allocation failures use `rt_sort` directly.

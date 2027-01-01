@@ -7,6 +7,11 @@
 #include "../../arch/aarch64/grep.h"
 #define NEWOS_GREP_NEON 1
 #else
+#if defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(NEWOS_GREP_DISABLE_SSE2)
+#include "../../arch/x86_64/scan.h"
+#define NEWOS_GREP_SSE2 1
+#endif
 static inline int grep_zero_byte(unsigned long long v) {
     return ((v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL) != 0;
 }
@@ -34,6 +39,16 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
 #endif
     while (i < n && p[i] != a && p[i] != b) ++i;
     return i;
+}
+
+static inline size_t platform_grep_candidate(const char *data, size_t starts, const char *needle, size_t length) {
+#if defined(NEWOS_GREP_SSE2)
+    if (length > 1) return x86_literal_candidate(data, starts, needle, length - 1);
+    return rt_find_byte(data, starts, (unsigned char)*needle);
+#else
+    (void)length;
+    return platform_grep_skip(data, starts, (unsigned char)*needle, (unsigned char)*needle);
+#endif
 }
 
 static inline size_t platform_grep_skip_set(const char *data, size_t n, const unsigned char *mask) {

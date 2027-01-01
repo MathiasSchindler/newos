@@ -28,6 +28,13 @@ check_seq_integer 9223372036854775804 2 9223372036854775807
 check_seq_integer -9223372036854775805 -2 -9223372036854775808
 check_seq_integer -s ',' 9223372036854775807 -9223372036854775808 -9223372036854775808
 check_seq_integer 18446744073709551614 18446744073709551616
+check_seq_integer -s ':' -9223372036854775808 1 -9223372036854774808
+check_seq_integer -s '::' -5000 3 12000
+
+if "${TEST_BIN_DIR}/seq" 10000 < "$WORK_DIR/seq.expected" 1<&0 2> "$WORK_DIR/seq.err"; then
+    fail "seq ignored an integer output flush failure"
+fi
+assert_file_contains "$WORK_DIR/seq.err" 'write error' "seq did not diagnose an integer output failure"
 
 "${TEST_BIN_DIR}/seq" -w -s ':' -2 4 10 > "$WORK_DIR/seq.out"
 assert_line_equals "$WORK_DIR/seq.out" '-2:02:06:10' "seq -w did not pad integers to equal width"

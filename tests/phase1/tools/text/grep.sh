@@ -100,6 +100,11 @@ assert_line_equals "$WORK_DIR/long-count.out" '2' "grep -c missed long or unterm
 printf '%065534dneedle needle\nother\nneedle%0131072dneedle\nneedle' 0 0 |
     "$grep_bin" -Fc -e needle -e other > "$WORK_DIR/split-count"
 assert_line_equals "$WORK_DIR/split-count" 4 "grep -Fc double counted or dropped a split record"
+printf '%065532dabcdefghijklmnop\naxxxxxxxxxxxxxxp\nabcdefghijklmnopabcdefghijklmnop' 0 |
+    "$grep_bin" -Fc abcdefghijklmnop > "$WORK_DIR/endpoints"
+assert_line_equals "$WORK_DIR/endpoints" 2 "grep -Fc lost a split match or accepted matching endpoints alone"
+printf 'axxaaxxaaxxaaxxaaxxaabba\n' | "$grep_bin" -Fo abba > "$WORK_DIR/retry-short"
+assert_line_equals "$WORK_DIR/retry-short" abba "grep skipped a short match after false candidates"
 status=0
 printf 'needle\nneedle\000bad\n' | "$grep_bin" -Fc needle > /dev/null 2> "$WORK_DIR/error" || status=$?
 assert_text_equals "$status" 2 "grep -Fc ignored NUL after a match"

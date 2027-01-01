@@ -638,6 +638,30 @@ static int should_continue(const Bignum *current, const Bignum *last, const Bign
     return step->is_negative ? comparison >= 0 : comparison <= 0;
 }
 
+static int write_integer_range(ToolOutputBuffer *out, long long value, long long step, long long last,
+                               const char *separator, size_t separator_length) {
+    if (step > 0 ? value > last : value < last) return 0;
+    /* Unsigned distances cover the full signed range, including a step of LLONG_MIN. */
+    unsigned long long remaining = step > 0 ? (unsigned long long)last - value : (unsigned long long)value - last;
+    unsigned long long stride = step > 0 ? (unsigned long long)step : 0ULL - (unsigned long long)step;
+    for (;;) {
+        if (sizeof(out->buffer) - out->length < 21 && tool_output_buffer_flush(out)) return -1;
+        unsigned long long magnitude = (unsigned long long)value;
+        if (value < 0) {
+            out->buffer[out->length++] = '-';
+            magnitude = 0ULL - magnitude;
+        }
+        out->length += rt_unsigned_to_string(magnitude, out->buffer + out->length,
+                                             sizeof(out->buffer) - out->length);
+        if (remaining < stride) break;
+        if (separator_length == 1) out->buffer[out->length++] = *separator;
+        else if (tool_output_buffer_write(out, separator, separator_length)) return -1;
+        remaining -= stride;
+        value += step;
+    }
+    return tool_output_buffer_write_char(out, '\n');
+}
+
 static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-w] [-s SEP] [-f FORMAT] [FIRST [STEP]] LAST");
 }
@@ -768,6 +792,13 @@ int main(int argc, char **argv) {
     ToolOutputBuffer output;
     tool_output_buffer_init(&output, 1);
     size_t separator_length = rt_strlen(separator);
+    long long start, increment, end;
+    if (!scale && !equal_width && !format.enabled && !bn_to_ll(&first, &start) &&
+        !bn_to_ll(&step, &increment) && !bn_to_ll(&last, &end)) {
+        if (write_integer_range(&output, start, increment, end, separator, separator_length) ||
+            tool_output_buffer_flush(&output)) goto write_error;
+        return 0;
+    }
     current = first;
     while (should_continue(&current, &last, &step)) {
         Bignum next;

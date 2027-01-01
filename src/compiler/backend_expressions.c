@@ -2291,11 +2291,15 @@ static int expr_try_parse_rotr32_identifier(ExprParser *parser) {
     return 1;
 }
 
-static int expr_parse_constant_additive(ExprParser *parser, long long *value_out);
+static int expr_parse_constant_additive(ExprParser *parser, IrInteger *value_out);
 
-static int expr_parse_constant_primary(ExprParser *parser, long long *value_out) {
-    if (parser->current.kind == EXPR_TOKEN_NUMBER || parser->current.kind == EXPR_TOKEN_CHAR) {
-        *value_out = parser->current.number_value;
+static int expr_parse_constant_primary(ExprParser *parser, IrInteger *value_out) {
+    if ((parser->current.kind == EXPR_TOKEN_NUMBER && !parser->current.number_is_floating) ||
+        parser->current.kind == EXPR_TOKEN_CHAR) {
+        IrScalar scalar = parser->operand->scalar;
+        value_out->value = parser->current.number_value;
+        value_out->type = scalar == IR_U64 ? IR_ULONG : scalar == IR_I64 ? IR_LONG :
+                          scalar == IR_U32 ? IR_UINT : IR_INT;
         expr_next(parser);
         return 0;
     }
@@ -2313,7 +2317,7 @@ static int expr_parse_constant_primary(ExprParser *parser, long long *value_out)
     return -1;
 }
 
-static int expr_parse_constant_unary(ExprParser *parser, long long *value_out) {
+static int expr_parse_constant_unary(ExprParser *parser, IrInteger *value_out) {
     if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "+")) {
         expr_next(parser);
         return expr_parse_constant_unary(parser, value_out);
@@ -2323,13 +2327,13 @@ static int expr_parse_constant_unary(ExprParser *parser, long long *value_out) {
         if (expr_parse_constant_unary(parser, value_out) != 0) {
             return -1;
         }
-        *value_out = (long long)(0ULL - (unsigned long long)*value_out);
-        return 0;
+        IrInteger zero = {0, IR_INT};
+        return ir_apply_binary_op("-", zero, *value_out, value_out);
     }
     return expr_parse_constant_primary(parser, value_out);
 }
 
-static int expr_parse_constant_multiplicative(ExprParser *parser, long long *value_out) {
+static int expr_parse_constant_multiplicative(ExprParser *parser, IrInteger *value_out) {
     if (expr_parse_constant_unary(parser, value_out) != 0) {
         return -1;
     }
@@ -2337,47 +2341,30 @@ static int expr_parse_constant_multiplicative(ExprParser *parser, long long *val
            (names_equal(parser->current.text, "*") || names_equal(parser->current.text, "/") ||
             names_equal(parser->current.text, "%"))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
 
         rt_copy_string(op, sizeof(op), parser->current.text);
         expr_next(parser);
-        if (expr_parse_constant_unary(parser, &rhs) != 0) {
+        if (expr_parse_constant_unary(parser, &rhs) || ir_apply_binary_op(op, *value_out, rhs, value_out)) {
             return -1;
-        }
-        if (names_equal(op, "*")) {
-            *value_out = (long long)((unsigned long long)*value_out * (unsigned long long)rhs);
-        } else {
-            if (rhs == 0 || (rhs == -1 && *value_out == (-9223372036854775807LL - 1))) {
-                return -1;
-            }
-            if (names_equal(op, "/")) {
-                *value_out /= rhs;
-            } else {
-                *value_out %= rhs;
-            }
         }
     }
     return 0;
 }
 
-static int expr_parse_constant_additive(ExprParser *parser, long long *value_out) {
+static int expr_parse_constant_additive(ExprParser *parser, IrInteger *value_out) {
     if (expr_parse_constant_multiplicative(parser, value_out) != 0) {
         return -1;
     }
     while (parser->current.kind == EXPR_TOKEN_PUNCT &&
            (names_equal(parser->current.text, "+") || names_equal(parser->current.text, "-"))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
 
         rt_copy_string(op, sizeof(op), parser->current.text);
         expr_next(parser);
-        if (expr_parse_constant_multiplicative(parser, &rhs) != 0) {
+        if (expr_parse_constant_multiplicative(parser, &rhs) || ir_apply_binary_op(op, *value_out, rhs, value_out)) {
             return -1;
-        }
-        if (names_equal(op, "+")) {
-            *value_out = (long long)((unsigned long long)*value_out + (unsigned long long)rhs);
-        } else {
-            *value_out = (long long)((unsigned long long)*value_out - (unsigned long long)rhs);
         }
     }
     return 0;
@@ -2529,7 +2516,7 @@ static int expr_parse_multiplicative(ExprParser *parser) {
         int unsigned_32bit_result;
         int use_double;
         int rhs_unsigned;
-        long long immediate;
+        IrInteger immediate;
 
         rt_copy_string(op, sizeof(op), parser->current.text);
         expr_next(parser);
@@ -2556,7 +2543,7 @@ static int expr_parse_multiplicative(ExprParser *parser) {
                                         !text_contains(lhs_type, "[") &&
                                         !text_contains(rhs_type, "[");
                 *parser = const_parser;
-                if (emit_multiply_immediate(parser->state, immediate, unsigned_32bit_result) != 0) {
+                if (emit_multiply_immediate(parser->state, immediate.value, unsigned_32bit_result) != 0) {
                     return -1;
                 }
                 rt_copy_string(lhs_type, sizeof(lhs_type), unsigned_32bit_result ? "unsigned int" : (use_unsigned ? "unsigned long" : "int"));
@@ -2607,7 +2594,7 @@ static int expr_parse_additive(ExprParser *parser) {
         int unsigned_32bit_result;
         int use_double;
         int rhs_unsigned;
-        long long immediate;
+        IrInteger immediate;
 
         rt_copy_string(op, sizeof(op), parser->current.text);
         expr_next(parser);
@@ -2635,9 +2622,9 @@ static int expr_parse_additive(ExprParser *parser) {
                                     !text_contains(rhs_type, "[");
             *parser = const_parser;
             if (names_equal(op, "-")) {
-                immediate = (long long)(0ULL - (unsigned long long)immediate);
+                immediate.value = (long long)(0ULL - (unsigned long long)immediate.value);
             }
-            if (emit_add_immediate(parser->state, immediate, unsigned_32bit_result) != 0) {
+            if (emit_add_immediate(parser->state, immediate.value, unsigned_32bit_result) != 0) {
                 return -1;
             }
             rt_copy_string(lhs_type, sizeof(lhs_type), unsigned_32bit_result ? "unsigned int" : (use_unsigned ? "unsigned long" : "int"));
@@ -2717,7 +2704,7 @@ static int expr_parse_shift(ExprParser *parser) {
            (names_equal(parser->current.text, "<<") || names_equal(parser->current.text, ">>"))) {
         char op[4];
         ExprParser const_parser;
-        long long shift_amount = 0;
+        IrInteger shift_amount;
         int unsigned_32bit_result;
 
         rt_copy_string(op, sizeof(op), parser->current.text);
@@ -2731,9 +2718,9 @@ static int expr_parse_shift(ExprParser *parser) {
                                 !text_contains(lhs_type, "[");
         const_parser = *parser;
         if ((lhs_unsigned || names_equal(op, "<<")) && expr_parse_constant_additive(&const_parser, &shift_amount) == 0 &&
-            shift_amount >= 0 && shift_amount < 64) {
+            shift_amount.value >= 0 && shift_amount.value < 64) {
             *parser = const_parser;
-            if (emit_shift_immediate(parser->state, op, shift_amount) != 0) {
+            if (emit_shift_immediate(parser->state, op, shift_amount.value) != 0) {
                 return -1;
             }
             if (unsigned_32bit_result &&
@@ -2777,7 +2764,7 @@ static int expr_parse_relational(ExprParser *parser) {
         char rhs_type[128];
         ExprParser rhs_snapshot;
         ExprParser const_parser;
-        long long immediate;
+        IrInteger immediate;
         int use_unsigned;
         int use_double;
         int rhs_unsigned;
@@ -2794,7 +2781,7 @@ static int expr_parse_relational(ExprParser *parser) {
         use_unsigned = common == IR_UINT || common == IR_ULONG;
         if (!use_double && common != IR_UINT && expr_parse_constant_additive(&const_parser, &immediate) == 0) {
             int compared;
-            compared = emit_compare_immediate(parser->state, op, immediate, use_unsigned);
+            compared = emit_compare_immediate(parser->state, op, immediate.value, use_unsigned);
             if (compared < 0) {
                 return -1;
             }
@@ -2862,13 +2849,13 @@ static int expr_parse_bitand(ExprParser *parser) {
     }
     while (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "&")) {
         ExprParser const_parser;
-        long long immediate;
+        IrInteger immediate;
 
         expr_next(parser);
         const_parser = *parser;
         if (expr_parse_constant_unary(&const_parser, &immediate) == 0) {
             *parser = const_parser;
-            if (emit_bitand_immediate(parser->state, immediate) != 0) {
+            if (emit_bitand_immediate(parser->state, immediate.value) != 0) {
                 return -1;
             }
             continue;
