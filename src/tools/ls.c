@@ -2,7 +2,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define LS_ENTRY_CAPACITY 1024
 #define LS_PATH_CAPACITY 1024
 #define LS_MODE_TYPE_MASK 0170000U
 #define LS_MODE_FIFO 0010000U
@@ -56,42 +55,32 @@ static void print_usage(const char *program_name) {
     tool_write_usage(program_name, "[-aA] [-d] [-h] [-i] [-l] [-R] [-s] [-t] [-S] [-r] [-1] [-F] [-p] [-n] [-G] [-q] [--full-time] [--time-style=STYLE] [--color[=WHEN]] [path ...]");
 }
 
-static int compare_entries(const PlatformDirEntry *left, const PlatformDirEntry *right, const LsOptions *options) {
-    if (options->sort_mode == LS_SORT_TIME) {
-        if (left->mtime > right->mtime) {
-            return -1;
-        }
-        if (left->mtime < right->mtime) {
-            return 1;
-        }
-    } else if (options->sort_mode == LS_SORT_SIZE) {
-        if (left->size > right->size) {
-            return -1;
-        }
-        if (left->size < right->size) {
-            return 1;
-        }
-    }
-
+static int compare_entry_names(const void *a, const void *b) {
+    const PlatformDirEntry *left = a, *right = b;
     return rt_strcmp(left->name, right->name);
 }
 
-static int should_swap_entries(const PlatformDirEntry *left, const PlatformDirEntry *right, const LsOptions *options) {
-    int cmp = compare_entries(left, right, options);
-    return options->reverse_order ? (cmp < 0) : (cmp > 0);
+static int compare_entry_times(const void *a, const void *b) {
+    const PlatformDirEntry *left = a, *right = b;
+    if (left->mtime != right->mtime) return left->mtime > right->mtime ? -1 : 1;
+    return compare_entry_names(a, b);
+}
+
+static int compare_entry_sizes(const void *a, const void *b) {
+    const PlatformDirEntry *left = a, *right = b;
+    if (left->size != right->size) return left->size > right->size ? -1 : 1;
+    return compare_entry_names(a, b);
 }
 
 static void sort_entries(PlatformDirEntry *entries, size_t count, const LsOptions *options) {
-    size_t i;
-    size_t j;
-
-    for (i = 0; i < count; ++i) {
-        for (j = i + 1; j < count; ++j) {
-            if (should_swap_entries(&entries[i], &entries[j], options)) {
-                PlatformDirEntry tmp = entries[i];
-                entries[i] = entries[j];
-                entries[j] = tmp;
-            }
+    rt_sort(entries, count, sizeof(*entries),
+            options->sort_mode == LS_SORT_TIME ? compare_entry_times :
+            options->sort_mode == LS_SORT_SIZE ? compare_entry_sizes : compare_entry_names);
+    if (options->reverse_order) {
+        for (size_t i = 0; i < count / 2; ++i) {
+            PlatformDirEntry tmp = entries[i];
+            entries[i] = entries[count - 1 - i];
+            entries[count - 1 - i] = tmp;
         }
     }
 }
@@ -152,10 +141,7 @@ static void write_name_text(const char *text, int replace_nonprintable) {
 }
 
 static unsigned long long ls_entry_blocks(const PlatformDirEntry *entry) {
-    if (entry->size == 0ULL) {
-        return 0ULL;
-    }
-    return (entry->size + 1023ULL) / 1024ULL;
+    return (entry->blocks_512 + 1ULL) / 2ULL;
 }
 
 static void build_layout(PlatformDirEntry *entries, size_t count, const LsOptions *options, LsLayout *layout) {
@@ -459,7 +445,7 @@ failed:
 }
 
 static int list_path(const char *path, const LsOptions *options, int print_header) {
-    PlatformDirEntry entries[LS_ENTRY_CAPACITY];
+    PlatformDirEntry *entries;
     size_t count = 0;
     int is_directory = 0;
     int exit_code = 0;
@@ -474,15 +460,26 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
         return list_names(path, options, print_header);
     }
 
-    if (platform_collect_entries(path, options->show_all || options->almost_all, entries, LS_ENTRY_CAPACITY, &count, &is_directory) != 0) {
-        rt_write_cstr(2, "ls: cannot access ");
-        rt_write_line(2, path);
-        return 1;
+    for (size_t capacity = 128U;; capacity *= 2U) {
+        entries = rt_malloc_array(capacity, sizeof(*entries));
+        if (!entries) {
+            tool_write_error("ls", "out of memory listing ", path);
+            return 1;
+        }
+        int rc = platform_collect_entries(path, options->show_all || options->almost_all,
+                                          entries, capacity, &count, &is_directory);
+        if (!rc) break;
+        rt_free(entries);
+        if (rc != PLATFORM_ENTRIES_FULL || capacity > (size_t)-1 / 2U) {
+            tool_write_error("ls", "cannot access ", path);
+            return 1;
+        }
     }
 
     if (!is_directory) {
         print_entries(entries, count, options, path, 0);
         platform_free_entries(entries, count);
+        rt_free(entries);
         return 0;
     }
 
@@ -497,10 +494,10 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
         unsigned long long total_blocks = 0ULL;
         size_t i;
         for (i = 0; i < count; ++i) {
-            total_blocks += ls_entry_blocks(&entries[i]);
+            total_blocks += entries[i].blocks_512;
         }
         rt_write_cstr(1, "total ");
-        rt_write_uint(1, total_blocks);
+        rt_write_uint(1, (total_blocks + 1ULL) / 2ULL);
         rt_write_char(1, '\n');
     }
 
@@ -529,6 +526,7 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
     }
 
     platform_free_entries(entries, count);
+    rt_free(entries);
     return exit_code;
 }
 

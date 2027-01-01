@@ -22,7 +22,7 @@ instead of file metadata.
 - File-system metadata with `-f`: type, block size, total/free/available blocks
 - Follow symlinks with `-L`
 - Custom format string with `-c` (or `--format`/`--printf`)
-- Format specifiers for file mode: `%n` (name), `%s` (size), `%b` (blocks),
+- Format specifiers for file mode: `%n` (name), `%s` (size), `%b` (allocated 512-byte blocks),
   `%B` (block size), `%f` (hex mode), `%F` (type string), `%i` (inode),
   `%h` (links), `%u`/`%g` (uid/gid), `%U`/`%G` (user/group names),
   `%a` (octal perms), `%A` (permission string), `%x`/`%y`/`%z` (timestamps),

@@ -19,6 +19,26 @@ tail -c 8 "$WORK_DIR/crc.gz" > "$WORK_DIR/trailer"
 printf '\370\117\141\143\001\000\001\000' > "$WORK_DIR/trailer.expected"
 assert_files_equal "$WORK_DIR/trailer.expected" "$WORK_DIR/trailer" "gzip emitted an incorrect IEEE CRC-32 or size across blocks"
 
+awk 'BEGIN { for (i=0;i<10000;i++) printf "%08d\tkey-%04d\tcommon text in each record\n", i, i%100 }' > "$WORK_DIR/table"
+"$TEST_BIN_DIR/gzip" -c < "$WORK_DIR/table" > "$WORK_DIR/table.gz"
+[ "$(wc -c < "$WORK_DIR/table.gz")" -lt 150000 ] || fail "gzip did not compress repeated records"
+"$TEST_BIN_DIR/gzip" -dc "$WORK_DIR/table.gz" > "$WORK_DIR/table.out"
+assert_files_equal "$WORK_DIR/table" "$WORK_DIR/table.out" "gzip -dc did not decode multiple DEFLATE blocks"
+cat "$WORK_DIR/sample.txt.gz" "$WORK_DIR/table.gz" | "$TEST_BIN_DIR/gunzip" -c > "$WORK_DIR/members"
+cat "$WORK_DIR/sample.txt" "$WORK_DIR/table" > "$WORK_DIR/members.expected"
+assert_files_equal "$WORK_DIR/members.expected" "$WORK_DIR/members" "gunzip lost a concatenated gzip member"
+if command -v gzip >/dev/null 2>&1; then
+    gzip -c "$WORK_DIR/table" > "$WORK_DIR/host.gz"
+    "$TEST_BIN_DIR/gunzip" -c "$WORK_DIR/host.gz" > "$WORK_DIR/host.out"
+    assert_files_equal "$WORK_DIR/table" "$WORK_DIR/host.out" "gunzip rejected a host gzip stream"
+    gzip -dc "$WORK_DIR/table.gz" > "$WORK_DIR/table.out"
+    assert_files_equal "$WORK_DIR/table" "$WORK_DIR/table.out" "host gzip could not read newos gzip output"
+fi
+cp "$WORK_DIR/sample.txt.gz" "$WORK_DIR/bad.gz"
+printf '\377' | dd of="$WORK_DIR/bad.gz" bs=1 seek=$(($(wc -c < "$WORK_DIR/bad.gz") - 1)) conv=notrunc 2>/dev/null
+if "$TEST_BIN_DIR/gunzip" "$WORK_DIR/bad.gz" 2> "$WORK_DIR/bad.err"; then fail "gunzip accepted a bad trailer"; fi
+[ -f "$WORK_DIR/bad.gz" ] && [ ! -e "$WORK_DIR/bad" ] || fail "gunzip did not preserve the input on failure"
+
 cp "$WORK_DIR/sample.txt" "$WORK_DIR/bzip-input.txt"
 assert_command_succeeds "${TEST_BIN_DIR}/bzip2" "$WORK_DIR/bzip-input.txt"
 [ -f "$WORK_DIR/bzip-input.txt.bz2" ] || fail "bzip2 did not create a .bz2 file"

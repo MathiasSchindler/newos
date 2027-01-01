@@ -17,6 +17,13 @@ while [ "$i" -lt 2030 ]; do
 done > "$WORK_DIR/wide.expected"
 "$TEST_BIN_DIR/ls" -1 "$WORK_DIR/wide" > "$WORK_DIR/wide.out"
 assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/wide.out" "ls lost or misordered names beyond 1024 entries"
+"$TEST_BIN_DIR/ls" -ln "$WORK_DIR/wide" > "$WORK_DIR/metadata"
+awk 'NR>1 {print $NF}' "$WORK_DIR/metadata" > "$WORK_DIR/names"
+assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/names" "ls -ln truncated a wide directory"
+mkdir "$WORK_DIR/wide/nested"
+: > "$WORK_DIR/wide/nested/child"
+"$TEST_BIN_DIR/ls" -R "$WORK_DIR/wide" > "$WORK_DIR/recursive"
+assert_file_contains "$WORK_DIR/recursive" '^child$' "ls -R skipped children in a wide directory"
 
 mkdir -p "$WORK_DIR/sortdir" "$WORK_DIR/tree/subdir"
 printf '1\n' > "$WORK_DIR/sortdir/small"

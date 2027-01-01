@@ -28,11 +28,9 @@ tac reads one or more files (or standard input) and writes their contents with t
 
 ## LIMITATIONS
 
-- the entire file content must fit within the internal buffer; very large files may fail
+- each input must fit in memory; there is no fixed record count or file size limit
 - no `-r` (treat separator as a regex) as in GNU tac
-- separator handling is byte-oriented and does not understand multibyte
-  delimiters or locale collation
-- no streaming reverse mode is implemented for inputs larger than memory
+- custom separators are literal byte sequences, not locale-aware patterns
 
 ## EXAMPLES
 

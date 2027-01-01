@@ -7,17 +7,19 @@ du - estimate file space usage
 ## SYNOPSIS
 
 ```
-du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [-s] [path ...]
+du [-a] [-b] [--apparent-size] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [-s] [path ...]
 ```
 
 ## DESCRIPTION
 
 `du` reports the disk space used by each PATH (default: `.`). By default
-it reports total sizes in bytes for each directory in the tree.
+it reports allocated space in bytes for each directory in the tree. On
+Linux this uses the filesystem's 512-byte block counts, so a sparse file
+can occupy less space than its apparent length.
 
 ## CURRENT CAPABILITIES
 
-- Report apparent sizes for all files with `-a`
+- Report individual files as well as directories with `-a`
 - Use bytes (`-b`), kibibytes (`-k`), or human-readable sizes (`-h`)
 - Arbitrary block size with `-B SIZE`
 - Limit recursion depth with `-d N`
@@ -29,6 +31,7 @@ it reports total sizes in bytes for each directory in the tree.
 
 - `-a`, `--all` — report sizes for all files, not just directories
 - `-b`, `--bytes` — use 1-byte blocks (show apparent size)
+- `--apparent-size` — count file lengths instead of allocated blocks
 - `-c`, `--total` — append a grand total line
 - `-h`, `--human-readable` — print sizes in human-readable form (K, M, G)
 - `-k` — use 1024-byte blocks
@@ -44,7 +47,7 @@ it reports total sizes in bytes for each directory in the tree.
 - No `-x` (one file system only).
 - Hard-link accounting is simpler than GNU/BSD `du`; repeated links may not be
   de-duplicated in every traversal shape.
-- Apparent-size, inode-count, threshold, and time-filter modes are not
+- Inode-count, threshold, and time-filter modes are not
   implemented.
 - Block allocation and sparse-file reporting depend on what the platform
   backend exposes.

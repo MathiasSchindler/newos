@@ -7,6 +7,16 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 phase1_prepare_workdir "filesystem/du"
 note "phase1 filesystem du"
 
+if [ "$(uname -s)" = Linux ]; then
+    dd if=/dev/zero of="$WORK_DIR/sparse" bs=1024 count=1 seek=8191 2>/dev/null
+    blocks=$(stat -c %b "$WORK_DIR/sparse")
+    set -- $("$TEST_BIN_DIR/du" -sk "$WORK_DIR/sparse")
+    assert_text_equals "$1" "$(((blocks + 1) / 2))" "du -sk counted sparse holes"
+    set -- $("$TEST_BIN_DIR/du" -sb "$WORK_DIR/sparse")
+    assert_text_equals "$1" 8388608 "du -sb lost the apparent size"
+    assert_text_equals "$("$TEST_BIN_DIR/stat" -c %b "$WORK_DIR/sparse")" "$blocks" "stat did not return allocated blocks"
+fi
+
 mkdir -p "$WORK_DIR/tree/sub"
 printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' > "$WORK_DIR/tree/a.txt"
 printf 'abcdef' > "$WORK_DIR/tree/sub/b.txt"

@@ -33,6 +33,7 @@ typedef struct {
     int normalize;
     SortMode mode;
     int reverse;
+    int stable;
     int unique;
     int merge_mode;
     char separator;
@@ -382,6 +383,10 @@ static int compare_bytes(const char *left, size_t left_len, const char *right, s
     return (left_len > right_len) - (left_len < right_len);
 }
 
+static int numeric_tiebreak(const SortOptions *options) {
+    return options->mode == SORT_NUMERIC && !options->stable && !options->unique;
+}
+
 static int compare_lines(const SortLine *a, const SortLine *b, const SortOptions *options) {
     if (options->reverse) {
         const SortLine *tmp = a;
@@ -406,6 +411,7 @@ static int compare_lines(const SortLine *a, const SortLine *b, const SortOptions
         int result = compare_bytes(left->text + skip, left->length - skip, right->text + skip, right->length - skip);
         if (result) return left->rank < 0 ? -result : result;
     }
+    if (numeric_tiebreak(options)) return compare_bytes(a->text, a->length, b->text, b->length);
     return 0;
 }
 
@@ -679,6 +685,15 @@ static void sort_chunk(SortLine **order, SortLine **scratch, size_t count, const
     merge_order(order, scratch, middle, count, options);
 }
 
+static void sort_prefix_ties(SortLine **order, SortLine **scratch, size_t length, const SortOptions *options) {
+    for (size_t first = 0; first < length;) {
+        size_t end = first + 1U;
+        while (end < length && order[end]->prefix == order[first]->prefix) ++end;
+        if (end > first + 1U) sort_chunk(order + first, scratch, end - first, options);
+        first = end;
+    }
+}
+
 typedef struct {
     SortCollection *collection;
     size_t span;
@@ -753,12 +768,7 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
             }
         }
         radix_sort(order, scratch, length, varying, options->reverse);
-        for (size_t first = 0; first < length;) {
-            size_t end = first + 1U;
-            while (end < length && order[end]->prefix == order[first]->prefix) ++end;
-            if (end - first > 1U) sort_chunk(order + first, scratch, end - first, options);
-            first = end;
-        }
+        sort_prefix_ties(order, scratch, length, options);
         if (offset) {
             for (size_t i = 0; i < length; ++i) lines[i].prefix = original;
         }
@@ -774,6 +784,9 @@ static int prepare_chunk(const SortBatch *batch, size_t start, size_t length, Rt
                 }
             }
             radix_sort(order, order + collection->lines.count, length, varying, options->reverse);
+        }
+        if (numeric_tiebreak(options)) {
+            sort_prefix_ties(order, order + collection->lines.count, length, options);
         }
     } else {
         sort_chunk(order, order + collection->lines.count, length, options);
@@ -1124,6 +1137,7 @@ static int run_sort(int argc, char **argv, SortOptions *options) {
             if (!rt_strcmp(arg, "--dictionary-order")) options->dictionary_order = 1;
             else if (!rt_strcmp(arg, "--ignore-nonprinting")) options->ignore_nonprinting = 1;
             else if (!rt_strcmp(arg, "--normalize")) options->normalize = 1;
+            else if (!rt_strcmp(arg, "--stable")) options->stable = 1;
             else if (!rt_strcmp(arg, "--human-numeric-sort")) options->mode = SORT_HUMAN;
             else if (!rt_strcmp(arg, "--month-sort")) options->mode = SORT_MONTH;
             else if (!rt_strcmp(arg, "--version-sort")) options->mode = SORT_VERSION;
@@ -1144,7 +1158,7 @@ static int run_sort(int argc, char **argv, SortOptions *options) {
                 case 'm': options->merge_mode = 1; break;
                 case 'n': options->mode = SORT_NUMERIC; break;
                 case 'r': options->reverse = 1; break;
-                case 's': break; /* All comparisons are stable. */
+                case 's': options->stable = 1; break;
                 case 'u': options->unique = 1; break;
                 case 'V': options->mode = SORT_VERSION; break;
                 case 'k': case 't': case 'o': {

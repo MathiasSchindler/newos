@@ -17,6 +17,20 @@ assert_files_equal "$WORK_DIR/head.expected" "$WORK_DIR/head.out" "head -n retur
 printf 'beta\ngamma\n' > "$WORK_DIR/tail.expected"
 assert_files_equal "$WORK_DIR/tail.expected" "$WORK_DIR/tail.out" "tail -n returned the wrong trailing lines"
 
+awk 'BEGIN {for (i=0;i<12000;i++) printf "%07d\n",i}' > "$WORK_DIR/large"
+awk 'NR>2000' "$WORK_DIR/large" > "$WORK_DIR/last"
+"$TEST_BIN_DIR/tail" -n 10000 < "$WORK_DIR/large" > "$WORK_DIR/redirect"
+cat "$WORK_DIR/large" | "$TEST_BIN_DIR/tail" -n 10000 - > "$WORK_DIR/pipe"
+assert_files_equal "$WORK_DIR/last" "$WORK_DIR/redirect" "tail truncated redirected input at 64 KiB"
+assert_files_equal "$WORK_DIR/last" "$WORK_DIR/pipe" "tail truncated piped lines at 64 KiB"
+cat "$WORK_DIR/large" | "$TEST_BIN_DIR/tail" -c 80000 > "$WORK_DIR/pipe"
+assert_files_equal "$WORK_DIR/last" "$WORK_DIR/pipe" "tail truncated piped bytes at 64 KiB"
+printf '%090000d' 0 > "$WORK_DIR/partial"
+{ printf 'skip\n'; cat "$WORK_DIR/partial"; } | "$TEST_BIN_DIR/tail" -n 1 > "$WORK_DIR/pipe"
+assert_files_equal "$WORK_DIR/partial" "$WORK_DIR/pipe" "tail lost the start of a long unterminated line"
+{ read -r first; "$TEST_BIN_DIR/tail" -n 10; } < "$WORK_DIR/input.txt" > "$WORK_DIR/position"
+assert_files_equal "$WORK_DIR/tail.expected" "$WORK_DIR/position" "tail rewound past the original input position"
+
 printf 'abcdef12345' > "$WORK_DIR/bytes.txt"
 head_bytes=$("${TEST_BIN_DIR}/head" -c 5 "$WORK_DIR/bytes.txt" | tr -d '\r\n')
 assert_text_equals "$head_bytes" 'abcde' "head -c returned the wrong leading bytes"

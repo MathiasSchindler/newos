@@ -1019,6 +1019,7 @@ $(MACOS_BUILD_DIR)/.obj/src/shared/object_util.lto.o $(MACOS_BUILD_DIR)/.obj/src
 $(call macos_objects,$(SHELL_SOURCES)): src/tools/sh/shell_shared.h
 $(sort $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h src/shared/tool_test.h src/shared/tool_printf.h src/shared/tool_cmp.h src/shared/tool_cat.h
 $(sort $(BUILD_DIR)/cmp $(TARGET_BUILD_DIR)/cmp $(INCEPTION_BUILD_DIR)/cmp $(MACOS_BUILD_DIR)/.obj/src/tools/cmp.lto.o): src/shared/tool_cmp.h
+$(foreach dir,$(sort $(BUILD_DIR) $(TARGET_BUILD_DIR) $(INCEPTION_BUILD_DIR)),$(dir)/gzip $(dir)/gunzip) $(call macos_objects,src/tools/gzip.c src/tools/gunzip.c): src/shared/tool_gzip.h src/shared/compression/zlib.h
 $(sort $(BUILD_DIR)/cat $(TARGET_BUILD_DIR)/cat $(INCEPTION_BUILD_DIR)/cat $(MACOS_BUILD_DIR)/.obj/src/tools/cat.lto.o): src/shared/tool_cat.h
 $(sort $(BUILD_DIR)/printf $(TARGET_BUILD_DIR)/printf $(INCEPTION_BUILD_DIR)/printf $(MACOS_BUILD_DIR)/.obj/src/tools/printf.lto.o): src/shared/tool_printf.h
 $(sort $(BUILD_DIR)/echo $(TARGET_BUILD_DIR)/echo $(INCEPTION_BUILD_DIR)/echo $(MACOS_BUILD_DIR)/.obj/src/tools/echo.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h $(STRING_SCAN_HEADERS)

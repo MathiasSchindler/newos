@@ -168,7 +168,6 @@ static int print_file_format(const StatOptions *options, const char *path, const
     char octal_text[16];
     char mode_hex_text[16];
     char device_hex_text[32];
-    unsigned long long block_count = (entry->size + 511ULL) / 512ULL;
 
     platform_format_mode(entry->mode, mode_text);
     format_octal((unsigned long long)(entry->mode & 07777U), octal_text, sizeof(octal_text));
@@ -231,7 +230,7 @@ static int print_file_format(const StatOptions *options, const char *path, const
                 }
                 break;
             case 'b':
-                if (rt_write_uint(1, block_count) != 0) {
+                if (rt_write_uint(1, entry->blocks_512) != 0) {
                     return 1;
                 }
                 break;

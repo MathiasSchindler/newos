@@ -2,7 +2,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define TAIL_BUFFER_SIZE 65536
 #define TAIL_IO_BUFFER_SIZE 8192
 #define TAIL_MAX_FOLLOW_FILES 32
 
@@ -136,86 +135,76 @@ static int parse_options(int argc, char **argv, TailOptions *options, int *arg_i
     return 0;
 }
 
-static int capture_tail_stream(int fd, char *storage, size_t storage_size, size_t *used_out) {
-    char chunk[TAIL_IO_BUFFER_SIZE];
-    size_t used = 0;
-    long bytes_read;
+typedef struct TailBlock {
+    struct TailBlock *next;
+    size_t used, units;
+    char data[TAIL_IO_BUFFER_SIZE];
+} TailBlock;
 
-    while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        size_t n = (size_t)bytes_read;
-        size_t copy_bytes = n;
+static int print_pipe_tail(int fd, const TailOptions *options) {
+    TailBlock *first = 0, *last = 0;
+    unsigned long long units = 0;
+    int lines = options->mode == TAIL_MODE_LINES;
+    int status = -1;
 
-        if (n > sizeof(chunk)) {
-            return -1;
+    for (;;) {
+        char chunk[TAIL_IO_BUFFER_SIZE];
+        long n = platform_read(fd, chunk, sizeof(chunk));
+        if (n < 0) goto done;
+        if (!n) break;
+        if (!options->count) continue;
+        if (!last || (size_t)n > sizeof(last->data) - last->used) {
+            TailBlock *block = rt_malloc(sizeof(*block));
+            if (!block) goto done;
+            block->next = 0;
+            block->used = block->units = 0;
+            if (last) last->next = block;
+            else first = block;
+            last = block;
         }
-
-        if (copy_bytes > storage_size) {
-            copy_bytes = storage_size;
+        memcpy(last->data + last->used, chunk, (size_t)n);
+        last->used += (size_t)n;
+        size_t added = (size_t)n;
+        if (lines) {
+            added = 0;
+            for (long i = 0; i < n; ++i) added += chunk[i] == '\n';
         }
-
-        if (copy_bytes < n) {
-            memcpy(storage, chunk + (n - copy_bytes), copy_bytes);
-            used = copy_bytes;
+        units += added;
+        last->units += added;
+        /* Keep the block containing the start of a line spanning two reads. */
+        while (units - first->units > options->count) {
+            TailBlock *old = first;
+            units -= old->units;
+            first = old->next;
+            rt_free(old);
+        }
+    }
+    if (lines && last && last->data[last->used - 1] != '\n') ++units;
+    unsigned long long skip = units > options->count ? units - options->count : 0;
+    for (TailBlock *block = first; block; block = block->next) {
+        size_t start = 0;
+        if (skip && skip > block->units) {
+            skip -= block->units;
             continue;
         }
-
-        if (used + n > storage_size) {
-            size_t drop = used + n - storage_size;
-            memmove(storage, storage + drop, used - drop);
-            used -= drop;
-        }
-
-        memcpy(storage + used, chunk, n);
-        used += n;
-    }
-
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    *used_out = used;
-    return 0;
-}
-
-static int print_tail_lines(const char *storage, size_t used, unsigned long long line_limit) {
-    size_t start = 0;
-    size_t i = used;
-    unsigned long long lines_seen = 0;
-
-    if (line_limit == 0 || used == 0) {
-        return 0;
-    }
-
-    if (i > 0 && storage[i - 1] == '\n') {
-        i -= 1;
-    }
-
-    while (i > 0) {
-        if (storage[i - 1] == '\n') {
-            lines_seen += 1ULL;
-            if (lines_seen >= line_limit) {
-                start = i;
-                break;
+        if (lines) {
+            while (skip) {
+                if (block->data[start++] == '\n') --skip;
             }
+        } else {
+            start = (size_t)skip;
+            skip = 0;
         }
-        i -= 1;
+        if (rt_write_all(1, block->data + start, block->used - start)) goto done;
     }
-
-    return rt_write_all(1, storage + start, used - start);
-}
-
-static int print_tail_bytes(const char *storage, size_t used, unsigned long long byte_limit) {
-    size_t start = 0;
-
-    if (byte_limit == 0 || used == 0) {
-        return 0;
+    status = 0;
+done:
+    while (first) {
+        TailBlock *next = first->next;
+        rt_free(first);
+        first = next;
     }
-
-    if ((unsigned long long)used > byte_limit) {
-        start = used - (size_t)byte_limit;
-    }
-
-    return rt_write_all(1, storage + start, used - start);
+    return status;
 }
 
 static int stream_to_stdout(int fd, unsigned long long *offset_out) {
@@ -237,9 +226,7 @@ static int stream_to_stdout(int fd, unsigned long long *offset_out) {
     return bytes_read < 0 ? -1 : 0;
 }
 
-static int print_seekable_tail_bytes(int fd, unsigned long long byte_limit, unsigned long long *offset_out) {
-    long long end = platform_seek(fd, 0, PLATFORM_SEEK_END);
-    long long start = 0;
+static int print_seekable_tail_bytes(int fd, long long start, long long end, unsigned long long byte_limit, unsigned long long *offset_out) {
     unsigned long long offset;
 
     if (end < 0) {
@@ -253,7 +240,7 @@ static int print_seekable_tail_bytes(int fd, unsigned long long byte_limit, unsi
         return 0;
     }
 
-    if ((unsigned long long)end > byte_limit) {
+    if ((unsigned long long)(end - start) > byte_limit) {
         start = end - (long long)byte_limit;
     }
 
@@ -272,12 +259,11 @@ static int print_seekable_tail_bytes(int fd, unsigned long long byte_limit, unsi
     return 0;
 }
 
-static int print_seekable_tail_lines(int fd, unsigned long long line_limit, unsigned long long *offset_out) {
+static int print_seekable_tail_lines(int fd, long long begin, long long end, unsigned long long line_limit, unsigned long long *offset_out) {
     char buffer[TAIL_IO_BUFFER_SIZE];
-    long long end = platform_seek(fd, 0, PLATFORM_SEEK_END);
     long long scan_end = end;
     long long pos;
-    long long start = 0;
+    long long start = begin;
     unsigned long long lines_seen = 0ULL;
     unsigned long long offset;
 
@@ -300,8 +286,9 @@ static int print_seekable_tail_lines(int fd, unsigned long long line_limit, unsi
     }
 
     pos = scan_end;
-    while (pos > 0LL) {
-        size_t chunk_size = (size_t)(pos > (long long)sizeof(buffer) ? (long long)sizeof(buffer) : pos);
+    while (pos > begin) {
+        size_t chunk_size = (size_t)(pos - begin);
+        if (chunk_size > sizeof(buffer)) chunk_size = sizeof(buffer);
         long bytes_read;
         size_t i;
 
@@ -311,7 +298,7 @@ static int print_seekable_tail_lines(int fd, unsigned long long line_limit, unsi
         }
 
         bytes_read = platform_read(fd, buffer, chunk_size);
-        if (bytes_read < 0) {
+        if (bytes_read != (long)chunk_size) {
             return -1;
         }
 
@@ -365,11 +352,21 @@ static int print_from_start_bytes_seekable(int fd, unsigned long long start_byte
     return 0;
 }
 
-static int print_stream_result(const char *storage, size_t used, const TailOptions *options) {
-    if (options->mode == TAIL_MODE_BYTES) {
-        return print_tail_bytes(storage, used, options->count);
+static int print_last(int fd, const TailOptions *options, unsigned long long *offset) {
+    long long begin = platform_seek(fd, 0, PLATFORM_SEEK_CUR);
+    long long end = begin < 0 ? -1 : platform_seek(fd, 0, PLATFORM_SEEK_END);
+    if (end <= 0) {
+        /* Some virtual files report zero length but still supply data. */
+        if (end == 0 && begin > 0 && platform_seek(fd, begin, PLATFORM_SEEK_SET) < 0) return -1;
+        return print_pipe_tail(fd, options);
     }
-    return print_tail_lines(storage, used, options->count);
+    if (end <= begin) {
+        if (offset) *offset = (unsigned long long)end;
+        return 0;
+    }
+    return options->mode == TAIL_MODE_BYTES
+        ? print_seekable_tail_bytes(fd, begin, end, options->count, offset)
+        : print_seekable_tail_lines(fd, begin, end, options->count, offset);
 }
 
 static void print_header_line(const char *path, int separate) {
@@ -495,17 +492,9 @@ int main(int argc, char **argv) {
                        : 1;
         }
 
-        {
-            char storage[TAIL_BUFFER_SIZE];
-            size_t used;
-
-            if (capture_tail_stream(0, storage, sizeof(storage), &used) != 0) {
-                rt_write_line(2, "tail: read error");
-                return 1;
-            }
-
-            return print_stream_result(storage, used, &options) == 0 ? 0 : 1;
-        }
+        if (!print_last(0, &options, 0)) return 0;
+        rt_write_line(2, "tail: cannot read or write tail");
+        return 1;
     }
 
     if (options.follow) {
@@ -567,26 +556,9 @@ int main(int argc, char **argv) {
                         tool_write_error("tail", "read error on ", argv[i]);
                         exit_code = 1;
                     }
-                } else {
-                    int result = (options.mode == TAIL_MODE_BYTES
-                                      ? print_seekable_tail_bytes(state.fd, options.count, &state.offset)
-                                      : print_seekable_tail_lines(state.fd, options.count, &state.offset));
-
-                    if (result != 0) {
-                        char storage[TAIL_BUFFER_SIZE];
-                        size_t used;
-
-                        if (capture_tail_stream(state.fd, storage, sizeof(storage), &used) != 0 ||
-                            print_stream_result(storage, used, &options) != 0) {
-                            tool_write_error("tail", "read error on ", argv[i]);
-                            exit_code = 1;
-                        } else {
-                            long long end = platform_seek(state.fd, 0, PLATFORM_SEEK_END);
-                            if (end >= 0) {
-                                state.offset = (unsigned long long)end;
-                            }
-                        }
-                    }
+                } else if (print_last(state.fd, &options, &state.offset)) {
+                    tool_write_error("tail", "I/O error on ", argv[i]);
+                    exit_code = 1;
                 }
             }
 
@@ -652,19 +624,9 @@ int main(int argc, char **argv) {
                 tool_write_error("tail", "read error on ", argv[i]);
                 exit_code = 1;
             }
-        } else {
-            int result = (options.mode == TAIL_MODE_BYTES ? print_seekable_tail_bytes(fd, options.count, 0)
-                                                          : print_seekable_tail_lines(fd, options.count, 0));
-            if (result != 0) {
-                char storage[TAIL_BUFFER_SIZE];
-                size_t used;
-
-                if (capture_tail_stream(fd, storage, sizeof(storage), &used) != 0 ||
-                    print_stream_result(storage, used, &options) != 0) {
-                    tool_write_error("tail", "read error on ", argv[i]);
-                    exit_code = 1;
-                }
-            }
+        } else if (print_last(fd, &options, 0)) {
+            tool_write_error("tail", "I/O error on ", argv[i]);
+            exit_code = 1;
         }
 
         tool_close_input(fd, should_close);

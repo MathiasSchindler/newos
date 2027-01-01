@@ -665,6 +665,7 @@ static void fill_entry_from_stat(const char *display_name, const struct stat *st
     entry->uid = (unsigned int)stat_info->st_uid;
     entry->gid = (unsigned int)stat_info->st_gid;
     entry->size = (unsigned long long)stat_info->st_size;
+    entry->blocks_512 = (unsigned long long)stat_info->st_blocks;
     entry->inode = (unsigned long long)stat_info->st_ino;
     entry->nlink = (unsigned long)stat_info->st_nlink;
     entry->atime = (long long)stat_info->st_atime;
@@ -1528,7 +1529,7 @@ int platform_collect_entries(
         }
         if (count >= entry_capacity) {
             closedir(directory);
-            return -1;
+            return PLATFORM_ENTRIES_FULL;
         }
         if (join_path_local(path, entry->d_name, full_path, sizeof(full_path)) != 0) {
             closedir(directory);

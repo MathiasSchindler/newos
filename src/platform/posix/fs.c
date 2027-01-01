@@ -100,6 +100,7 @@ static void fill_entry_from_stat(const char *display_name, const struct stat *st
     entry->uid = (unsigned int)st->st_uid;
     entry->gid = (unsigned int)st->st_gid;
     entry->size = (unsigned long long)st->st_size;
+    entry->blocks_512 = (unsigned long long)st->st_blocks;
     entry->inode = (unsigned long long)st->st_ino;
     entry->nlink = (unsigned long)st->st_nlink;
     entry->atime = (long long)st->st_atime;
@@ -127,6 +128,7 @@ static void fill_entry_from_stat_quick(const char *display_name, const struct st
     entry->uid = (unsigned int)st->st_uid;
     entry->gid = (unsigned int)st->st_gid;
     entry->size = (unsigned long long)st->st_size;
+    entry->blocks_512 = (unsigned long long)st->st_blocks;
     entry->inode = (unsigned long long)st->st_ino;
     entry->nlink = (unsigned long)st->st_nlink;
     entry->atime = (long long)st->st_atime;
@@ -795,7 +797,7 @@ int platform_collect_entries(
             if (count >= entry_capacity) {
                 closedir(dir);
                 errno = ENOSPC;
-                return -1;
+                return PLATFORM_ENTRIES_FULL;
             }
 
             if (posix_join_path(path, de->d_name, full_path, sizeof(full_path)) != 0) {

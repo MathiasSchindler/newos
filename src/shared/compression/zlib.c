@@ -53,23 +53,10 @@ static unsigned int compression_adler32(const unsigned char *data, size_t length
     return (s2 << 16U) | s1;
 }
 
-typedef struct {
-    const unsigned char *data;
-    size_t size;
-    size_t byte_offset;
-    unsigned long long bit_buffer;
-    unsigned int bit_count;
-    CompressionStreamRead read_input;
-    void *input_context;
-    unsigned char stream_buffer[4096];
-    size_t input_remaining;
-    size_t bytes_read;
-} ZlibBitReader;
+typedef CompressionDeflateReader ZlibBitReader;
 
 typedef struct {
     unsigned char window[32768];
-    unsigned char buffer[4096];
-    size_t buffered;
     size_t limit;
     CompressionStreamWrite write_output;
     void *output_context;
@@ -103,9 +90,10 @@ static int zlib_next_byte(ZlibBitReader *reader, unsigned char *byte_out) {
     if (reader->byte_offset == reader->size && reader->read_input != 0) {
         size_t count = reader->input_remaining;
         int received;
-        if (count == 0U) return -1;
+        if (count == 0U || reader->eof) return -1;
         if (count > sizeof(reader->stream_buffer)) count = sizeof(reader->stream_buffer);
         received = reader->read_input(reader->input_context, reader->stream_buffer, count);
+        if (received == 0) reader->eof = 1;
         if (received <= 0 || (size_t)received > count) return -1;
         reader->data = reader->stream_buffer;
         reader->size = (size_t)received;
@@ -523,22 +511,30 @@ static int zlib_stream_byte(ZlibStreamOutput *stream, size_t *output_offset_io, 
     size_t offset = *output_offset_io;
     if (offset >= stream->limit) return -1;
     stream->window[offset & 32767U] = value;
-    stream->buffer[stream->buffered++] = value;
     *output_offset_io = offset + 1U;
-    if (stream->buffered == sizeof(stream->buffer)) {
-        if (stream->write_output(stream->output_context, stream->buffer, stream->buffered) != 0) return -1;
-        stream->buffered = 0U;
-    }
+    if (!((offset + 1U) & 32767U))
+        return stream->write_output(stream->output_context, stream->window, sizeof(stream->window));
     return 0;
 }
 
 static int zlib_stream_copy(ZlibStreamOutput *stream, size_t *output_offset_io, unsigned int distance, unsigned int length) {
-    unsigned int i;
-    if (distance == 0U || distance > 32768U || distance > *output_offset_io) return -1;
-    for (i = 0U; i < length; ++i) {
-        unsigned char value = stream->window[(*output_offset_io - distance) & 32767U];
-        if (zlib_stream_byte(stream, output_offset_io, value) != 0) return -1;
+    size_t offset = *output_offset_io;
+    if (!distance || distance > sizeof(stream->window) || distance > offset ||
+        length > stream->limit - offset) return -1;
+    while (length) {
+        size_t dest = offset & 32767U;
+        size_t src = (offset - distance) & 32767U;
+        size_t n = sizeof(stream->window) - dest;
+        if (n > sizeof(stream->window) - src) n = sizeof(stream->window) - src;
+        if (n > length) n = length;
+        /* Forward copying allows a match to extend its own history. */
+        for (size_t i = 0; i < n; ++i) stream->window[dest + i] = stream->window[src + i];
+        offset += n;
+        length -= (unsigned int)n;
+        if (dest + n == sizeof(stream->window) &&
+            stream->write_output(stream->output_context, stream->window, sizeof(stream->window))) return -1;
     }
+    *output_offset_io = offset;
     return 0;
 }
 
@@ -844,41 +840,57 @@ int compression_deflate_inflate_raw(const unsigned char *input, size_t input_siz
     return 0;
 }
 
-int compression_deflate_inflate_raw_stream(CompressionStreamRead read_input, void *input_context,
-                                           CompressionStreamWrite write_output, void *output_context,
-                                           size_t input_size, size_t output_limit, size_t *output_size_out) {
-    ZlibBitReader reader;
+void compression_deflate_reader_init(CompressionDeflateReader *reader, CompressionStreamRead read_input, void *context) {
+    zlib_bit_reader_init(reader, 0, 0);
+    reader->read_input = read_input;
+    reader->input_context = context;
+    reader->input_remaining = (size_t)-1;
+}
+
+int compression_deflate_read_byte(CompressionDeflateReader *reader) {
+    unsigned int byte;
+    if (zlib_read_bits(reader, 8, &byte)) return reader->eof ? -1 : -2;
+    return (int)byte;
+}
+
+int compression_deflate_inflate_member(CompressionDeflateReader *reader, CompressionStreamWrite write_output,
+                                      void *output_context, size_t output_limit, size_t *output_size_out) {
     ZlibStreamOutput stream;
     size_t output_offset = 0U;
     int final_block = 0;
-    if (read_input == 0 || write_output == 0 || output_size_out == 0) return -1;
-    zlib_bit_reader_init(&reader, 0, 0U);
-    reader.read_input = read_input;
-    reader.input_context = input_context;
-    reader.input_remaining = input_size;
-    rt_memset(&stream, 0, sizeof(stream));
+    if (!reader || !reader->read_input || !write_output || !output_size_out) return -1;
     stream.limit = output_limit;
     stream.write_output = write_output;
     stream.output_context = output_context;
     while (!final_block) {
         unsigned int value, block_type;
-        if (zlib_read_bits(&reader, 1U, &value) != 0) return -1;
+        if (zlib_read_bits(reader, 1U, &value) != 0) return -1;
         final_block = value != 0U;
-        if (zlib_read_bits(&reader, 2U, &block_type) != 0) return -1;
+        if (zlib_read_bits(reader, 2U, &block_type) != 0) return -1;
         if (block_type == 0U) {
-            if (zlib_inflate_stored(&reader, 0, 0U, &output_offset, &stream) != 0) return -1;
+            if (zlib_inflate_stored(reader, 0, 0U, &output_offset, &stream) != 0) return -1;
         } else if (block_type == 1U) {
-            if (zlib_inflate_fixed(&reader, 0, 0U, &output_offset, &stream) != 0) return -1;
+            if (zlib_inflate_fixed(reader, 0, 0U, &output_offset, &stream) != 0) return -1;
         } else if (block_type == 2U) {
-            if (zlib_inflate_dynamic(&reader, 0, 0U, &output_offset, &stream) != 0) return -1;
+            if (zlib_inflate_dynamic(reader, 0, 0U, &output_offset, &stream) != 0) return -1;
         } else return -1;
     }
-    if (reader.bytes_read * 8U < reader.bit_count ||
-        ((reader.bytes_read * 8U - reader.bit_count + 7U) / 8U) != input_size) return -1;
-    if (stream.buffered != 0U &&
-        stream.write_output(stream.output_context, stream.buffer, stream.buffered) != 0) return -1;
+    /* Keep whole prefetched bytes for the trailer and following members. */
+    zlib_align_byte(reader);
+    size_t pending = output_offset & 32767U;
+    if (pending && write_output(output_context, stream.window, pending)) return -1;
     *output_size_out = output_offset;
     return 0;
+}
+
+int compression_deflate_inflate_raw_stream(CompressionStreamRead read_input, void *input_context,
+                                           CompressionStreamWrite write_output, void *output_context,
+                                           size_t input_size, size_t output_limit, size_t *output_size_out) {
+    CompressionDeflateReader reader;
+    compression_deflate_reader_init(&reader, read_input, input_context);
+    reader.input_remaining = input_size;
+    if (compression_deflate_inflate_member(&reader, write_output, output_context, output_limit, output_size_out)) return -1;
+    return reader.bytes_read == input_size && !reader.bit_count ? 0 : -1;
 }
 
 size_t compression_zlib_store_bound(size_t input_size) {
@@ -1009,10 +1021,8 @@ static unsigned int zlib_lz77_hash(const unsigned char *input) {
 }
 
 static void zlib_lz77_table_init(ZlibLz77Table *table) {
-    unsigned int index;
-
-    for (index = 0U; index < ZLIB_LZ77_HASH_SIZE; ++index) table->head[index] = ZLIB_LZ77_EMPTY;
-    for (index = 0U; index < ZLIB_LZ77_WINDOW_SIZE; ++index) table->previous[index] = ZLIB_LZ77_EMPTY;
+    /* A chain link is only read after insertion initializes that slot. */
+    rt_memset(table->head, 0xff, sizeof(table->head));
 }
 
 static void zlib_lz77_insert(const unsigned char *input, size_t input_size, ZlibLz77Table *table, size_t offset) {
@@ -1042,6 +1052,10 @@ static ZlibMatch zlib_lz77_find_match(const unsigned char *input, size_t input_s
             if ((size_t)candidate >= input_offset) break;
             if (input_offset - (size_t)candidate > ZLIB_LZ77_WINDOW_SIZE) break;
             next_candidate = table->previous[candidate & (ZLIB_LZ77_WINDOW_SIZE - 1U)];
+            if (input[candidate + match.length] != input[input_offset + match.length]) {
+                candidate = next_candidate;
+                continue;
+            }
             while (length < max_length && input[(size_t)candidate + (size_t)length] == input[input_offset + (size_t)length]) length += 1U;
             if (length > match.length && length >= 3U) {
                 match.length = length;
@@ -1069,7 +1083,7 @@ static int zlib_tokenize_lz77(const unsigned char *input, size_t input_size, Zli
         ZlibMatch match = zlib_lz77_find_match(input, input_size, table, input_offset, max_slots);
 
         zlib_lz77_insert(input, input_size, table, input_offset);
-        if (lazy && match.length >= 3U && input_offset + 1U < input_size) {
+        if (lazy && match.length >= 3U && match.length < 258U && input_offset + match.length < input_size) {
             ZlibMatch next_match = zlib_lz77_find_match(input, input_size, table, input_offset + 1U, max_slots);
             if (next_match.length > match.length) match.length = 0U;
         }
@@ -1103,7 +1117,27 @@ static int zlib_emit_fixed_tokens(ZlibBitWriter *writer, const ZlibToken *tokens
             if (zlib_write_fixed_match(writer, tokens[i].value, tokens[i].distance) != 0) return -1;
         }
     }
-    return zlib_write_fixed_symbol(writer, 256U) != 0 || zlib_flush_bits(writer) != 0 ? -1 : 0;
+    return zlib_write_fixed_symbol(writer, 256U);
+}
+
+static int zlib_write_lengths(ZlibBitWriter *writer, const unsigned char *lengths, size_t count,
+                              const unsigned short *codes, const unsigned char *widths) {
+    for (size_t i = 0; i < count;) {
+        if (!lengths[i]) {
+            size_t run = 1;
+            while (run < 138 && i + run < count && !lengths[i + run]) ++run;
+            if (run >= 3) {
+                unsigned int symbol = run < 11 ? 17U : 18U;
+                unsigned int extra = (unsigned int)run - (run < 11 ? 3U : 11U);
+                if (zlib_write_code(writer, codes, widths, symbol) ||
+                    zlib_write_bits(writer, extra, run < 11 ? 3U : 7U)) return -1;
+                i += run;
+                continue;
+            }
+        }
+        if (zlib_write_code(writer, codes, widths, lengths[i++])) return -1;
+    }
+    return 0;
 }
 
 static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *tokens, size_t token_count, int final_block) {
@@ -1140,8 +1174,9 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
     if (zlib_build_code_lengths(dist_freq, 30U, 15U, dist_lengths) != 0) return -1;
     zlib_build_codes(lit_lengths, 286U, lit_codes);
     zlib_build_codes(dist_lengths, 30U, dist_codes);
-    rt_memset(code_lengths, 0, sizeof(code_lengths));
-    for (i = 0U; i <= 15U; ++i) code_lengths[i] = 4U;
+    /* Complete tree for lengths 0..15 and zero-run symbols 17 and 18. */
+    for (i = 0U; i < 19U; ++i) code_lengths[i] = i < 14U ? 4U : 5U;
+    code_lengths[16] = 0;
     zlib_build_codes(code_lengths, ZLIB_MAX_CODE_LENGTH_SYMBOLS, code_codes);
 
     if (zlib_write_bits(writer, final_block ? 1U : 0U, 1U) != 0 || zlib_write_bits(writer, 2U, 2U) != 0) return -1;
@@ -1151,12 +1186,8 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
         unsigned int length = code_lengths[symbol];
         if (zlib_write_bits(writer, length, 3U) != 0) return -1;
     }
-    for (i = 0U; i < 286U; ++i) {
-        if (zlib_write_code(writer, code_codes, code_lengths, lit_lengths[i]) != 0) return -1;
-    }
-    for (i = 0U; i < 30U; ++i) {
-        if (zlib_write_code(writer, code_codes, code_lengths, dist_lengths[i]) != 0) return -1;
-    }
+    if (zlib_write_lengths(writer, lit_lengths, 286, code_codes, code_lengths) ||
+        zlib_write_lengths(writer, dist_lengths, 30, code_codes, code_lengths)) return -1;
     for (i = 0U; i < token_count; ++i) {
         if (tokens[i].distance == 0U) {
             if (zlib_write_code(writer, lit_codes, lit_lengths, tokens[i].value) != 0) return -1;
@@ -1170,7 +1201,7 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
             if (extra_bits != 0U && zlib_write_bits(writer, extra_value, extra_bits) != 0) return -1;
         }
     }
-    return zlib_write_code(writer, lit_codes, lit_lengths, 256U) != 0 || zlib_flush_bits(writer) != 0 ? -1 : 0;
+    return zlib_write_code(writer, lit_codes, lit_lengths, 256U);
 }
 
 static int zlib_emit_level_block(ZlibBitWriter *writer, const unsigned char *input, size_t input_size, int level, int final_block) {
@@ -1187,15 +1218,47 @@ static int zlib_emit_level_block(ZlibBitWriter *writer, const unsigned char *inp
     if (tokens == 0) return -1;
     if (zlib_tokenize_lz77(input, input_size, tokens, token_capacity, &token_count, level) != 0) goto cleanup;
     use_dynamic = level >= 6 && input_size >= 2048U;
-    if (use_dynamic) {
-        result = zlib_emit_dynamic_tokens(writer, tokens, token_count, final_block);
-    } else {
+    if (use_dynamic) result = zlib_emit_dynamic_tokens(writer, tokens, token_count, final_block);
+    if (!use_dynamic || result != 0) {
+        /* A frequency tree can exceed DEFLATE's 15-bit code length limit. */
+        zlib_bit_writer_init(writer, writer->data, writer->capacity);
         result = zlib_emit_fixed_tokens(writer, tokens, token_count, final_block);
     }
+    if (!result && final_block) result = zlib_flush_bits(writer);
+    /* The fixed representation can exceed the space reserved for a stored block. */
+    if (result && writer->byte_offset == writer->capacity) result = 1;
 
 cleanup:
     rt_free(tokens);
     return result;
+}
+
+int compression_deflate_encode_block(const unsigned char *input, size_t input_size, unsigned char *output,
+                                    size_t capacity, size_t *size_out, int level, int final_block) {
+    ZlibBitWriter writer;
+    if (!input || !output || !size_out || input_size > 65535U || capacity < input_size + 5U) return -1;
+    zlib_bit_writer_init(&writer, output, capacity);
+    int result = zlib_emit_level_block(&writer, input, input_size, level, final_block);
+    if (result < 0) return -1;
+    if (!result && (final_block || writer.byte_offset < input_size)) {
+        /* An empty stored block aligns the next chunk without padding a Huffman block. */
+        if (!final_block && writer.bit_count) {
+            if (zlib_write_bits(&writer, 0, 3) || zlib_flush_bits(&writer) ||
+                zlib_write_bits(&writer, 0, 16) || zlib_write_bits(&writer, 65535U, 16)) return -1;
+        }
+        if (writer.byte_offset < input_size + 5U) {
+            *size_out = writer.byte_offset;
+            return 0;
+        }
+    }
+    output[0] = final_block ? 1U : 0U;
+    output[1] = (unsigned char)input_size;
+    output[2] = (unsigned char)(input_size >> 8);
+    output[3] = (unsigned char)~output[1];
+    output[4] = (unsigned char)~output[2];
+    memcpy(output + 5, input, input_size);
+    *size_out = input_size + 5;
+    return 0;
 }
 
 size_t compression_zlib_deflate_bound(size_t input_size) {

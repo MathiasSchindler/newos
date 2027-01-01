@@ -7,6 +7,7 @@
 typedef struct {
     int summarize;
     int human_readable;
+    int apparent_size;
     int all_entries;
     int grand_total;
     int follow_symlinks;
@@ -100,19 +101,18 @@ static unsigned long long du_path(const char *path, const DuOptions *options, un
         return 0ULL;
     }
 
+    total = options->apparent_size ? current.size : current.blocks_512 * 512ULL;
     if (!current.is_dir) {
         *ok_out = 1;
         if ((depth == 0ULL || options->all_entries) && within_depth(options, depth)) {
-            print_total(current.size, path, options);
+            print_total(total, path, options);
         }
-        return current.size;
+        return total;
     }
 
     if (tool_read_directory(scan_path, 1, &entries, &count)) {
         return 0ULL;
     }
-
-    total = current.size;
 
     for (i = 0; i < count; ++i) {
         char child_path[DU_PATH_CAPACITY];
@@ -196,7 +196,13 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (rt_strcmp(arg, "--bytes") == 0) {
+                options.apparent_size = 1;
                 options.block_size = 1ULL;
+                argi += 1;
+                continue;
+            }
+            if (rt_strcmp(arg, "--apparent-size") == 0) {
+                options.apparent_size = 1;
                 argi += 1;
                 continue;
             }
@@ -280,6 +286,7 @@ int main(int argc, char **argv) {
                 options.grand_total = 1;
                 flag += 1;
             } else if (*flag == 'b') {
+                options.apparent_size = 1;
                 options.block_size = 1ULL;
                 flag += 1;
             } else if (*flag == 'k') {

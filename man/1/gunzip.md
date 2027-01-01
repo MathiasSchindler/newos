@@ -18,7 +18,8 @@ decoding the stream.
 ## CURRENT CAPABILITIES
 
 - read `.gz` files
-- verify gzip header, CRC, and stored size
+- decode stored, fixed-Huffman and dynamic-Huffman DEFLATE blocks
+- read concatenated gzip members, checking each header, CRC and stored size
 - write to standard output with `-c`
 - keep the compressed input with `-k`
 - replace existing output when forced with `-f`
@@ -35,8 +36,7 @@ decoding the stream.
 - only gzip-formatted streams are accepted
 - no archive listing or test-only modes are implemented
 - unsupported or malformed deflate blocks are rejected explicitly rather than guessed around
-- concatenated gzip members, name/timestamp restoration controls, recursive
-  operation, and force/keep policy combinations are narrower than GNU gzip
+- name/timestamp restoration controls and recursive operation are not implemented
 - `zcat`/`gzcat` compatibility entry points are not provided yet
 
 ## EXAMPLES

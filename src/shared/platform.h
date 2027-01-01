@@ -86,6 +86,7 @@ typedef struct {
     unsigned int uid;
     unsigned int gid;
     unsigned long long size;
+    unsigned long long blocks_512;
     unsigned long long inode;
     unsigned long nlink;
     long long atime;
@@ -675,6 +676,8 @@ int platform_trace_route(
     size_t *hop_count_out
 );
 
+/* Either directory collector can return PLATFORM_ENTRIES_FULL for a retry. */
+#define PLATFORM_ENTRIES_FULL (-2)
 int platform_collect_entries(
     const char *path,
     int include_hidden,
@@ -683,8 +686,6 @@ int platform_collect_entries(
     size_t *count_out,
     int *path_is_directory
 );
-/* Caller may retry with a larger array on this result. */
-#define PLATFORM_ENTRIES_FULL (-2)
 int platform_collect_light_entries(
     const char *path,
     int include_hidden,

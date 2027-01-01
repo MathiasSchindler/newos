@@ -21,6 +21,14 @@ top
 EOF
 assert_files_equal "$WORK_DIR/tac.expected" "$WORK_DIR/tac.out" "tac did not reverse the line order"
 
+awk 'BEGIN {for(i=0;i<65536;i++) printf "record-%010d\n",i}' > "$WORK_DIR/large"
+awk 'BEGIN {for(i=65535;i>=0;i--) printf "record-%010d\n",i}' > "$WORK_DIR/reversed"
+cat "$WORK_DIR/large" | "$TEST_BIN_DIR/tac" > "$WORK_DIR/large.out"
+assert_files_equal "$WORK_DIR/reversed" "$WORK_DIR/large.out" "tac lost records beyond its old record or byte limit"
+printf 'a\n\nb' | "$TEST_BIN_DIR/tac" > "$WORK_DIR/partial"
+printf 'b\na\n' > "$WORK_DIR/partial.expected"
+assert_files_equal "$WORK_DIR/partial.expected" "$WORK_DIR/partial" "tac moved the final missing newline"
+
 printf 'stressed\n' > "$WORK_DIR/rev.txt"
 "${TEST_BIN_DIR}/rev" "$WORK_DIR/rev.txt" > "$WORK_DIR/rev.out"
 assert_line_equals "$WORK_DIR/rev.out" 'desserts' "rev did not reverse the characters in the line"

@@ -31,7 +31,7 @@ file, and memory-friendlier merge operation for already sorted inputs.
 - reverse output or keep only unique lines with `-r` and `-u`
 - ignore leading blanks with `-b`, ASCII case with `-f`, non-dictionary
   characters with `-d`, and non-printing bytes with `-i`
-- preserve stable ordering for equal keys
+- preserve input order for equal keys with `-s`
 - compare canonically equivalent Latin-1 and Hangul text with `--normalize`
 - use blank-separated fields, or a custom field separator and key range
 - merge already sorted input sets with `-m` using streaming input
@@ -54,7 +54,7 @@ file, and memory-friendlier merge operation for already sorted inputs.
 | `-m` | Merge sorted inputs into sorted output. |
 | `-n` | Compare according to numeric value. |
 | `-r` | Reverse the sort order. |
-| `-s` | Request stable ordering for equal keys. |
+| `-s`, `--stable` | Preserve input order for equal keys. |
 | `-u` | Keep the first input line for each distinct comparison key. |
 | `-V` | Compare embedded digit runs as version numbers. |
 | `-o FILE` | Write the sorted result to FILE instead of standard output. |
@@ -87,9 +87,12 @@ Version comparisons compare digit runs by numeric value, so
 by their first three letters after leading blanks. Unrecognized months sort
 before January.
 
-Equal keys retain input order, including with `-r`. The same comparison
-applies to `-m`, `-c`, and `-C`. With `-u`, checks also reject equal adjacent
-keys. A final line without a newline is included and terminated on output.
+When all numeric keys compare equal, `-n` compares the full original lines
+bytewise as a last resort. `-r` reverses that comparison as well. `-s` and
+`-u` disable the last resort. Other modes retain input order for equal keys.
+The same comparison applies to `-m`, `-c`, and `-C`. With `-u`, checks also
+reject equal adjacent keys. A final line without a newline is included and
+terminated on output.
 
 ## EXIT STATUS
 

@@ -1422,6 +1422,7 @@ int platform_get_path_info(const char *path, PlatformDirEntry *entry_out) {
         if (handle != 0 && handle != WIN_INVALID_HANDLE_VALUE) {
             if (GetFileSizeEx(handle, &file_size) != 0 && file_size >= 0) {
                 entry_out->size = (unsigned long long)file_size;
+                entry_out->blocks_512 = (entry_out->size + 511ULL) / 512ULL;
             }
             (void)CloseHandle(handle);
         }

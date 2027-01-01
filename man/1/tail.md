@@ -14,6 +14,11 @@ tail [-n [+|-]COUNT | -c [+|-]COUNT] [-fFqv] [file ...]
 
 The tail tool prints the end of files by line count or byte count and can optionally follow files as they grow.
 
+For seekable input, `tail` scans backwards without going before the initial
+file position. For pipes it retains blocks covering the requested suffix,
+including a final unterminated line. Memory use depends on the size of that
+suffix rather than a fixed byte limit.
+
 ## CURRENT CAPABILITIES
 
 - print the last 10 lines by default
