@@ -229,7 +229,7 @@ static int logical_mask(uint64_t mask, unsigned int width, unsigned int *fields)
 }
 
 static int memory_op(ArmObject *obj, const char *op, unsigned int rt, unsigned int rn,
-                     int wide, char *offset) {
+                     int wide, char *offset, const char *shift, const char *amount) {
     unsigned int scale = wide ? 3 : 2;
     unsigned int opcode;
     if (eq(op, "ldr")) opcode = wide ? 0xf9400000U : 0xb9400000U;
@@ -248,6 +248,14 @@ static int memory_op(ArmObject *obj, const char *op, unsigned int rt, unsigned i
         return word(obj->a, opcode | ((unsigned int)imm & 511) << 12 | rn << 5 | rt);
     } else return -1;
     uint64_t imm = 0;
+    int index = reg(offset);
+    if (index >= 0) {
+        if (*offset != 'x' || index == 31) return -1;
+        if (*shift && (!eq(shift, "lsl") || number(amount, &imm) || imm != scale)) return -1;
+        /* Register offset, UXTX, optional scaling by the access size. */
+        opcode = (opcode & ~0x01000000U) | 0x00206800U | (*shift ? 0x1000U : 0);
+        return word(obj->a, opcode | (unsigned int)index << 16 | rn << 5 | rt);
+    }
     if (*offset && *offset != '#') {
         static const unsigned int kinds[] = {ARM_BYTE, ARM_HALF, ARM_WORD, ARM_DOUBLE};
         if (relocation(obj, offset, kinds[scale], MACH_PAGEOFF)) return -1;
@@ -301,6 +309,11 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     }
     if (rn < 0) return -1;
     unsigned int n = (unsigned int)rn, dn = d | n << 5;
+    if (eq(op, "cinc")) {
+        int cond = condition(v[3]);
+        if (cond < 0) return -1;
+        return word(a, sf | 0x1a800400U | n << 16 | (unsigned int)(cond ^ 1) << 12 | dn);
+    }
     if (eq(op, "mov")) return word(a, sf | ((eq(v[1], "sp") || eq(v[2], "sp")) ?
                                           0x11000000U | dn : 0x2a0003e0U | n << 16 | d));
     if (eq(op, "cmp")) return word(a, sf | 0x6b00001fU | d << 5 | n << 16);
@@ -334,8 +347,8 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         if (exclusive && store) return rm < 0 ? -1 : word(a, code | d << 16 | (unsigned int)rm << 5 | n);
         return word(a, code | (store ? 0x1f0000U : 0x5f0000U) | dn);
     }
-    if (op[0] == 'l' && op[1] == 'd') return memory_op(obj, op, d, n, wide, v[3]);
-    if (op[0] == 's' && op[1] == 't') return memory_op(obj, op, d, n, wide, v[3]);
+    if ((op[0] == 'l' && op[1] == 'd') || (op[0] == 's' && op[1] == 't'))
+        return memory_op(obj, op, d, n, wide, v[3], v[4], v[5]);
     if (rm < 0) {
         if (v[3][0] != '#') {
             if (!eq(op, "add") || !*v[3] || relocation(obj, v[3], ARM_PAGEOFF, MACH_PAGEOFF)) return -1;
@@ -363,6 +376,10 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     unsigned int regs = dn | (unsigned int)rm << 16;
     if (eq(op, "add") || eq(op, "sub")) {
         unsigned int ext = (eq(v[1], "sp") || eq(v[2], "sp")) ? 0x206000U : 0;
+        if (count > 4) {
+            if (ext || !eq(v[4], "lsl") || number(v[5], &imm) || imm >= (wide ? 64U : 32U)) return -1;
+            regs |= (unsigned int)imm << 10;
+        }
         return word(a, sf | (op[0] == 's' ? 0x4b000000U : 0x0b000000U) | ext | regs);
     }
     if (eq(op, "madd") || eq(op, "msub")) {

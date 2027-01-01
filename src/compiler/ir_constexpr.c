@@ -286,6 +286,12 @@ static long long convert(unsigned long long bits, IrIntegerType type) {
     return (long long)bits;
 }
 
+IrInteger ir_integer_cast(IrInteger value, IrIntegerType type) {
+    value.type = type;
+    value.value = convert((unsigned long long)value.value, type);
+    return value;
+}
+
 int ir_apply_binary_op(const char *op, IrInteger left, IrInteger right, IrInteger *out) {
     int shift = ir_text_equals(op, "<<") || ir_text_equals(op, ">>");
     IrIntegerType type = shift ? left.type : common_type(left.type, right.type);

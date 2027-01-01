@@ -60,6 +60,7 @@ void ir_const_next(IrConstParser *parser);
 int ir_lookup_value(const IrOptimizerState *state, const char *name, IrInteger *value_out);
 int ir_apply_binary_op(const char *op, IrInteger lhs, IrInteger rhs, IrInteger *value_out);
 IrInteger ir_select_integer(long long condition, IrInteger yes, IrInteger no);
+IrInteger ir_integer_cast(IrInteger value, IrIntegerType type);
 int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out);
 int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out);
 

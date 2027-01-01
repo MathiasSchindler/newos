@@ -1121,6 +1121,8 @@ int emit_load_name_into_register(BackendState *state, const char *name, const ch
     }
 
     if (local_index >= 0) {
+        if (backend_is_aarch64(state) && state->locals[local_index].cached_register >= 0)
+            return arm_copy_scalar(state, dst_reg, arm_cached_reg(state, state->locals[local_index].cached_register), 0);
         if (state->locals[local_index].indirect_object &&
             state->locals[local_index].cached_register >= 0) {
             const char *src_reg = backend_x86_cached_register_name(state->locals[local_index].cached_register);
@@ -1246,6 +1248,8 @@ int emit_load_name(BackendState *state, const char *name) {
     long long builtin_value = 0;
 
     if (local_index >= 0) {
+        if (backend_is_aarch64(state) && state->locals[local_index].cached_register >= 0)
+            return arm_copy_scalar(state, "x0", arm_cached_reg(state, state->locals[local_index].cached_register), 0);
         if (state->locals[local_index].indirect_object &&
             state->locals[local_index].cached_register >= 0) {
             const char *src_reg = backend_x86_cached_register_name(state->locals[local_index].cached_register);
@@ -1364,6 +1368,11 @@ int emit_store_name(BackendState *state, const char *name) {
 
     if (local_index >= 0) {
         if (state->locals[local_index].cached_register >= 0) {
+            if (backend_is_aarch64(state)) {
+                const BackendLocal *local = &state->locals[local_index];
+                return arm_copy_scalar(state, arm_cached_reg(state, local->cached_register), "x0",
+                                       local->pointer_depth ? 0 : type_access_size(local->type_text, 1));
+            }
             const char *dst_reg = backend_x86_cached_register_name(state->locals[local_index].cached_register);
             return dst_reg != 0 ? emit_move_value_register(state, dst_reg) : -1;
         }

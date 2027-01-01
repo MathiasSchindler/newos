@@ -21,6 +21,10 @@ Run `make test-phase1 PHASE1_FILTER='tools/compiler/frontend tools/compiler/code
 after a freestanding build for driver, object and native linkage coverage.
 The codegen group also compiles with an empty assembler search path and
 compares manifest output against a fresh invocation to detect stale state.
+The AArch64 checks cover stack-free integer loops and scaled loads. On
+macOS arm64 the native suite links `ncc` and system-compiled objects in
+both directions to exercise mixed binary64/integer calls, stack arguments,
+small structures and indirect results.
 
 For compiler throughput, measure `ncc --time` with `-fsyntax-only`, `-S`
 and `-c` separately. Use `--dump-ir -o FILE` for optimizer scaling; a

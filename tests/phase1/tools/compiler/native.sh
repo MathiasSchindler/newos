@@ -162,6 +162,64 @@ EOF
 
 compile_and_check_native "$WORK_DIR/double_call_abi.c" "$WORK_DIR/double_call_abi_bin" "0" "compiler did not preserve mixed SysV binary64 parameters and return values"
 
+if [ "$RUN_TARGET" = "macos-aarch64" ]; then
+    cat > "$WORK_DIR/arm_abi_impl.c" <<'EOF'
+typedef struct {long a,b;} Pair;
+typedef struct {long a,b,c;} Triple;
+Pair adjust(Pair p, long delta) {
+    p.a += delta;
+    p.b -= delta;
+    return p;
+}
+Triple triple(long n) {
+    Triple t = {n, n+1, n+2};
+    return t;
+}
+long split(int a,int b,int c,int d,int e,int f,int g,Pair p) {
+    return g+p.a+p.b;
+}
+double affine(double value, int scale, double offset) {
+    return value * (double)scale + offset;
+}
+long overflow(int a,int b,int c,int d,int e,int f,int g,int h,int i,int j,long k) {
+    return a+b+c+d+e+f+g+h+i+j+k;
+}
+double ninth(double a,double b,double c,double d,double e,double f,double g,double h,double i) {
+    return a+h+i;
+}
+EOF
+    cat > "$WORK_DIR/arm_abi_main.c" <<'EOF'
+typedef struct {long a,b;} Pair;
+typedef struct {long a,b,c;} Triple;
+extern Pair adjust(Pair p, long delta);
+extern Triple triple(long n);
+extern long split(int a,int b,int c,int d,int e,int f,int g,Pair p);
+extern double affine(double value, int scale, double offset);
+extern long overflow(int a,int b,int c,int d,int e,int f,int g,int h,int i,int j,long k);
+extern double ninth(double a,double b,double c,double d,double e,double f,double g,double h,double i);
+int main(void) {
+    if (affine(1.25,2,0.5) != 3.0) return 1;
+    if (overflow(1,2,3,4,5,6,7,8,9,10,4294967296L) != 4294967351L) return 2;
+    if (ninth(1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0) != 18.0) return 3;
+    Pair p = {31, 11};
+    Pair r = adjust(p, 7L);
+    if (r.a != 38 || r.b != 4 || p.a != 31 || p.b != 11) return 4;
+    Triple t = triple(17L);
+    if (t.a != 17 || t.b != 18 || t.c != 19) return 5;
+    if (split(1,2,3,4,5,6,7,p) != 49) return 6;
+    return 0;
+}
+EOF
+    for side in impl main; do
+        "$TEST_BIN_DIR/ncc" -c "$WORK_DIR/arm_abi_$side.c" -o "$WORK_DIR/arm_ncc_$side.o"
+        cc -O2 -c "$WORK_DIR/arm_abi_$side.c" -o "$WORK_DIR/arm_host_$side.o"
+    done
+    cc "$WORK_DIR/arm_ncc_main.o" "$WORK_DIR/arm_host_impl.o" -o "$WORK_DIR/arm_caller"
+    cc "$WORK_DIR/arm_host_main.o" "$WORK_DIR/arm_ncc_impl.o" -o "$WORK_DIR/arm_callee"
+    assert_command_succeeds "$WORK_DIR/arm_caller"
+    assert_command_succeeds "$WORK_DIR/arm_callee"
+fi
+
 if [ "$RUN_TARGET" = "linux-x86_64" ]; then
     cat > "$WORK_DIR/double_abi_external_caller.c" <<'EOF'
 extern double abi_affine(double value, int scale, double offset);
@@ -1540,7 +1598,8 @@ if [ -n "$RUN_TARGET" ]; then
     fi
     assert_text_equals "$actual_status" "0" "compiler -flto multi-file flow did not produce a runnable executable"
 
-    assert_command_succeeds "${TEST_BIN_DIR}/ncc" --target "$RUN_TARGET" -flto "$WORK_DIR/lto_static_main.c" "$WORK_DIR/lto_static_a.c" "$WORK_DIR/lto_static_b.c" -o "$WORK_DIR/lto_static_renamed_bin"
+    # Keep the helpers out of line so that nm can check the renamed symbols.
+    assert_command_succeeds "${TEST_BIN_DIR}/ncc" --target "$RUN_TARGET" -flto -fno-inline "$WORK_DIR/lto_static_main.c" "$WORK_DIR/lto_static_a.c" "$WORK_DIR/lto_static_b.c" -o "$WORK_DIR/lto_static_renamed_bin"
     if "$WORK_DIR/lto_static_renamed_bin"; then
         actual_status=0
     else

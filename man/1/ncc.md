@@ -54,9 +54,10 @@ other `-O` spellings are accepted for build compatibility; they do not
 select a different pipeline. To diagnose a suspected miscompilation, disable
 an individual pass and compare `--dump-ir` or the executable's result.
 
-- `-fno-inline` — disable IR call inlining
-- `-fno-constant-propagation` — stop tracking local constant values; literal
-  folding and other simplifications remain active
+- `-fno-inline` — disable IR call inlining and pruning of unused static helpers
+- `-fno-constant-propagation` — stop tracking local constant values and
+  removing their dead stores; literal folding and other simplifications
+  remain active
 - `-fsyntax-only` — check the frontend without optimizing or generating code
   when no IR or code output is requested
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output
@@ -87,6 +88,9 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - bit-fields are limited to named `unsigned int` fields. `__int128` lowering
   covers selected integer operations and register arguments, not a complete
   wide-integer ABI or general division
+- AArch64 external calls support fixed integer and binary64 arguments and
+  selected integer structures. Do not assume general interoperability for
+  variadic calls, implicit argument conversions or floating-point aggregates
 - final executable linking usually delegates to the host toolchain, but Linux
   x86-64 `-nostdlib -static` builds can use the in-tree native ELF linker
 - target-specific linker-option compatibility is intentionally small; for

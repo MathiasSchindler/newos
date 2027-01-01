@@ -326,10 +326,24 @@ fi
 
 "${TEST_BIN_DIR}/ncc" -S --target macos-aarch64 "$WORK_DIR/flow.c" -o "$WORK_DIR/flow_macos.s"
 assert_file_contains "$WORK_DIR/flow_macos.s" 'b\.ge \.L[a-zA-Z0-9_]*_else[0-9][0-9]*' "compiler macOS AArch64 backend should branch directly on relational conditions"
-if ! grep -q 'add x0, x0, x2' "$WORK_DIR/flow_macos.s" &&
-   ! grep -q 'add x0, x1, x2' "$WORK_DIR/flow_macos.s"; then
-    fail "compiler macOS AArch64 backend missing arithmetic lowering"
-fi
+assert_file_contains "$WORK_DIR/flow_macos.s" 'add w[0-9]*, w[0-9]*, #1' "compiler should update the cached int at its native width"
+
+cat > "$WORK_DIR/scalar_loop.c" <<'EOF'
+unsigned count(const unsigned *words, unsigned n) {
+    unsigned sum=0;
+    for (unsigned i=0; i<n; ++i)
+        if (words[i]>37U) ++sum;
+    return sum;
+}
+EOF
+for target in macos-aarch64 linux-aarch64; do
+    "$TEST_BIN_DIR/ncc" --target "$target" -S "$WORK_DIR/scalar_loop.c" -o "$WORK_DIR/scalar_loop.s"
+    assert_file_contains "$WORK_DIR/scalar_loop.s" 'ldr w[0-9]*, \[x[0-9]*, x[0-9]*, lsl #2\]' "missing scaled word load"
+    assert_file_contains "$WORK_DIR/scalar_loop.s" 'cinc w' "expected branchless conditional increment"
+    if grep -q 'sp,' "$WORK_DIR/scalar_loop.s" || [ "$(grep -c '^[[:space:]]*ret$' "$WORK_DIR/scalar_loop.s")" != 1 ]; then
+        fail "scalar leaf loop spills registers or emits duplicate epilogues"
+    fi
+done
 
 cat > "$WORK_DIR/pointer_scale.c" <<'EOF'
 long left_index(long *p) {

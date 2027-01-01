@@ -25,6 +25,7 @@ CASES = {
     "wide_division": "return 0x8000000000000000ULL / 2ULL > 0ULL;",
     "narrow": "unsigned char x = 257; unsigned short y; y = 65537; return (x==1) + 2*(y==1);",
     "assignment_value": "unsigned char c; int y=(c=257); return y==1;",
+    "address_in_return": "int x=5; return &x!=0;",
     "indirect_assignment_value": "unsigned char c; unsigned char *p=&c; int y=(*p=257); return y==1;",
     "enum_wrap": "enum E { v=(0xffffffffU+1U)==0 }; return v;",
     "shift_assignment": "int x=1; int y=(x<<=2); return x+y;",
@@ -54,6 +55,45 @@ CASES = {
 }
 
 PROGRAMS = {
+    "register_loop": """
+        unsigned tally(const unsigned *a,unsigned n) {
+            unsigned s=3;
+            for (unsigned i=0;i<n;++i) {
+                if (a[i]>10U) ++s;
+                s = s*31U + a[i];
+            }
+            return s;
+        }
+        int main(void) {
+            unsigned a[4]={1U,4294967295U,10U,11U};
+            return (tally(a,0)==3U) + (tally(a,4)%193U);
+        }
+    """,
+    "saved_registers": """
+        int update(int *slot) { *slot += 5; return *slot; }
+        int main(void) {
+            int s=0, k=0;
+            for(int i=0;i<6;++i) {
+                if (i==1) continue;
+                s+=update(&k);
+                if (i==4) break;
+            }
+            return s + k;
+        }
+    """,
+    "typed_scope": """
+        static unsigned mix(unsigned x, unsigned y) {return x*3U + y;}
+        int main(void) {
+            unsigned x = mix(4294967295U, 5U);
+            { unsigned x=33; if (x!=33) return 1; }
+            { x <<= 3; }
+            return x;
+        }
+    """,
+    "inline_side_effects": """
+        static int twice(int x) {return x+x;}
+        int main(void) {int x=4; int n=twice(x++); return n+x;}
+    """,
     "byte_initializer": """
         static const unsigned char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         int main(void) {return alphabet[0] + alphabet[25] + alphabet[26];}

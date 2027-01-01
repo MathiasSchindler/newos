@@ -58,6 +58,20 @@ assert_file_contains "$WORK_DIR/noinline.ir" '^ret 7$' "disabling inlining also 
 assert_file_contains "$WORK_DIR/noprop.ir" '^ret n.*+.*4$' "diagnostic flag did not disable propagation"
 assert_file_contains "$WORK_DIR/noprop.ir" '^ret .*argc.*+.*1' "disabling propagation also disabled inlining"
 
+cat > "$WORK_DIR/typed_inline.c" <<'EOF'
+static unsigned int mix(unsigned int a, unsigned int b) { return a * 3U + b; }
+int main(void) {
+    unsigned int seed = mix(4294967295U,5U);
+    { seed <<= 3; }
+    return seed;
+}
+EOF
+"$TEST_BIN_DIR/ncc" --dump-ir "$WORK_DIR/typed_inline.c" > "$WORK_DIR/typed_inline.ir"
+assert_file_contains "$WORK_DIR/typed_inline.ir" '^ret 16$' "typed call folding or scope propagation lost unsigned wrap"
+if grep -Eq 'store seed|decl local obj unsigned int seed|^func mix ' "$WORK_DIR/typed_inline.ir"; then
+    fail "compiler retained a dead store, propagated local or fully inlined static helper"
+fi
+
 cat > "$WORK_DIR/constant_branch.c" <<'EOF'
 int main(void) {
     if (1 < 2) {

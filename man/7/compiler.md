@@ -23,7 +23,7 @@ compiler.
 - object emission for Linux x86-64 and AArch64 ELF and macOS AArch64 Mach-O
 - self-hosted rebuilds of all 214 current tools as static no-libc Linux/x86-64
   executables, including `ncc` itself, using the in-tree linker for final links
-- Linux/x86-64 binary64 scalar arithmetic and calls, local aggregate member
+- x86-64 and AArch64 binary64 scalar arithmetic and calls, local aggregate member
   designators, and the `pause` inline assembly used by the task pool
 - native macOS/AArch64 object and executable validation for focused compiler
   frontend and backend coverage
@@ -73,8 +73,28 @@ of the stack slots used for temporary values.
 Each translation unit owns an arena for IR strings. After inlining, the
 optimizer decodes instruction kinds, declaration widths, operand spans and
 function-scoped branch targets. Dropping an edge updates its target count.
-Dead instructions are marked in place and the live sequence is compacted
-once. Expression bodies still use the textual representation.
+Integer facts survive lexical blocks when valid; declarations hide outer
+facts, and control-flow joins and possible indirect writes invalidate them.
+After propagation, the optimizer drops unread constant stores and their
+automatic scalar declarations. The inliner limits expansion by body and
+argument cost, folds calls with constant integer arguments, and removes
+unreferenced internal functions. Address and callback references count as
+uses. Dead instructions are marked in place and compacted once.
+
+On AArch64, the prescan assigns eligible parameters and locals to registers.
+Scalar leaves use caller-saved registers; other functions save and restore
+register pairs. Address-taken and volatile objects retain memory storage.
+`backend_arm64.c` builds a bounded typed plan for simple integer expressions
+before emitting anything. It uses native-width operations, scaled indexed
+loads, conditional increments and multiply-add or shifted arithmetic. More
+complex expressions use the general lowering path. Short eligible loops
+test at the backedge with an initial jump to preserve zero-trip behavior.
+
+Fixed-argument AArch64 calls allocate integer and binary64 arguments from
+separate register banks. Stack arguments are packed for Darwin or use
+eight-byte Linux slots. Supported flat integer structures of 4, 8 or 16
+bytes use general-purpose registers; indirect results use `x8`. This is
+not a complete implementation of variadic or homogeneous aggregate ABIs.
 
 Assembly and IR dumps use checked buffered output. For AArch64 C object
 output, the backend instead delivers instructions and directives directly

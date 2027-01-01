@@ -34,6 +34,8 @@ typedef struct {
     int needs_callret;
     int callret_bytes;
     int has_call;
+    int arm_scalar_leaf;
+    int has_loop;
     unsigned long long unused_param_mask;
     unsigned long long wide_param_mask;
     unsigned long long cached_param_mask;
@@ -134,8 +136,10 @@ typedef struct {
     int param_count;
     int gpr_param_count;
     int xmm_param_count;
+    int stack_arg_bytes;
     int saw_return_in_function;
     int frameless_function;
+    int arm_scalar_leaf;
     int stack_size;
     int reserved_stack_size;
     int saved_register_count;
@@ -232,6 +236,16 @@ int allocate_cached_local(BackendState *state, const char *name, const char *typ
 int allocate_static_local(BackendState *state, const char *name, const char *symbol_name, const char *type_text, int storage_bytes, int is_array, int pointer_depth, int char_based, int prefers_word_index);
 void build_static_local_symbol_name(const BackendState *state, const char *function_name, const char *name, char *buffer, size_t buffer_size);
 const char *backend_x86_cached_register_name(int index);
+const char *arm_cached_reg(const BackendState *state, int index);
+int arm_copy_scalar(BackendState *state, const char *dst, const char *src, int width);
+int arm_arg_size(const BackendState *state, const char *type);
+int arm_small_object(const BackendState *state, const char *type);
+int arm_load_object(BackendState *state, int bytes);
+int arm_save_result(BackendState *state, const char *type, int count);
+int arm_stack_slot(int *bytes, int size);
+int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const unsigned char *sizes, int hidden);
+typedef enum { ARM_VALUE, ARM_DISCARD, ARM_TEST_ONLY, ARM_BACKEDGE, ARM_INCREMENT } ArmUse;
+int arm_try_scalar(BackendState *state, const char *expr, const char *target, const char *branch, ArmUse use);
 const char *lookup_name_type_text(const BackendState *state, const char *name);
 int write_label_name(const BackendState *state, char *buffer, size_t buffer_size, const char *label);
 int emit_pop_to_register(BackendState *state, const char *reg);

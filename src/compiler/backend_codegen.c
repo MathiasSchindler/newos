@@ -303,11 +303,16 @@ static int text_has_identifier_at(const char *text, const char *name) {
 }
 
 static int line_takes_identifier_address(const char *line, const char *name) {
-    size_t i = line != 0 && starts_with(line, "eval ") ? 5U : 0U;
+    size_t i = 0;
     int in_string = 0;
     int in_char = 0;
 
-    while (line != 0 && line[i] != '\0') {
+    if (!line) return 0;
+    if (starts_with(line, "eval ")) line += 5;
+    else if (starts_with(line, "ret ")) line += 4;
+    else if (starts_with(line, "brfalse ")) line += 8;
+    else if (starts_with(line, "switch ")) line += 7;
+    while (line[i] != '\0') {
         if ((in_string || in_char) && line[i] == '\\' && line[i + 1U] != '\0') {
             i += 2U;
             continue;
@@ -489,7 +494,7 @@ static int parameter_can_use_cached_register(const BackendState *state,
     int abi_param_index = source_param_index + (function_returns_object(state, function_name) ? 1 : 0);
     int reference_count = 0;
 
-    if (backend_is_aarch64(state) || source_param_index < 0 || abi_param_index >= backend_register_arg_limit(state) ||
+    if (source_param_index < 0 || abi_param_index >= backend_register_arg_limit(state) ||
         text_contains(type_text, "__int128") || text_contains(type_text, "double") ||
         (decl_requires_object_storage(type_text) && !text_contains(type_text, "[")) ||
         local_name_declared_count_in_function(ir, decl_index, name) > 0) {
@@ -578,8 +583,7 @@ static int local_name_declared_count_in_function(const CompilerIr *ir, size_t de
     return count;
 }
 
-static int local_can_use_cached_register(const BackendState *state,
-                                         const CompilerIr *ir,
+static int local_can_use_cached_register(const CompilerIr *ir,
                                          size_t decl_index,
                                          const char *name,
                                          const char *type_text) {
@@ -588,7 +592,7 @@ static int local_can_use_cached_register(const BackendState *state,
     int store_count = 0;
     int saw_store = 0;
 
-    if (backend_is_aarch64(state) || text_contains(type_text, "__int128") ||
+    if (text_contains(type_text, "__int128") ||
         decl_requires_object_storage(type_text) ||
         local_name_declared_count_in_function(ir, decl_index, name) > 1) {
         return 0;
@@ -628,6 +632,27 @@ static int local_can_use_cached_register(const BackendState *state,
         reference_count += 1;
     }
     return store_count >= 1 && reference_count >= 3;
+}
+
+static int arm_cache_candidate(const CompilerIr *ir, size_t decl, const BackendFunctionName *fn,
+                               const char *name, const char *type, int param) {
+    int pointer = text_contains(type, "*");
+    if (text_contains(type, "[") || text_contains(type, "__int128") ||
+        (!pointer && !names_equal(type, "int") && !names_equal(type, "unsigned int") &&
+         !names_equal(type, "long") && !names_equal(type, "unsigned long")) ||
+        (param && fn->wide_param_mask) || local_name_declared_count_in_function(ir, decl, name) > (param ? 0 : 1))
+        return 0;
+    int uses = 0;
+    for (size_t i = decl + 1; i < ir->count && !starts_with(ir->lines[i], "endfunc "); ++i) {
+        const char *line = ir->lines[i];
+        if (!line_references_identifier(line, name)) continue;
+        if (line_takes_identifier_address(line, name) || text_contains(line, "&(") || text_contains(line, "& (") ||
+            text_contains(line, "++(") || text_contains(line, "--(") || text_contains(line, "{")) return 0;
+        if (!starts_with(line, "store ") && line_modifies_identifier(line, name) && !line_is_direct_identifier_assignment(line, name) &&
+            (pointer || !line_is_simple_identifier_incdec(line, name))) return 0;
+        ++uses;
+    }
+    return uses >= (fn->has_loop || fn->arm_scalar_leaf ? 1 : 3);
 }
 
 static int function_line_has_call(const BackendState *state, const char *line, int object_returns_only) {
@@ -836,6 +861,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     int in_function = 0;
     char current_function[COMPILER_IR_NAME_CAPACITY];
     int current_param_index = 0;
+    int arm_gp = 0;
     int current_local_index = 0;
 
     current_function[0] = '\0';
@@ -904,6 +930,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
         if (starts_with(line, "func ")) {
             in_function = 1;
             current_param_index = 0;
+            arm_gp = 0;
             current_local_index = 0;
             {
                 size_t j = 5;
@@ -912,6 +939,22 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     current_function[out++] = line[j++];
                 }
                 current_function[out] = '\0';
+            }
+            if (backend_is_aarch64(state)) {
+                BackendFunctionName *fn = lookup_function_info(state, current_function);
+                if (!fn) return -1;
+                /* x12-x15 are also aggregate-copy scratch. Only scalar leaves
+                   without any possible direct or indirect call may retain them. */
+                fn->arm_scalar_leaf = !fn->returns_object;
+                for (size_t j = i + 1; j < ir->count && !starts_with(ir->lines[j], "endfunc "); ++j) {
+                    const char *body = ir->lines[j];
+                    if (starts_with(body, "eval ") && is_void_discard_identifier_expr(body + 5)) continue;
+                    if (text_contains(body, "(") || text_contains(body, "struct:") ||
+                        text_contains(body, "union:") || text_contains(body, "."))
+                        fn->arm_scalar_leaf = 0;
+                    if (starts_with(body, "label for") || starts_with(body, "label while") ||
+                        starts_with(body, "label do")) fn->has_loop = 1;
+                }
             }
             continue;
         }
@@ -936,6 +979,10 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 int used_param = 1;
 
                 if (names_equal(storage, "param")) {
+                    int incoming_gp = arm_gp;
+                    if (backend_is_aarch64(state) && !names_equal(type_text, "double")) {
+                        arm_gp += arm_small_object(state, type_text) == 16 ? 2 : 1;
+                    }
                     if (function_info && current_param_index < 64 && text_contains(type_text, "__int128") &&
                         !text_contains(type_text, "*") && !text_contains(type_text, "["))
                         function_info->wide_param_mask |= 1ULL << current_param_index;
@@ -943,9 +990,16 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     if (!used_param && function_info != 0 && current_param_index < 64) {
                         function_info->unused_param_mask |= 1ULL << (unsigned int)current_param_index;
                     }
-                    if (!compiler_ir_mentions_volatile(ir, name) && used_param && function_info != 0 && current_param_index < 64 && function_info->cached_param_count < 5 &&
-                        (parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index) ||
-                         indirect_parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index))) {
+                    int cache = 0;
+                    if (!compiler_ir_mentions_volatile(ir, name) && used_param && function_info &&
+                        current_param_index < 64 && function_info->cached_param_count < 5) {
+                        if (backend_is_aarch64(state))
+                            cache = incoming_gp < 8 && arm_cache_candidate(ir, i, function_info, name, type_text, 1);
+                        else
+                            cache = parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index) ||
+                                    indirect_parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index);
+                    }
+                    if (cache) {
                         function_info->cached_param_mask |= 1ULL << (unsigned int)current_param_index;
                         function_info->cached_param_count += 1;
                         current_param_index += 1;
@@ -956,9 +1010,13 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 if (names_equal(storage, "param") && !used_param) {
                     continue;
                 }
+                int cache_local = 0;
                 if (!compiler_ir_mentions_volatile(ir, name) && names_equal(storage, "local") && function_info != 0 && current_local_index < 64 &&
-                    function_info->cached_param_count + function_info->cached_local_count < 5 &&
-                    local_can_use_cached_register(state, ir, i, name, type_text)) {
+                    function_info->cached_param_count + function_info->cached_local_count < 5) {
+                    cache_local = backend_is_aarch64(state) ? arm_cache_candidate(ir, i, function_info, name, type_text, 0)
+                                                           : local_can_use_cached_register(ir, i, name, type_text);
+                }
+                if (cache_local) {
                     function_info->cached_local_mask |= 1ULL << (unsigned int)current_local_index;
                     function_info->cached_local_count += 1;
                     current_local_index += 1;
@@ -1125,6 +1183,15 @@ static int emit_cached_register_save_restore(BackendState *state, int restore) {
     int index;
 
     if (backend_is_aarch64(state)) {
+        static const char pairs[][24] = {
+            "x19, x20, [x29, #-16]", "x21, x22, [x29, #-32]", "x23, xzr, [x29, #-48]"
+        };
+        for (index = 0; index < state->saved_register_count; index += 2) {
+            char line[64];
+            rt_copy_string(line, sizeof(line), restore ? "ldp " : "stp ");
+            rt_copy_string(line + 4, sizeof(line) - 4, pairs[index / 2]);
+            if (emit_instruction(state, line)) return -1;
+        }
         return 0;
     }
     for (index = 0; index < state->saved_register_count; ++index) {
@@ -1167,19 +1234,23 @@ static int begin_function(BackendState *state, const char *name) {
     reset_local_index(state);
     state->local_scope_count = 0;
     state->param_count = returns_object ? 1 : 0;
-    state->gpr_param_count = returns_object ? 1 : 0;
+    state->gpr_param_count = returns_object && !backend_is_aarch64(state) ? 1 : 0;
     state->xmm_param_count = 0;
+    state->stack_arg_bytes = 0;
     state->saw_return_in_function = 0;
     state->frameless_function = 0;
     state->stack_size = 0;
-    state->saved_register_count = (!backend_is_aarch64(state) && function_info != 0)
+    state->arm_scalar_leaf = backend_is_aarch64(state) && function_info && function_info->arm_scalar_leaf;
+    state->saved_register_count = (!state->arm_scalar_leaf && function_info != 0)
                                       ? function_info->cached_param_count + function_info->cached_local_count
                                       : 0;
     state->cached_param_count = 0;
     state->cached_local_count = 0;
     state->local_decl_count = 0;
     state->reserved_stack_size = lookup_function_stack_bytes(state, name);
-    state->reserved_stack_size += state->saved_register_count * backend_stack_slot_size(state);
+    int save_bytes = state->saved_register_count * 8;
+    if (backend_is_aarch64(state)) save_bytes = (save_bytes + 15) & ~15;
+    state->reserved_stack_size += save_bytes;
     if (function_info != 0 && function_info->needs_callret) {
         state->reserved_stack_size += function_info->callret_bytes > 0 ? function_info->callret_bytes : BACKEND_ARRAY_STACK_BYTES;
     }
@@ -1188,7 +1259,7 @@ static int begin_function(BackendState *state, const char *name) {
         state->reserved_stack_size += decl_slot_size(state, return_type);
     }
     state->reserved_stack_size = aligned_function_stack_bytes(state->reserved_stack_size);
-    state->frameless_function = !backend_is_aarch64(state) && state->reserved_stack_size == 0 &&
+    state->frameless_function = (!backend_is_aarch64(state) || state->arm_scalar_leaf) && state->reserved_stack_size == 0 &&
                                 !returns_object && (function_info == 0 || !function_info->has_call);
     rt_copy_string(state->current_function, sizeof(state->current_function), name);
     format_symbol_name(state, name, symbol, sizeof(symbol));
@@ -1265,7 +1336,7 @@ static int begin_function(BackendState *state, const char *name) {
     if (emit_cached_register_save_restore(state, 0) != 0) {
         return -1;
     }
-    state->stack_size = state->saved_register_count * backend_stack_slot_size(state);
+    state->stack_size = save_bytes;
 
     if (function_info != 0 && function_info->needs_callret) {
         int callret_bytes = function_info->callret_bytes > 0 ? function_info->callret_bytes : BACKEND_ARRAY_STACK_BYTES;
@@ -1300,15 +1371,17 @@ static int begin_function(BackendState *state, const char *name) {
         retbuf_index = find_local(state, "__retbuf");
         rt_unsigned_to_string((unsigned long long)state->locals[retbuf_index].offset, offset_text, sizeof(offset_text));
         if (backend_is_aarch64(state)) {
+            if (arm_small_object(state, return_type) &&
+                emit_local_address(state, state->locals[find_local(state, "__retobj")].offset, "x8")) return -1;
             if (state->locals[retbuf_index].offset <= 255) {
-                rt_copy_string(asm_line, sizeof(asm_line), "stur x0, [x29, #-");
+                rt_copy_string(asm_line, sizeof(asm_line), "stur x8, [x29, #-");
                 rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
                 rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
             } else {
                 if (emit_local_address(state, state->locals[retbuf_index].offset, "x10") != 0) {
                     return -1;
                 }
-                rt_copy_string(asm_line, sizeof(asm_line), "str x0, [x10]");
+                rt_copy_string(asm_line, sizeof(asm_line), "str x8, [x10]");
             }
         } else {
             rt_copy_string(asm_line, sizeof(asm_line), "movq %rdi, -");
@@ -1365,6 +1438,8 @@ static void exit_local_scope(BackendState *state) {
 
 static int emit_function_return(BackendState *state) {
     if (backend_is_aarch64(state)) {
+        if (state->frameless_function) return emit_instruction(state, "ret");
+        if (emit_cached_register_save_restore(state, 1)) return -1;
         return emit_instruction(state, "mov sp, x29") == 0 &&
                emit_instruction(state, "ldp x29, x30, [sp], #16") == 0 &&
                emit_instruction(state, "ret") == 0 ? 0 : -1;
@@ -1566,6 +1641,41 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         int object_by_value_param = is_array && !text_contains(type_text, "[") && pointer_depth == 0;
         int double_param = text_contains(type_text, "double") &&
                    !text_contains(type_text, "*") && !text_contains(type_text, "[");
+        int stack_offset = 0;
+        int stack_width = 8;
+        int small = object_by_value_param ? arm_small_object(state, type_text) : 0;
+        if (small) {
+            int on_stack = index >= 8 || (small == 16 && index == 7);
+            if (on_stack) {
+                int width = small == 4 && backend_is_darwin(state) ? 4 : 8;
+                stack_offset = 16 + arm_stack_slot(&state->stack_arg_bytes, width);
+                if (small == 16) state->stack_arg_bytes += 8;
+                state->gpr_param_count = 8;
+            } else state->gpr_param_count += small == 16 ? 2 : 1;
+            ++state->param_count;
+            if (function_info && source_param_index >= 0 && source_param_index < 64 &&
+                (function_info->unused_param_mask & (1ULL << source_param_index))) return 0;
+            if (allocate_local(state, name, type_text, small, 1, 0, 0, 1) ||
+                emit_local_address(state, state->locals[find_local(state, name)].offset, "x10")) return -1;
+            if (on_stack) {
+                rt_copy_string(asm_line, sizeof(asm_line), "add x9, x29, #");
+                rt_unsigned_to_string((unsigned int)stack_offset, asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line));
+                if (emit_instruction(state, asm_line)) return -1;
+                if (small == 16)
+                    return emit_instruction(state, "ldp x0, x1, [x9]") || emit_instruction(state, "stp x0, x1, [x10]") ? -1 : 0;
+                return emit_instruction(state, small == 8 ? "ldr x0, [x9]" : "ldr w0, [x9]") ||
+                       emit_instruction(state, small == 8 ? "str x0, [x10]" : "str w0, [x10]") ? -1 : 0;
+            }
+            rt_copy_string(asm_line, sizeof(asm_line), small == 16 ? "stp x0, x1, [x10]" :
+                           small == 8 ? "str x0, [x10]" : "str w0, [x10]");
+            asm_line[5] = (char)('0' + index);
+            if (small == 16) asm_line[9] = (char)('1' + index);
+            return emit_instruction(state, asm_line);
+        }
+        if (backend_is_aarch64(state) && (double_param ? state->xmm_param_count : index) >= 8) {
+            stack_width = arm_arg_size(state, type_text);
+            stack_offset = 16 + arm_stack_slot(&state->stack_arg_bytes, stack_width);
+        }
 
         if (text_contains(type_text, "__int128") && !pointer_depth && !text_contains(type_text, "[")) {
             if (backend_is_aarch64(state) && !backend_is_darwin(state)) index = (index + 1) & ~1;
@@ -1599,7 +1709,7 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         if (function_info != 0 && source_param_index >= 0 && source_param_index < 64 &&
             (function_info->unused_param_mask & (1ULL << (unsigned int)source_param_index)) != 0ULL) {
             state->param_count += 1;
-            if (double_param && !backend_is_aarch64(state)) {
+            if (double_param) {
                 state->xmm_param_count += 1;
             } else {
                 state->gpr_param_count += 1;
@@ -1607,7 +1717,29 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
             return 0;
         }
 
-        if (double_param && !backend_is_aarch64(state)) {
+        if (backend_is_aarch64(state) && (double_param || (stack_offset && !object_by_value_param))) {
+            if (allocate_local(state, name, type_text, slot_size, is_array, pointer_depth, char_based, prefers_word_index))
+                return -1;
+            if (stack_offset) {
+                const char *load = stack_width == 1 ? "ldrb w11" : stack_width == 2 ? "ldrh w11" :
+                                   stack_width == 4 ? "ldr w11" : "ldr x11";
+                rt_copy_string(asm_line, sizeof(asm_line), load);
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", [x29, #");
+                rt_unsigned_to_string((unsigned int)stack_offset, asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line));
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
+            } else {
+                rt_copy_string(asm_line, sizeof(asm_line), "fmov x11, d0");
+                asm_line[11] = (char)('0' + state->xmm_param_count);
+            }
+            if (emit_instruction(state, asm_line) ||
+                emit_local_address(state, state->locals[find_local(state, name)].offset, "x10") ||
+                emit_instruction(state, "str x11, [x10]")) return -1;
+            if (double_param) ++state->xmm_param_count;
+            else ++state->gpr_param_count;
+            ++state->param_count;
+            return 0;
+        }
+        if (double_param) {
             int local_index;
             char offset_text[32];
 
@@ -1637,9 +1769,18 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         }
 
         if (!object_by_value_param &&
-            !backend_is_aarch64(state) && function_info != 0 && source_param_index >= 0 && source_param_index < 64 &&
+            function_info != 0 && source_param_index >= 0 && source_param_index < 64 &&
             index < backend_register_arg_limit(state) &&
             (function_info->cached_param_mask & (1ULL << (unsigned int)source_param_index)) != 0ULL) {
+            if (backend_is_aarch64(state)) {
+                int slot = state->cached_param_count++;
+                ++state->param_count;
+                ++state->gpr_param_count;
+                if (allocate_cached_local(state, name, type_text, pointer_depth, char_based, prefers_word_index, slot))
+                    return -1;
+                return arm_copy_scalar(state, arm_cached_reg(state, slot), aarch64_arg_regs[index],
+                                       pointer_depth ? 0 : type_access_size(type_text, 1));
+            }
             const char *cached_reg = backend_x86_cached_register_name(state->cached_param_count);
 
             if (cached_reg == 0 ||
@@ -1716,7 +1857,6 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
                         }
                     }
                 } else if (backend_is_aarch64(state)) {
-                    unsigned long long stack_offset = 16ULL + (unsigned long long)(index - max_register_params) * 16ULL;
                     char stack_text[32];
                     rt_unsigned_to_string(stack_offset, stack_text, sizeof(stack_text));
                     rt_copy_string(asm_line, sizeof(asm_line), "ldr x0, [x29, #");
@@ -1792,26 +1932,6 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
                     rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
                     rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "(%rbp)");
                 }
-            } else if (backend_is_aarch64(state)) {
-                unsigned long long stack_offset = 16ULL + (unsigned long long)(index - max_register_params) * 16ULL;
-                char stack_text[32];
-                rt_unsigned_to_string(stack_offset, stack_text, sizeof(stack_text));
-                rt_copy_string(asm_line, sizeof(asm_line), "ldr x11, [x29, #");
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), stack_text);
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-                if (emit_instruction(state, asm_line) != 0) {
-                    return -1;
-                }
-                if (state->locals[local_index].offset <= 255) {
-                    rt_copy_string(asm_line, sizeof(asm_line), "stur x11, [x29, #-");
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-                } else {
-                    if (emit_local_address(state, state->locals[local_index].offset, "x10") != 0) {
-                        return -1;
-                    }
-                    rt_copy_string(asm_line, sizeof(asm_line), "str x11, [x10]");
-                }
             } else {
                 unsigned long long stack_offset = 16ULL + (unsigned long long)(index - max_register_params) * 8ULL;
                 char stack_text[32];
@@ -1840,10 +1960,11 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         BackendFunctionName *function_info = lookup_function_info(state, state->current_function);
 
         state->local_decl_count += 1;
-        if (!backend_is_aarch64(state) && function_info != 0 && local_decl_index >= 0 && local_decl_index < 64 &&
+        if (function_info != 0 && local_decl_index >= 0 && local_decl_index < 64 &&
             (function_info->cached_local_mask & (1ULL << (unsigned int)local_decl_index)) != 0ULL) {
             int cached_register = function_info->cached_param_count + state->cached_local_count;
-            const char *cached_reg = backend_x86_cached_register_name(cached_register);
+            const char *cached_reg = backend_is_aarch64(state) ? arm_cached_reg(state, cached_register) :
+                                     backend_x86_cached_register_name(cached_register);
 
             if (cached_reg == 0 ||
                 allocate_cached_local(state, name, type_text, pointer_depth, char_based, prefers_word_index, cached_register) != 0) {
@@ -1874,8 +1995,57 @@ void compiler_backend_init(CompilerBackend *backend, CompilerTarget target, int 
     backend->data_sections = data_sections;
 }
 
+typedef struct {
+    size_t latch;
+    const char *test;
+    char body[COMPILER_IR_NAME_CAPACITY];
+    char expression[COMPILER_IR_LINE_CAPACITY];
+} ArmLoop;
+
+static int emit_label(BackendState *state, const char *name) {
+    char line[96];
+    write_label_name(state, line, sizeof(line), name);
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ":");
+    backend_invalidate_block_cache(state);
+    return emit_line(state, line);
+}
+
+/* Rotate a short counted loop to one conditional backedge. Keep the
+   original test label as the entry/continue target, including zero trips. */
+static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
+    const CompilerIr *ir = state->ir;
+    const char *test = ir->lines[i] + 6;
+    if (loop->latch || i + 3 >= ir->count ||
+        (!starts_with(test, "for") && !starts_with(test, "while")) ||
+        !starts_with(ir->lines[i+1], "brfalse ")) return 0;
+    const char *expr = ir->lines[i+1] + 8;
+    const char *arrow = find_ir_separator_outside_quotes(expr, " -> ");
+    if (!arrow || (size_t)(arrow - expr) >= sizeof(loop->expression)) return 0;
+    size_t j = i + 2;
+    int depth = 0;
+    for (; j + 1 < ir->count && j - i <= 32; ++j) {
+        const char *line = ir->lines[j];
+        if (starts_with(line, "decl ") || starts_with(line, "endfunc ") || starts_with(line, "switch ")) return 0;
+        if (starts_with(line, "scope-enter")) ++depth;
+        if (starts_with(line, "scope-exit") && --depth < 0) return 0;
+        if (!depth && starts_with(line, "jump ") && names_equal(line + 5, test) &&
+            starts_with(ir->lines[j+1], "label ") && names_equal(ir->lines[j+1] + 6, arrow + 4)) break;
+    }
+    if (j + 1 >= ir->count || j - i > 32) return 0;
+    memcpy(loop->expression, expr, (size_t)(arrow - expr));
+    loop->expression[arrow - expr] = '\0';
+    if (!arm_try_scalar(state, loop->expression, 0, test, ARM_TEST_ONLY)) return 0;
+    loop->latch = j;
+    loop->test = test;
+    rt_copy_string(loop->body, sizeof(loop->body), "body_");
+    rt_unsigned_to_string(i, loop->body + 5, sizeof(loop->body) - 5);
+    return emit_jump_to_label(state, "b", test) || emit_label(state, loop->body) ? -1 : 1;
+}
+
 static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtArena *literals) {
     static BackendState state;
+    ArmLoop loop;
+    loop.latch = 0;
     size_t i;
 
     rt_memset(&state, 0, (size_t)((unsigned char *)state.functions - (unsigned char *)&state));
@@ -1920,8 +2090,10 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
         }
 
         if (starts_with(line, "endfunc ")) {
+            size_t prev = i;
+            while (prev && starts_with(ir->lines[prev - 1], "scope-exit")) --prev;
             if (state.in_function &&
-                !(i > 0U && starts_with(ir->lines[i - 1U], "ret")) &&
+                !(prev && starts_with(ir->lines[prev - 1], "ret")) &&
                 emit_function_return(&state) != 0) {
                 return -1;
             }
@@ -1958,6 +2130,11 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
 
             expr = extract_store_name(expr, name, sizeof(name));
 
+            if (backend_is_aarch64(&state)) {
+                int handled = arm_try_scalar(&state, expr, name, 0, ARM_VALUE);
+                if (handled < 0) return -1;
+                if (handled) continue;
+            }
             {
                 int array_word_index = 0;
                 int local_index = find_local(&state, name);
@@ -2037,6 +2214,11 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             if (is_void_discard_identifier_expr(line + 5)) {
                 continue;
             }
+            if (backend_is_aarch64(&state)) {
+                int handled = arm_try_scalar(&state, line + 5, 0, 0, ARM_DISCARD);
+                if (handled < 0) return -1;
+                if (handled) continue;
+            }
             {
                 int u128_eval = emit_u128_eval_expression(&state, line + 5);
                 if (u128_eval < 0) {
@@ -2076,6 +2258,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
 
         if (starts_with(line, "ret")) {
             const char *expr = skip_spaces(line + 3);
+            int normalized = 0;
             if (function_returns_object(&state, state.current_function)) {
                 if (expr[0] != '\0') {
                     const char *return_type = function_return_type(&state, state.current_function);
@@ -2092,23 +2275,25 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 } else if (emit_copy_name_to_pointer_name(&state, "__retobj", "__retbuf") != 0) {
                     return -1;
                 }
+                int bytes = arm_small_object(&state, function_return_type(&state, state.current_function));
+                if (bytes && (emit_address_of_name(&state, "__retobj") || arm_load_object(&state, bytes))) return -1;
             } else if (expr[0] == '\0') {
                 if (emit_load_immediate(&state, 0) != 0) {
                     return -1;
                 }
-            } else if (emit_expression(&state, expr) != 0) {
-                return -1;
+            } else {
+                int handled = backend_is_aarch64(&state) ? arm_try_scalar(&state, expr, 0, 0, ARM_VALUE) : 0;
+                if (handled < 0 || (!handled && emit_expression(&state, expr))) return -1;
+                normalized = handled == 2;
             }
             state.saw_return_in_function = 1;
             backend_invalidate_block_cache(&state);
-            if (!function_returns_object(&state, state.current_function) &&
+            if (!normalized && !function_returns_object(&state, state.current_function) &&
                 emit_normalize_integer_return(&state) != 0) {
                 return -1;
             }
-            if (!function_returns_object(&state, state.current_function) &&
-                !backend_is_aarch64(&state) &&
-                text_contains(function_return_type(&state, state.current_function), "double") &&
-                emit_instruction(&state, "movq %rax, %xmm0") != 0) {
+            if (names_equal(function_return_type(&state, state.current_function), "double") &&
+                emit_instruction(&state, backend_is_aarch64(&state) ? "fmov d0, x0" : "movq %rax, %xmm0") != 0) {
                 return -1;
             }
             if (emit_function_return(&state) != 0) {
@@ -2198,6 +2383,17 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             }
             expr[out] = '\0';
             rt_copy_string(label, sizeof(label), skip_spaces(separator + 4));
+            if (backend_is_aarch64(&state)) {
+                if (i + 2 < ir->count && starts_with(ir->lines[i+1], "eval ++") &&
+                    starts_with(ir->lines[i+2], "label ") && names_equal(ir->lines[i+2] + 6, label)) {
+                    int merged = arm_try_scalar(&state, expr, skip_spaces(ir->lines[i+1] + 7), 0, ARM_INCREMENT);
+                    if (merged < 0) return -1;
+                    if (merged) { ++i; continue; }
+                }
+                int handled = arm_try_scalar(&state, expr, 0, label, ARM_VALUE);
+                if (handled < 0) return -1;
+                if (handled) continue;
+            }
             if (emit_branch_false(&state, expr, label) != 0) {
                 return -1;
             }
@@ -2206,6 +2402,15 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
 
         if (starts_with(line, "jump ")) {
             char asm_label[96];
+            if (loop.latch && loop.latch == i) {
+                if (emit_label(&state, loop.test) ||
+                    arm_try_scalar(&state, loop.expression, 0, loop.body, ARM_BACKEDGE) != 1) {
+                    backend_set_error(backend, "failed to lower AArch64 loop test");
+                    return -1;
+                }
+                loop.latch = 0;
+                continue;
+            }
             rt_copy_string(asm_label, sizeof(asm_label), backend_is_aarch64(&state) ? "b" : "jmp");
             if (emit_jump_to_label(&state, asm_label, line + 5) != 0) {
                 return -1;
@@ -2215,11 +2420,12 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
         }
 
         if (starts_with(line, "label ")) {
-            char asm_label[96];
-            write_label_name(&state, asm_label, sizeof(asm_label), line + 6);
-            rt_copy_string(asm_label + rt_strlen(asm_label), sizeof(asm_label) - rt_strlen(asm_label), ":");
-            backend_invalidate_block_cache(&state);
-            if (emit_line(&state, asm_label) != 0) {
+            if (backend_is_aarch64(&state)) {
+                int rotated = arm_begin_loop(&state, i, &loop);
+                if (rotated < 0) return -1;
+                if (rotated) { ++i; continue; }
+            }
+            if (emit_label(&state, line + 6) != 0) {
                 backend_set_error(backend, "failed to emit branch label");
                 return -1;
             }

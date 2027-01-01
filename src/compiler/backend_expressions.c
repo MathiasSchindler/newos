@@ -29,7 +29,6 @@ static int expr_parse_bitand(ExprParser *parser);
 static int expr_parse_bitxor(ExprParser *parser);
 static int expr_parse_bitor(ExprParser *parser);
 static int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name);
-static int emit_move_call_arguments(BackendState *state, int arg_count, unsigned long long double_mask);
 static int emit_cleanup_call_arguments(BackendState *state, int arg_count);
 static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address, int byte_sized);
 
@@ -653,13 +652,15 @@ static int expr_parse_object_value_address(ExprParser *parser) {
 }
 
 static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int max_arg_count,
-                                     unsigned long long *double_mask_out, unsigned long long wide_mask) {
+                                     unsigned long long *double_mask_out, unsigned long long wide_mask,
+                                     unsigned char *sizes) {
     ExprParser type_snapshot = *parser;
     char argument_type[128];
     int tail_count = 0;
     unsigned long long tail_double_mask = 0ULL;
     int object_argument = expr_argument_is_object_value(parser);
     int slots = 1;
+    int object_bytes = 0;
 
     expr_infer_result_type(&type_snapshot, argument_type, sizeof(argument_type));
 
@@ -674,6 +675,12 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
     } else if (object_argument) {
         if (expr_parse_object_value_address(parser) != 0) {
             return -1;
+        }
+        object_bytes = arm_small_object(parser->state, argument_type);
+        if (object_bytes && arm_load_object(parser->state, object_bytes)) return -1;
+        if (object_bytes == 16) {
+            if (emit_push_value(parser->state) || emit_instruction(parser->state, "mov x0, x1")) return -1;
+            ++slots;
         }
     } else {
         if (expr_parse_assignment(parser) != 0) {
@@ -690,25 +697,33 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
         return -1;
     }
     if (expr_match_punct(parser, ",")) {
-        if (expr_parse_call_arguments(parser, &tail_count, max_arg_count - slots, &tail_double_mask, wide_mask >> 1))
+        if (expr_parse_call_arguments(parser, &tail_count, max_arg_count - slots, &tail_double_mask, wide_mask >> 1, sizes + slots))
             return -1;
     }
 
     *arg_count_out = tail_count + slots;
+    if (backend_is_aarch64(parser->state)) {
+        for (int i = 0; i < slots; ++i) sizes[i] = 8;
+        if (slots == 1) sizes[0] = (unsigned char)arm_arg_size(parser->state, argument_type);
+        if (object_bytes == 16 || (object_bytes == 4 && backend_is_darwin(parser->state)))
+            sizes[0] = (unsigned char)object_bytes;
+    }
     *double_mask_out = (tail_double_mask << slots) |
                        (type_is_double_scalar(argument_type) ? 1ULL : 0ULL);
     return 0;
 }
 
-static int emit_move_call_arguments(BackendState *state, int arg_count, unsigned long long double_mask) {
+static int emit_move_call_arguments(BackendState *state, int *count, unsigned long long double_mask,
+                                    const unsigned char *sizes, int hidden) {
+    if (backend_is_aarch64(state)) return arm_move_arguments(state, count, double_mask, sizes, hidden);
+    int arg_count = *count;
     const char x86_arg_regs[][5] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
-    const char aarch64_arg_regs[][3] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
     int register_arg_count = backend_register_arg_limit(state);
     int stack_arg_count;
     int stack_slot_size = backend_stack_slot_size(state);
     int reg_index;
 
-    if (!backend_is_aarch64(state) && double_mask != 0ULL) {
+    if (double_mask != 0ULL) {
         int argument_index;
         int gpr_count = 0;
         int xmm_count = 0;
@@ -758,7 +773,7 @@ static int emit_move_call_arguments(BackendState *state, int arg_count, unsigned
     }
     stack_arg_count = arg_count - register_arg_count;
 
-    if (!backend_is_aarch64(state) && stack_arg_count == 0) {
+    if (stack_arg_count == 0) {
         for (reg_index = register_arg_count - 1; reg_index >= 0; --reg_index) {
             char line[32];
             rt_copy_string(line, sizeof(line), "popq ");
@@ -776,21 +791,13 @@ static int emit_move_call_arguments(BackendState *state, int arg_count, unsigned
             (unsigned long long)(stack_arg_count + (register_arg_count - 1 - reg_index)) *
             (unsigned long long)stack_slot_size;
         char offset_text[32];
-        const char *reg = backend_is_aarch64(state) ? aarch64_arg_regs[reg_index] : x86_arg_regs[reg_index];
+        const char *reg = x86_arg_regs[reg_index];
 
         rt_unsigned_to_string(offset_bytes, offset_text, sizeof(offset_text));
-        if (backend_is_aarch64(state)) {
-            rt_copy_string(line, sizeof(line), "ldr ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", [sp, #");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "]");
-        } else {
-            rt_copy_string(line, sizeof(line), "movq ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rsp), ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-        }
+        rt_copy_string(line, sizeof(line), "movq ");
+        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
+        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rsp), ");
+        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
         if (emit_instruction(state, line) != 0) {
             return -1;
         }
@@ -1117,6 +1124,7 @@ static int emit_cleanup_call_arguments(BackendState *state, int arg_count) {
 
 static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address, int byte_sized) {
     int arg_count = 0;
+    unsigned char sizes[32];
     unsigned long long double_mask = 0ULL;
     int register_arg_limit = backend_register_arg_limit(parser->state);
 
@@ -1133,7 +1141,7 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
 
     (void)expr_match_punct(parser, "(");
     if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
-        if (expr_parse_call_arguments(parser, &arg_count, 32, &double_mask, 0) != 0) {
+        if (expr_parse_call_arguments(parser, &arg_count, 32, &double_mask, 0, sizes) != 0) {
             return -1;
         }
     }
@@ -1141,11 +1149,11 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
         return -1;
     }
 
-    if (arg_count > register_arg_limit) {
+    if (!backend_is_aarch64(parser->state) && arg_count > register_arg_limit) {
         backend_set_error(parser->state->backend, "indirect calls with stack arguments are not supported");
         return -1;
     }
-    if (emit_move_call_arguments(parser->state, arg_count, double_mask) != 0) {
+    if (emit_move_call_arguments(parser->state, &arg_count, double_mask, sizes, 0) != 0) {
         return -1;
     }
 
@@ -1176,6 +1184,7 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
 
 static int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name) {
     int arg_count = 0;
+    unsigned char sizes[32];
     unsigned long long double_mask = 0ULL;
     int hidden_arg_count = 0;
     int returns_object = function_returns_object(parser->state, name);
@@ -1201,7 +1210,7 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
     }
     if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
         if (expr_parse_call_arguments(parser, &arg_count, 32 - hidden_arg_count, &double_mask,
-                                      function_wide_parameters(parser->state, name)) != 0) {
+                                      function_wide_parameters(parser->state, name), sizes + hidden_arg_count) != 0) {
             return -1;
         }
     }
@@ -1211,7 +1220,7 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
 
     arg_count += hidden_arg_count;
     double_mask <<= (unsigned int)hidden_arg_count;
-    if (emit_move_call_arguments(parser->state, arg_count, double_mask) != 0) {
+    if (emit_move_call_arguments(parser->state, &arg_count, double_mask, sizes, hidden_arg_count) != 0) {
         return -1;
     }
     if (!returns_object && !backend_is_aarch64(parser->state) &&
@@ -1282,8 +1291,9 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
         }
     }
 
-    if (!backend_is_aarch64(parser->state) && type_is_double_scalar(return_type) &&
-        emit_instruction(parser->state, "movq %xmm0, %rax") != 0) {
+    if (returns_object && arm_save_result(parser->state, return_type, arg_count)) return -1;
+    if (type_is_double_scalar(return_type) &&
+        emit_instruction(parser->state, backend_is_aarch64(parser->state) ? "fmov x0, d0" : "movq %xmm0, %rax") != 0) {
         return -1;
     }
 
@@ -1303,13 +1313,14 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
 
 static int emit_named_object_call_to_pushed_address(ExprParser *parser, const char *name) {
     int arg_count = 1;
+    unsigned char sizes[32];
     unsigned long long double_mask = 0ULL;
 
     (void)expr_match_punct(parser, "(");
     if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
         int explicit_arg_count = 0;
         if (expr_parse_call_arguments(parser, &explicit_arg_count, 31, &double_mask,
-                                      function_wide_parameters(parser->state, name)) != 0) {
+                                      function_wide_parameters(parser->state, name), sizes + 1) != 0) {
             return -1;
         }
         arg_count += explicit_arg_count;
@@ -1319,7 +1330,7 @@ static int emit_named_object_call_to_pushed_address(ExprParser *parser, const ch
     }
 
     double_mask <<= 1U;
-    if (emit_move_call_arguments(parser->state, arg_count, double_mask) != 0) {
+    if (emit_move_call_arguments(parser->state, &arg_count, double_mask, sizes, 1) != 0) {
         return -1;
     }
     if (!backend_is_aarch64(parser->state)) {
@@ -1366,6 +1377,7 @@ static int emit_named_object_call_to_pushed_address(ExprParser *parser, const ch
         }
     }
 
+    if (arm_save_result(parser->state, function_return_type(parser->state, name), arg_count)) return -1;
     return emit_cleanup_call_arguments(parser->state, arg_count);
 }
 
@@ -1428,10 +1440,11 @@ static int expr_parse_primary(ExprParser *parser) {
             {
                 int arg_count = 0;
                 unsigned long long double_mask = 0ULL;
+                unsigned char sizes[32];
 
                 (void)expr_match_punct(parser, "(");
                 if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
-                    if (expr_parse_call_arguments(parser, &arg_count, 32, &double_mask, 0) != 0) {
+                    if (expr_parse_call_arguments(parser, &arg_count, 32, &double_mask, 0, sizes) != 0) {
                         return -1;
                     }
                 }
@@ -1439,7 +1452,7 @@ static int expr_parse_primary(ExprParser *parser) {
                     return -1;
                 }
 
-                if (emit_move_call_arguments(parser->state, arg_count, double_mask) != 0) {
+                if (emit_move_call_arguments(parser->state, &arg_count, double_mask, sizes, 0) != 0) {
                     return -1;
                 }
 
@@ -1684,8 +1697,8 @@ static int expr_parse_unary(ExprParser *parser) {
 
                 rt_copy_string(name, sizeof(name), parser->current.text);
                 local_index = find_local(parser->state, name);
-                if (!backend_is_aarch64(parser->state) && local_index >= 0 &&
-                    parser->state->locals[local_index].cached_register >= 0) {
+                if (local_index >= 0 && parser->state->locals[local_index].cached_register >= 0 &&
+                    (!backend_is_aarch64(parser->state) || !parser->state->locals[local_index].pointer_depth)) {
                     expr_next(parser);
                     return emit_identifier_incdec(parser->state, name, delta, 0);
                 }

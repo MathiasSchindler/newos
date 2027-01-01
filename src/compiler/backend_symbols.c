@@ -374,6 +374,8 @@ int add_function_name(BackendState *state, const char *name, int global, const c
     state->functions[state->function_count].needs_callret = 0;
     state->functions[state->function_count].callret_bytes = 0;
     state->functions[state->function_count].has_call = 0;
+    state->functions[state->function_count].has_loop = 0;
+    state->functions[state->function_count].arm_scalar_leaf = 0;
     state->functions[state->function_count].unused_param_mask = 0;
     state->functions[state->function_count].wide_param_mask = 0;
     state->functions[state->function_count].cached_param_mask = 0;
