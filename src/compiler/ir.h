@@ -35,6 +35,7 @@ int compiler_ir_emit_function_end(CompilerIr *ir, const char *name);
 int compiler_ir_emit_constant(CompilerIr *ir, const char *name, long long value);
 int compiler_ir_emit_decl(CompilerIr *ir, const char *storage, int is_function, const CompilerType *type, const char *name);
 int compiler_ir_emit_assign(CompilerIr *ir, const char *name, const char *expr);
+int compiler_ir_emit_initializer(CompilerIr *ir, const char *name, const char *expr);
 int compiler_ir_emit_eval(CompilerIr *ir, const char *expr);
 int compiler_ir_emit_return(CompilerIr *ir, const char *expr);
 int compiler_ir_emit_branch_zero(CompilerIr *ir, const char *expr, const char *label);

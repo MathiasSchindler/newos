@@ -59,6 +59,7 @@ typedef struct {
     char continue_labels[COMPILER_MAX_LOOP_DEPTH][COMPILER_TYPEDEF_NAME_CAPACITY];
     size_t loop_depth;
     size_t initializer_depth;
+    int expression_lvalue;
     CompilerAggregateLayout aggregate_layouts[COMPILER_MAX_AGGREGATE_LAYOUTS];
     size_t aggregate_layout_count;
     CompilerAggregateField aggregate_fields[COMPILER_MAX_AGGREGATE_FIELDS];

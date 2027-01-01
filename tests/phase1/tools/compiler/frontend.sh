@@ -67,7 +67,7 @@ int main(void) {
 }
 EOF
 "$TEST_BIN_DIR/ncc" --dump-ir "$WORK_DIR/typed_inline.c" > "$WORK_DIR/typed_inline.ir"
-assert_file_contains "$WORK_DIR/typed_inline.ir" '^ret 16$' "typed call folding or scope propagation lost unsigned wrap"
+assert_file_contains "$WORK_DIR/typed_inline.ir" '^ret 16U$' "typed call folding or scope propagation lost unsigned wrap"
 if grep -Eq 'store seed|decl local obj unsigned int seed|^func mix ' "$WORK_DIR/typed_inline.ir"; then
     fail "compiler retained a dead store, propagated local or fully inlined static helper"
 fi

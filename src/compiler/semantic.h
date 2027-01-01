@@ -28,6 +28,8 @@ typedef struct {
     int pointer_to_array;
     int is_unsigned;
     int is_volatile;
+    int is_bool;
+    const char *signature;
     unsigned long long array_length;
     unsigned long long array_inner_length;
     unsigned long long array_stride;

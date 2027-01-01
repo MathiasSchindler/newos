@@ -125,7 +125,7 @@ static int identifier_looks_like_type(const char *name) {
     if ((name[0] >= 'A' && name[0] <= 'Z') && !name_looks_like_macro_constant(name)) {
         return 1;
     }
-    if (names_equal(name, "void") || names_equal(name, "char") || names_equal(name, "short") ||
+    if (names_equal(name, "_Bool") || names_equal(name, "void") || names_equal(name, "char") || names_equal(name, "short") ||
         names_equal(name, "int") || names_equal(name, "long") || names_equal(name, "signed") ||
         names_equal(name, "unsigned") || names_equal(name, "float") || names_equal(name, "double") ||
         names_equal(name, "const") || names_equal(name, "volatile") ||
@@ -205,7 +205,10 @@ int expr_looks_like_compound_literal(ExprParser *parser) {
                    names_equal(snapshot.current.text, "{");
         }
         if (snapshot.current.kind == EXPR_TOKEN_IDENTIFIER) {
-            if (identifier_looks_like_type(snapshot.current.text) || expect_tag_name) {
+            char tag[128] = "struct:";
+            rt_copy_string(tag + 7, sizeof(tag) - 7, snapshot.current.text);
+            if (identifier_looks_like_type(snapshot.current.text) || expect_tag_name ||
+                lookup_aggregate_size(snapshot.state, tag) > 0) {
                 saw_typeish = 1;
                 expect_tag_name = names_equal(snapshot.current.text, "struct") ||
                                   names_equal(snapshot.current.text, "union") ||
@@ -567,6 +570,101 @@ void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size
     }
 }
 
+/* Inspect an expression without lowering it. Stop at the containing
+   delimiter; calls and subscripts are consumed by the postfix type walker. */
+static int value_precedence(const char *op) {
+    if (names_equal(op, "||")) return 1;
+    if (names_equal(op, "&&")) return 2;
+    if (names_equal(op, "|")) return 3;
+    if (names_equal(op, "^")) return 4;
+    if (names_equal(op, "&")) return 5;
+    if (names_equal(op, "==") || names_equal(op, "!=")) return 6;
+    if (names_equal(op, "<") || names_equal(op, ">") || names_equal(op, "<=") || names_equal(op, ">=")) return 7;
+    if (names_equal(op, "<<") || names_equal(op, ">>")) return 8;
+    if (names_equal(op, "+") || names_equal(op, "-")) return 9;
+    if (names_equal(op, "*") || names_equal(op, "/") || names_equal(op, "%")) return 10;
+    return 0;
+}
+
+static void promote(char *type) {
+    if (!text_contains(type, "*") && !text_contains(type, "[") &&
+        (text_contains(type, "short") || text_contains(type, "char") || names_equal(type, "_Bool")))
+        rt_copy_string(type, 128, "int");
+}
+
+static void common_value_type(BackendState *state, char *lhs, char *rhs, int level, int subtract) {
+    if (level == 1 || level == 2 || level == 6 || level == 7) {
+        rt_copy_string(lhs, 128, "int");
+        return;
+    }
+    int lp = text_contains(lhs, "*") || text_contains(lhs, "[");
+    int rp = text_contains(rhs, "*") || text_contains(rhs, "[");
+    if (lp || rp) {
+        rt_copy_string(lhs, 128, lp && rp && subtract ? "long" : "void*");
+        return;
+    }
+    promote(lhs);
+    promote(rhs);
+    if (level == 8) return;
+    if (names_equal(lhs, "double") || names_equal(rhs, "double")) {
+        rt_copy_string(lhs, 128, "double");
+        return;
+    }
+    long long a = type_storage_bytes_text(state, lhs);
+    long long b = type_storage_bytes_text(state, rhs);
+    if (b > a || (b == a && type_is_unsigned_like(rhs))) rt_copy_string(lhs, 128, rhs);
+}
+
+static void infer_value(ExprParser *p, char *type, int min, unsigned depth) {
+    type[0] = '\0';
+    if (depth > 64) return;
+    if (expr_looks_like_compound_literal(p)) {
+        expr_infer_result_type(p, type, 128);
+    } else if (expr_looks_like_cast(p)) {
+        char ignored[128];
+        expr_copy_cast_type_text(p, type, 128);
+        if (!expr_match_punct(p, ")")) return;
+        infer_value(p, ignored, 11, depth + 1);
+    } else if (expr_match_punct(p, "(")) {
+        infer_value(p, type, 1, depth + 1);
+        while (expr_match_punct(p, ",")) infer_value(p, type, 1, depth + 1);
+        if (!expr_match_punct(p, ")")) return;
+    } else if (p->current.kind == EXPR_TOKEN_PUNCT &&
+               (expr_is_incdec_text(p->current.text) || names_equal(p->current.text, "!") ||
+                names_equal(p->current.text, "~") || names_equal(p->current.text, "-") || names_equal(p->current.text, "+"))) {
+        int logical = names_equal(p->current.text, "!");
+        int update = expr_is_incdec_text(p->current.text);
+        expr_next(p);
+        infer_value(p, type, 11, depth + 1);
+        if (logical) rt_copy_string(type, 128, "int");
+        else if (!update) promote(type);
+    } else {
+        expr_infer_result_type(p, type, 128);
+    }
+    if (p->current.kind == EXPR_TOKEN_PUNCT && expr_is_incdec_text(p->current.text)) expr_next(p);
+    while (p->current.kind == EXPR_TOKEN_PUNCT) {
+        int level = value_precedence(p->current.text);
+        if (!level || level < min) break;
+        int subtract = names_equal(p->current.text, "-");
+        char rhs[128];
+        expr_next(p);
+        infer_value(p, rhs, level + 1, depth + 1);
+        if (!rhs[0]) return;
+        common_value_type(p->state, type, rhs, level, subtract);
+    }
+    if (min == 1 && expr_match_punct(p, "?")) {
+        char rhs[128];
+        infer_value(p, type, 1, depth + 1);
+        if (!expr_match_punct(p, ":")) return;
+        infer_value(p, rhs, 1, depth + 1);
+        common_value_type(p->state, type, rhs, 0, 0);
+    }
+}
+
+void expr_value_type(ExprParser *p, char *type, int min) {
+    infer_value(p, type, min, 0);
+}
+
 static int scale_shift_amount(int scale) {
     int shift = 0;
     int value = 1;
@@ -747,6 +845,8 @@ long long guess_identifier_size(const BackendState *state, const char *name) {
     long long size_guess;
 
     if (local_index >= 0) {
+        if (!state->locals[local_index].is_array && state->locals[local_index].pointer_depth &&
+            text_contains(state->locals[local_index].type_text, "[")) return 8;
         size_guess = type_storage_bytes_text(state, state->locals[local_index].type_text);
         if (size_guess > 0) {
             return size_guess;

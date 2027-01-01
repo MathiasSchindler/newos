@@ -378,6 +378,7 @@ int add_function_name(BackendState *state, const char *name, int global, const c
     state->functions[state->function_count].arm_scalar_leaf = 0;
     state->functions[state->function_count].unused_param_mask = 0;
     state->functions[state->function_count].wide_param_mask = 0;
+    state->functions[state->function_count].signature[0] = '\0';
     state->functions[state->function_count].cached_param_mask = 0;
     state->functions[state->function_count].cached_local_mask = 0;
     state->functions[state->function_count].cached_param_count = 0;
@@ -415,6 +416,11 @@ unsigned long long function_wide_parameters(const BackendState *state, const cha
 int function_returns_object(const BackendState *state, const char *name) {
     int index = find_function_index(state, name);
     return index >= 0 ? state->functions[index].returns_object : 0;
+}
+
+const char *function_signature(const BackendState *state, const char *name) {
+    int index = find_function_index(state, name);
+    return index < 0 ? "" : state->functions[index].signature;
 }
 
 const char *function_return_type(const BackendState *state, const char *name) {
@@ -456,7 +462,7 @@ int add_constant(BackendState *state, const char *name, long long value) {
     int existing = find_constant(state, name);
 
     if (existing >= 0) {
-        state->constants[existing].value = value;
+        state->constants[existing].integer.value = value;
         return 0;
     }
 
@@ -466,7 +472,8 @@ int add_constant(BackendState *state, const char *name, long long value) {
     }
 
     rt_copy_string(state->constants[state->constant_count].name, sizeof(state->constants[state->constant_count].name), name);
-    state->constants[state->constant_count].value = value;
+    state->constants[state->constant_count].integer.value = value;
+    state->constants[state->constant_count].integer.type = IR_INT;
     remember_constant_index(state, name, (unsigned int)state->constant_count);
     state->constant_count += 1U;
     return 0;
@@ -653,8 +660,6 @@ int add_global(
     rt_copy_string(state->globals[state->global_count].name, sizeof(state->globals[state->global_count].name), name);
     rt_copy_string(state->globals[state->global_count].type_text, sizeof(state->globals[state->global_count].type_text), type_text != 0 ? type_text : "");
     state->globals[state->global_count].init_text = "";
-    state->globals[state->global_count].init_value = 0;
-    state->globals[state->global_count].initialized = 0;
     state->globals[state->global_count].is_array = is_array;
     state->globals[state->global_count].pointer_depth = pointer_depth;
     state->globals[state->global_count].char_based = char_based;
@@ -761,35 +766,6 @@ int allocate_indirect_object_local(BackendState *state,
         return -1;
     }
 
-    return 0;
-}
-
-int allocate_cached_indirect_object_local(BackendState *state,
-                                          const char *name,
-                                          const char *type_text,
-                                          int object_bytes,
-                                          int char_based,
-                                          int prefers_word_index,
-                                          int cached_register) {
-    if (state->local_count >= COMPILER_BACKEND_MAX_LOCALS) {
-        backend_set_error(state->backend, "too many local variables for backend");
-        return -1;
-    }
-
-    rt_copy_string(state->locals[state->local_count].name, sizeof(state->locals[state->local_count].name), name);
-    rt_copy_string(state->locals[state->local_count].type_text, sizeof(state->locals[state->local_count].type_text), type_text != 0 ? type_text : "");
-    state->locals[state->local_count].symbol_name[0] = '\0';
-    state->locals[state->local_count].offset = 0;
-    state->locals[state->local_count].stack_bytes = object_bytes > 0 ? object_bytes : BACKEND_STRUCT_STACK_BYTES;
-    state->locals[state->local_count].is_array = 1;
-    state->locals[state->local_count].pointer_depth = 0;
-    state->locals[state->local_count].char_based = char_based;
-    state->locals[state->local_count].prefers_word_index = prefers_word_index;
-    state->locals[state->local_count].static_storage = 0;
-    state->locals[state->local_count].cached_register = cached_register;
-    state->locals[state->local_count].indirect_object = 1;
-    remember_local_index(state, name, (unsigned int)state->local_count);
-    state->local_count += 1U;
     return 0;
 }
 

@@ -247,7 +247,7 @@ static void format_layout_type(const CompilerType *type, char *buffer, size_t bu
     if (type->base == COMPILER_BASE_VOID) {
         base = "void";
     } else if (type->base == COMPILER_BASE_CHAR) {
-        base = "char";
+        base = type->is_bool ? "_Bool" : "char";
     } else if (type->base == COMPILER_BASE_DOUBLE) {
         base = "double";
     } else if (type->base == COMPILER_BASE_STRUCT) {
@@ -365,7 +365,8 @@ static int emit_pending_aggregate_layout(CompilerParser *parser, const CompilerT
         }
         format_layout_type(&parser->aggregate_fields[i].type, type_text, sizeof(type_text));
         if (parser->aggregate_fields[i].bit_width) {
-            rt_copy_string(type_text, sizeof(type_text), "unsigned int:");
+            rt_copy_string(type_text, sizeof(type_text), parser->aggregate_fields[i].type.is_unsigned ?
+                           "unsigned int:" : "int:");
             rt_unsigned_to_string(parser->aggregate_fields[i].bit_offset, digits, sizeof(digits));
             rt_copy_string(type_text + rt_strlen(type_text), sizeof(type_text) - rt_strlen(type_text), digits);
             rt_copy_string(type_text + rt_strlen(type_text), sizeof(type_text) - rt_strlen(type_text), ":");
@@ -482,13 +483,14 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
             }
 
             if (current_is_punct(parser, ":")) {
-                if (!member_type.is_unsigned || member_type.base != COMPILER_BASE_INT || field_size != 4 ||
+                if (member_type.base != COMPILER_BASE_INT || field_size != 4 ||
                     member_type.is_array || member_type.pointer_depth || advance(parser) ||
                     parse_integer_constant_expression(parser, &width) || width < 1 || width > 32) {
-                    set_error(parser, "expected unsigned int bit-field of width 1 to 32");
+                    set_error(parser, "expected int bit-field of width 1 to 32");
                     return -1;
                 }
             }
+            if (!width && packed_bits && !is_union) layout->size_bytes -= (32 - packed_bits) / 8;
             if (!width || packed_bits + width > 32 || is_union) packed_bits = 0;
             if (packed_bits) {
                 offset = layout->size_bytes - 4;

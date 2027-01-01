@@ -105,6 +105,16 @@ static int parse_signed_value(const char *text, long long *value_out) {
     return 0;
 }
 
+int object_writer_split_addend(char *name, int64_t *addend) {
+    *addend = 0;
+    char *p = name;
+    while (*p && *p != '+' && *p != '-') ++p;
+    if (!*p) return 0;
+    if (p == name || parse_signed_value(p, addend)) return -1;
+    *p = '\0';
+    return 0;
+}
+
 static int parse_symbol_operand(const char *text, char *name_out, size_t name_size) {
     size_t length = 0U;
 
@@ -1722,6 +1732,11 @@ static int assemble_from_source(ObjectAssembler *assembler, const CompilerSource
                     return -1;
                 }
             } else if (parse_symbol_operand(line + 6, name, sizeof(name)) == 0) {
+                int64_t addend;
+                if (object_writer_split_addend(name, &addend)) {
+                    set_error(assembler->writer, "invalid .quad symbol addend");
+                    return -1;
+                }
                 int symbol_index = object_writer_get_symbol(assembler, name);
                 size_t offset = assembler->data_size;
 
@@ -1731,7 +1746,7 @@ static int assemble_from_source(ObjectAssembler *assembler, const CompilerSource
                 if (!assembler->symbols[symbol_index].defined) {
                     assembler->symbols[symbol_index].global = 1;
                 }
-                if (object_writer_add_relocation(assembler, OBJECT_SECTION_DATA, name, offset, R_X86_64_64, 0) != 0) {
+                if (object_writer_add_relocation(assembler, OBJECT_SECTION_DATA, name, offset, R_X86_64_64, addend) != 0) {
                     return -1;
                 }
             } else {

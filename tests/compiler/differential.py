@@ -11,6 +11,63 @@ import tempfile
 
 
 CASES = {
+    "switch_match": "int x=0; switch(3){case 1:x=1;break;case 3:x=7;break;default:x=11;}return x;",
+    "switch_continue": """
+        int n=0;
+        for(int i=0;i<4;++i) {
+            switch(i) {
+                case 0: continue;
+                case 1: n+=2;
+                case 2: switch(i) {case 2:n+=4;break;default:n+=8;} break;
+                default: ++n;
+            }
+            ++n;
+        }
+        return n;
+    """,
+    "ptr_inc": "int a[4]; int *p=a; p++; return p==&a[1];",
+    "ptr_prefix": "int a[3]; int *p=a; ++p; return p==&a[1];",
+    "ptr_add": "int a[4]; int *p=a; p+=2; return p==&a[2];",
+    "ptr_compound": "long a[5]; long *p=&a[2]; p-=2; return p==a;",
+    "ptr_arith": "long a[5]; long *p=a; int n=2; return p+n==&a[2];",
+    "ptr_right": "int a[5]; return 2+a==&a[2];",
+    "ptr_sub": "int a[4]; return &a[3]-&a[0];",
+    "alias_update": "int x=3; int *p=&x; x=4; (*p)++; return x;",
+    "alias_compound": "int x=3; int *p=&x; x=4; int y=(*p+=2); return x+y;",
+    "array_designators": "int x[6]={[3]=7,[1]=2}; return x[3]+x[1];",
+    "array_partial": "int x[2][3]={{1,2},{3}}; return x[1][0]+x[0][2];",
+    "align": "struct A {char a; int b;}; return sizeof(struct A);",
+    "bool": "_Bool x=42; return x;",
+    "pre_wrap": "unsigned char x=255; int y=++x; return (y==0)*2+(x==0);",
+    "post_wrap": "unsigned char x=255; int y=x++; return (y==255)*2+(x==0);",
+    "signed_bitfield": "struct A{int x:4;}; struct A a={-1}; return a.x<0;",
+    "bitfield_assignment": "struct A{int x:4;};struct A a={0};return (a.x=-1)<0;",
+    "bool_update": "_Bool x=1; ++x; return x;",
+    "mixed_compound": "int x=3; x*=1.5; return x;",
+    "double_array": "double a[2]={1,2}; return a[1]==2.0;",
+    "embedded_nul": r'char a[3]="a\0b";return a[2];',
+    "conditional_type": "int x=1; return (x ? -1 : 1U)>0;",
+    "sizeof_no_eval": "int x=7; int n=sizeof(x++); return x+n;",
+    "sizeof_cast": "return sizeof((unsigned char)123);",
+    "sizeof_string": r'return sizeof("a\0b");',
+    "sizeof_unary": "return sizeof -1;",
+    "sizeof_promote": "unsigned char x=7; return sizeof(x+1);",
+    "sizeof_comparison": "long x=7; return sizeof(x<0);",
+    "array_bound": "int a[1+2*3]; return sizeof(a);",
+    "double_assign": "double d=3; return d==3.0;",
+    "double_cmp": "double d=-1.0; return d<0;",
+    "fp_int": "double d=4294967296.0; return (unsigned long)d==4294967296UL;",
+    "fp_not": "double d=-0.0; return !d;",
+    "fp_zero": "double d=-0.0; return d?3:4;",
+    "fp_logic": "double d=-0.0; return (d||0)+2*(1&&d)+4*(1||d);",
+    "literal_double": "double x=1.25; return (int)(x+2);",
+    "volatile_read": "volatile int x=1; (void)x; return 2;",
+    "compound_wrap": "unsigned x=4294967295U; x+=1; return x==0;",
+    "compact_cast": "unsigned x=256; return (unsigned char)(x+3);",
+    "shift_promote": "unsigned char x=1; return (x<<16)==65536;",
+    "zero_mul": "int x=0; int y=0*x++; return x+y;",
+    "zero_trip": "int s=1; for(int i=1;i<1;i++)s++; return s;",
+    "remainder": "int x=-9; int y=4; return x%y==-1;",
     "pointers": "char *p[16]; return sizeof(p) + sizeof(p[0]) + ((char *)&p[1] - (char *)&p[0]);",
     "matrix": "int a[3][5]; return sizeof(a) + sizeof(a[1]) + sizeof(a[1][2]);",
     "sizes": "return sizeof(1U + 2U) + 10*sizeof(1U + 2ULL) + sizeof(1ULL < 2ULL);",
@@ -55,6 +112,72 @@ CASES = {
 }
 
 PROGRAMS = {
+    "switch_call": """
+        int f(int v) {int n=0; switch(v){case 3:n=7;break;default:n=1;} return n;}
+        int main(void){return 11+f(3)+f(2);}
+    """,
+    "switch_unsigned": """
+        int f(unsigned v){switch(v){case -1:return 5;case 2+3:return 2;}return 3;}
+        int main(void){return 10*f(-1)+f(5);}
+    """,
+    "pointer_index": """
+        int f(int *p,int n){int s=0;for(int i=0;i<n;++i)s+=*p++;return s;}
+        int main(void){int a[3]={1,2,3};return f(a,3);}
+    """,
+    "index_neg": "int f(int *p,int i){return p[i];} int main(void){int a[3]={11,22,33};return f(&a[1],-1);}",
+    "arr_param": "int f(int a[12]){return sizeof(a);} int main(void){int a[12];return f(a);}",
+    "inline_narrow": """
+        static unsigned char small(int x){int t=x+1;return t;}
+        int main(void){int y=small(256);return y==1;}
+    """,
+    "inline_shadow": """
+        static int a=7; static int f(int x){int y=x+a;return y;}
+        int main(void){int a=2; int y=f(1); return y;}
+    """,
+    "inline_static": """
+        static int f(void){static int v=1;v++;return v;}
+        int main(void){int a=f();int b=f();return 10*a+b;}
+    """,
+    "static_counter": """
+        int tick(void){static int x=5;return ++x;}
+        int main(void){int a=tick();int b=tick();return 10*a+b;}
+    """,
+    "static_packed": "static struct X {unsigned a:3,b:5;} x={3,5}; int main(void){return x.a+x.b;}",
+    "static_braced": "static int x={3};int main(void){return x;}",
+    "static_enum": "enum {N=2}; static int x[]={[N]=N+1}; int main(void){return sizeof(x)+x[2];}",
+    "static_addend": "static int x[4]; static int *p=x+2; int main(void){return p==&x[2];}",
+    "static_address": "static int x=7; static int *p=&x; int main(void){return p==&x;}",
+    "static_literal": 'static const char *p="hello"; int main(void){return p[1];}',
+    "static_array": 'static const char *p[]={"abc","def"}; int main(void){return p[1][0];}',
+    "static_bits": "static unsigned v[2]={1U<<5,1+2}; int main(void){return v[0]+v[1];}",
+    "static_designated": "struct S{int a,b;}; static struct S s={.b=7,.a=3}; int main(void){return s.a+10*s.b;}",
+    "static_fp": "static double x=1.5; int main(void){return x==1.5;}",
+    "static_index": "static unsigned char x[8]={[5]=42,[2]=7}; int main(void){return x[5]+x[2]+x[3];}",
+    "static_partial": "static int a[4]={1,2}; int main(void){return a[0]+a[1]+a[2]+a[3];}",
+    "enum_init": "enum {K=2}; int main(void){int a[3]={[K]=17};return a[2];}",
+    "u64ret": "unsigned long long f(void){return 9223372036854775808ULL;} int main(void){return f()!=0;}",
+    "fn_ptr": "static int f(int x){return x+2;} int main(void){int (*p)(int)=f;return p(2);}",
+    "fn_ptr_global": "static int f(int x){return x+2;} static int (*p)(int)=f; int main(void){return p(2);}",
+    "volatile_member": "typedef struct{volatile int k;} T; int main(void){T x={3};x.k=x.k;return x.k;}",
+    "char_inc": "int f(unsigned char x){return ++x;} int main(void){return f(255)==0;}",
+    "small_arg": "int f(unsigned char c){return c;} int main(void){return f(257)==1;}",
+    "unsigned_arg": "unsigned long f(unsigned x){return x;} int main(void){return f(-1)==4294967295UL;}",
+    "unsigned_compare": "int f(unsigned short x){return x < -1;} int main(void){return f(2);}",
+    "short_promote": "int f(unsigned short x){return ~x==-3;} int main(void){return f(2);}",
+    "mixed_widen": "long f(unsigned a,int b){return a+b;} int main(void){return f(1U,-2)==4294967295L;}",
+    "wide_div": "unsigned long f(unsigned n){return (n+4294967295U)/2U;} int main(void){return f(3)==1;}",
+    "implicit_double": "double f(double d){return d+1.0;} int main(void){return f(2)==3.0;}",
+    "ret_double": "double f(void){return 5;} int main(void){return f()==5.0;}",
+    "mixed_double": "double f(int i,double d){return i+d;} int main(void){return f(3,1.5)==4.5;}",
+    "const_spill": """
+        int f(int a,int b,int c,int d,int e,int f,int g,int h,long i,int j){return i==7 && j==8;}
+        int main(void){return f(1,2,3,4,5,6,7,8,7,8);}
+    """,
+    "struct_return": """
+        typedef struct{long a,b;} P;
+        P f(long a){return (P){a,a+1};}
+        int main(void){P p=f(3);return p.a+p.b;}
+    """,
     "register_loop": """
         unsigned tally(const unsigned *a,unsigned n) {
             unsigned s=3;
@@ -175,10 +298,38 @@ PROGRAMS = {
 }
 
 
+INVALID = {
+    "undeclared": "int main(void){return missing;}",
+    "bad_lvalue": "int main(void){1=2;return 0;}",
+    "wrong_arity": "int f(int); int main(void){return f(1,2);}",
+    "implicit_call": "int main(void){return mystery(2);}",
+    "bad_deref": "int main(void){int n=4; return *n;}",
+    "duplicate_case": "int f(int i){switch(i){case 1:return 0;case 1:return 2;}return 1;}",
+    "duplicate_default": "int f(int i){switch(i){default:return 0;default:return 2;}}",
+    "converted_case": "int f(unsigned i){switch(i){case -1:return 1;case 4294967295U:return 2;}return 0;}",
+    "too_many_inits": "int a[2]={1,2,3};",
+    "array_size": "int a[-1];",
+    "bad_number": "int i=23zzz;",
+    "bad_string": "char *p=4;",
+    "incompatible": "int f(int a);double f(double a){return a;}",
+    "bad_suffix": "int x=1UU;",
+    "bad_break": "int main(void){break;return 2;}",
+    "bad_continue": "int f(int i){switch(i){default:continue;}return 1;}",
+    "bad_return": "int main(void){return;}",
+}
+
+
 def programs():
     for name, body in CASES.items():
         yield name, "int main(void) {" + body + "}"
     yield from PROGRAMS.items()
+    for size, fields, values in ((12, "int x,y,z", "1,2,3"), (16, "long x,y", "1,2"),
+                                 (24, "long x,y,z", "1,2,3")):
+        yield f"struct_copy{size}", f"""
+            typedef struct {{ {fields}; }} T;
+            int f(T x){{x.y=11;return x.y;}}
+            int main(void){{T x={{{values}}};int n=f(x);return x.y+n;}}
+        """
     rng = random.Random(4648)
     for i in range(8):
         a, b, c = (rng.getrandbits(32) for _ in range(3))
@@ -219,6 +370,41 @@ def assembly(args, source):
     return output.read_text()
 
 
+def check_switch_joins(asm):
+    """Compare stack deltas on all paths through the single-function switch fixtures."""
+    lines = [line.strip() for line in asm.splitlines() if line.strip()]
+    labels = {line[:-1]: i for i, line in enumerate(lines) if line.endswith(":")}
+    depths = {}
+    pending = [(0, 0)]
+    joins = 0
+    while pending:
+        i, depth = pending.pop()
+        if i in depths:
+            if depths[i] != depth:
+                raise RuntimeError(f"{lines[i]} reached at stack depths {depths[i]} and {depth}")
+            joins += 1
+            continue
+        depths[i] = depth
+        line = lines[i]
+        if line == "ret":
+            continue
+        if line.startswith("pushq "):
+            depth += 8
+        elif line.startswith("popq "):
+            depth -= 8
+        adjust = re.fullmatch(r"(sub|add)(?: sp, sp, #(\d+)|q \$(\d+), %rsp)", line)
+        if adjust:
+            depth += (1 if adjust[1] == "sub" else -1)*int(adjust[2] or adjust[3])
+        jump = re.fullmatch(r"(j[a-z]+|b(?:\.[a-z]+)?) (\S+)", line)
+        if jump:
+            pending.append((labels[jump[2]], depth))
+            if jump[1] in ("jmp", "b"):
+                continue
+        pending.append((i+1, depth))
+    if not joins:
+        raise RuntimeError("switch fixture did not exercise any control-flow joins")
+
+
 def main():
     target = {("Darwin", "arm64"): "macos-aarch64",
               ("Linux", "x86_64"): "linux-x86_64"}.get((platform.system(), platform.machine()))
@@ -235,7 +421,11 @@ def main():
             source = directory / (name + ".c")
             source.write_text(text + "\n")
             expected = result([reference, "-std=gnu11", "-O2", source], directory / "reference")
-            for flags in ([], ["-fno-inline"], ["-fno-constant-propagation"]):
+            if name in ("switch_match", "switch_continue"):
+                for arch in ("linux-x86_64", "linux-aarch64"):
+                    check_switch_joins(assembly([ncc[0], "--target", arch], source))
+            for flags in ([], ["-fno-inline"], ["-fno-constant-propagation"],
+                          ["-fno-inline", "-fno-constant-propagation"]):
                 count += 1
                 try:
                     actual = result([*ncc, *flags, source], directory / f"test{count}")
@@ -250,13 +440,27 @@ def main():
                 if len(re.findall(loads, asm)) < 3:
                     print("missing volatile reads", asm, file=sys.stderr)
                     failures += 1
+            if name == "volatile_read":
+                asm = assembly(ncc, source)
+                load = r"\bld(?:ur|r)sw x\d+," if target == "macos-aarch64" else r"\bmov(?:slq|l)\s+[^,\n]*\("
+                if not re.search(load, asm):
+                    print("missing discarded volatile read", asm, file=sys.stderr)
+                    failures += 1
             if name == "wrap":
                 default = assembly(ncc, source)
                 for level in ("-O0", "-O2", "-Os"):
                     other = assembly([*ncc, level], source)
                     if not default or default != other:
                         sys.exit(f"{level} assembly differs from default")
-    print(f"{count} native comparisons against {reference}; {failures} failures")
+        for name, text in INVALID.items():
+            source = directory / (name + ".c")
+            source.write_text(text + "\n")
+            for flags in (["-fsyntax-only"], ["-c", "-o", source.with_suffix(".o")]):
+                check = run([*ncc, *flags, source])
+                if check.returncode <= 0 or not check.stderr or source.with_suffix(".o").exists():
+                    print(name, *flags, "expected rejection:", check.returncode, check.stderr, file=sys.stderr)
+                    failures += 1
+    print(f"{count} native comparisons against {reference}; {2*len(INVALID)} diagnostic checks; {failures} failures")
     return int(failures != 0)
 
 

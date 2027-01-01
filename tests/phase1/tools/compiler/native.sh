@@ -166,6 +166,15 @@ if [ "$RUN_TARGET" = "macos-aarch64" ]; then
     cat > "$WORK_DIR/arm_abi_impl.c" <<'EOF'
 typedef struct {long a,b;} Pair;
 typedef struct {long a,b,c;} Triple;
+typedef struct {int x,y,z;} Point;
+Point translate(Point p, int n) {
+    p.z += n;
+    return p;
+}
+long update(Triple t, long delta) {
+    t.b += delta;
+    return t.b;
+}
 Pair adjust(Pair p, long delta) {
     p.a += delta;
     p.b -= delta;
@@ -191,6 +200,9 @@ EOF
     cat > "$WORK_DIR/arm_abi_main.c" <<'EOF'
 typedef struct {long a,b;} Pair;
 typedef struct {long a,b,c;} Triple;
+typedef struct {int x,y,z;} Point;
+extern Point translate(Point p, int n);
+extern long update(Triple t, long delta);
 extern Pair adjust(Pair p, long delta);
 extern Triple triple(long n);
 extern long split(int a,int b,int c,int d,int e,int f,int g,Pair p);
@@ -207,6 +219,12 @@ int main(void) {
     Triple t = triple(17L);
     if (t.a != 17 || t.b != 18 || t.c != 19) return 5;
     if (split(1,2,3,4,5,6,7,p) != 49) return 6;
+    Point v = {1, 2, 3};
+    Point w = translate(v, 7);
+    if (w.x != 1 || w.y != 2 || w.z != 10 || v.z != 3) return 7;
+    if (update(t, 4) != 22 || t.b != 18) return 8;
+    double scale = 3.5;
+    if (affine(2, scale, 1) != 7.0) return 9;
     return 0;
 }
 EOF

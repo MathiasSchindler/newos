@@ -70,6 +70,20 @@ collision may inhibit a rewrite without disabling unrelated optimizations.
 Object layout uses eight-byte pointers on both architectures, independently
 of the stack slots used for temporary values.
 
+Switch dispatch retains the promoted selector in the result register and
+compares it with constant cases without leaving a temporary on the stack.
+Pointer updates use the indexed element stride. Unevaluated `sizeof` operands
+use expression types rather than the width of the first token. The scalar
+conversion path handles `_Bool` and integer/binary64 conversions, including
+both signs of floating zero in truth tests.
+
+`initg` records static storage initialization separately from executable
+`store` instructions. This includes statics declared inside functions.
+Designated elements are placed in storage order, with zero-filled gaps.
+For symbolic addresses, ELF64 uses a RELA addend and Mach-O stores the
+addend in the relocated data. Unsupported initializers are diagnosed during
+data emission, which a syntax-only check does not run.
+
 Each translation unit owns an arena for IR strings. After inlining, the
 optimizer decodes instruction kinds, declaration widths, operand spans and
 function-scoped branch targets. Dropping an edge updates its target count.
@@ -90,11 +104,14 @@ loads, conditional increments and multiply-add or shifted arithmetic. More
 complex expressions use the general lowering path. Short eligible loops
 test at the backedge with an initial jump to preserve zero-trip behavior.
 
-Fixed-argument AArch64 calls allocate integer and binary64 arguments from
-separate register banks. Stack arguments are packed for Darwin or use
-eight-byte Linux slots. Supported flat integer structures of 4, 8 or 16
-bytes use general-purpose registers; indirect results use `x8`. This is
-not a complete implementation of variadic or homogeneous aggregate ABIs.
+`signature` records the fixed parameter classes for direct calls. AArch64
+uses separate integer and binary64 register banks and packs overflow
+arguments by declared width on Darwin or in eight-byte Linux slots.
+Supported flat integer structures of 4, 8, 12 or 16 bytes use general-purpose
+registers when available. For larger indirect arguments, the caller supplies
+a private copy. Indirect results use `x8`. This is not a complete
+implementation of variadic or homogeneous aggregate ABIs. The x86-64
+backend makes a private callee copy for its internal indirect convention.
 
 Assembly and IR dumps use checked buffered output. For AArch64 C object
 output, the backend instead delivers instructions and directives directly

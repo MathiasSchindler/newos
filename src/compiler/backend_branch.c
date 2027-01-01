@@ -243,7 +243,7 @@ static int branch_expr_is_double(BackendState *state, const char *expr) {
     parser.cursor = expr;
     parser.state = state;
     expr_next(&parser);
-    expr_infer_result_type(&parser, type_text, sizeof(type_text));
+    expr_value_type(&parser, type_text, 1);
     return text_contains(type_text, "double") &&
            !text_contains(type_text, "*") && !text_contains(type_text, "[");
 }

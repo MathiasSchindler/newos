@@ -893,13 +893,13 @@ static int lto_rewrite_store_line(CompilerIr *ir, size_t index, const CompilerLt
     rewritten[0] = '\0';
     if (replacement == 0) {
         size_t name_length = (size_t)((expr - 4) - name);
-        if (lto_append_text(rewritten, sizeof(rewritten), &offset, "store ") != 0 ||
+        if (lto_append_span(rewritten, sizeof(rewritten), &offset, line, 6) != 0 ||
             lto_append_span(rewritten, sizeof(rewritten), &offset, name, name_length) != 0 ||
             lto_append_text(rewritten, sizeof(rewritten), &offset, " <- ") != 0 ||
             lto_append_text(rewritten, sizeof(rewritten), &offset, rewritten_expr) != 0) {
             return -1;
         }
-    } else if (lto_append_text(rewritten, sizeof(rewritten), &offset, "store ") != 0 ||
+    } else if (lto_append_span(rewritten, sizeof(rewritten), &offset, line, 6) != 0 ||
                lto_append_text(rewritten, sizeof(rewritten), &offset, replacement) != 0 ||
                lto_append_text(rewritten, sizeof(rewritten), &offset, " <- ") != 0 ||
                lto_append_text(rewritten, sizeof(rewritten), &offset, rewritten_expr) != 0) {
@@ -938,7 +938,7 @@ static int lto_rewrite_branch_line(CompilerIr *ir, size_t index, const CompilerL
 static int lto_rewrite_module_line(CompilerIr *module, size_t index, const CompilerLtoRenameMap *map) {
     const char *line = module->lines[index];
 
-    if (starts_with(line, "decl ")) {
+    if (starts_with(line, "decl ") || starts_with(line, "signature ")) {
         return lto_rewrite_decl_line(module, index, map);
     }
     if (starts_with(line, "func ")) {
@@ -947,7 +947,7 @@ static int lto_rewrite_module_line(CompilerIr *module, size_t index, const Compi
     if (starts_with(line, "endfunc ")) {
         return lto_rewrite_function_boundary_line(module, index, map, 0);
     }
-    if (starts_with(line, "store ")) {
+    if (starts_with(line, "store ") || starts_with(line, "initg ")) {
         return lto_rewrite_store_line(module, index, map);
     }
     if (starts_with(line, "eval ")) {
@@ -1950,7 +1950,7 @@ static int parse_translation_unit(const CompilerOptions *options) {
         return 1;
     }
 
-    if ((options->dump_ast || options->dump_ir || options->emit_assembly || options->compile_only) && output_path != 0) {
+    if (options->dump_ast && output_path != 0) {
         out_fd = platform_open_write(output_path, 0644U);
         if (out_fd < 0) {
             tool_write_error(options->program_name, "cannot open output ", output_path);
@@ -1997,6 +1997,17 @@ static int parse_translation_unit(const CompilerOptions *options) {
         return 1;
     }
     after_optimize = platform_get_monotonic_time_ns();
+
+    /* Only the AST dumper streams during parsing. A rejected translation
+       unit must not create or truncate an assembly or object output. */
+    if (!should_close && output_path && (options->dump_ir || options->emit_assembly || options->compile_only)) {
+        out_fd = platform_open_write(output_path, 0644U);
+        if (out_fd < 0) {
+            tool_write_error(options->program_name, "cannot open output ", output_path);
+            return 1;
+        }
+        should_close = 1;
+    }
 
     if (options->dump_ir && compiler_ir_write_dump(&parser.ir, out_fd) != 0) {
         if (should_close) {

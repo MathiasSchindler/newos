@@ -46,6 +46,12 @@ choices are isolated in the backend and target-description layers under
   `-Wno-pedantic` are accepted so existing project make rules keep working
 - the frontend accepts common translation-unit forms used by portable C sources,
   including empty external declarations
+- known prototypes are checked for argument count and conflicting declarations.
+  The frontend diagnoses invalid assignment targets, duplicate switch labels,
+  misplaced `break` and `continue`, and missing values in non-void returns
+- file-scope and local static initializers support integer constant expressions,
+  binary64 literals, strings, symbol addresses with constant offsets, and
+  designated array and structure elements
 
 ## OPTIONS
 
@@ -85,12 +91,14 @@ an individual pass and compare `--dump-ir` or the executable's result.
   links still fall back for cases such as local statics or ambiguous local
   shadowing of file-scope static names
 - not a complete ISO C implementation; the supported subset is aimed at the project's own code
-- bit-fields are limited to named `unsigned int` fields. `__int128` lowering
+- bit-fields are limited to named signed and unsigned `int` fields in
+  32-bit allocation units. `__int128` lowering
   covers selected integer operations and register arguments, not a complete
   wide-integer ABI or general division
-- AArch64 external calls support fixed integer and binary64 arguments and
-  selected integer structures. Do not assume general interoperability for
-  variadic calls, implicit argument conversions or floating-point aggregates
+- direct calls with known prototypes convert fixed scalar arguments before
+  passing them. AArch64 also supports selected integer structures. Do not
+  assume general interoperability for variadic calls, indirect calls,
+  floating-point aggregates or the x86-64 aggregate calling convention
 - final executable linking usually delegates to the host toolchain, but Linux
   x86-64 `-nostdlib -static` builds can use the in-tree native ELF linker
 - target-specific linker-option compatibility is intentionally small; for

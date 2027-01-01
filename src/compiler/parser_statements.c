@@ -23,6 +23,42 @@ static void pop_loop_labels(CompilerParser *parser) {
     }
 }
 
+static int check_case(CompilerParser *parser, const char *value) {
+    size_t nested = 0;
+    unsigned long long current = 0;
+    int duplicate32 = 0;
+    if (value && rt_parse_uint(value, &current)) return -1;
+    for (size_t i = parser->ir.count; i; --i) {
+        const char *line = parser->ir.lines[i - 1];
+        if (!rt_strncmp(line, "func ", 5)) break;
+        if (!rt_strncmp(line, "endswitch", 9)) ++nested;
+        if (!rt_strncmp(line, "switch ", 7)) {
+            if (!nested) {
+                CompilerType selector;
+                if (duplicate32 && !compiler_semantic_lookup_symbol_type(&parser->semantic, line + 7, &selector) &&
+                    !selector.pointer_depth && selector.scalar_bytes <= 4) {
+                    set_error(parser, "duplicate case value after integer conversion");
+                    return -1;
+                }
+                return 0;
+            }
+            --nested;
+        }
+        if (!nested && value && !rt_strncmp(line, "case ", 5)) {
+            unsigned long long previous;
+            if (!rt_parse_uint(line + 5, &previous) && (unsigned int)previous == (unsigned int)current)
+                duplicate32 = 1;
+        }
+        if (!nested && ((value && !rt_strncmp(line, "case ", 5) && !rt_strcmp(line + 5, value)) ||
+                        (!value && !rt_strcmp(line, "default")))) {
+            set_error(parser, value ? "duplicate case value" : "duplicate default label");
+            return -1;
+        }
+    }
+    set_error(parser, "case or default outside switch");
+    return -1;
+}
+
 static int token_is_string_literal_text(const CompilerToken *token, const char *text) {
     size_t text_length = rt_strlen(text);
 
@@ -324,23 +360,13 @@ for_cleanup:
     }
 
     if (current_is_keyword(parser, "case")) {
-        char expr_text[COMPILER_IR_LINE_CAPACITY];
-        const char *expr_start;
-        const char *expr_end;
-
-        if (advance(parser) != 0) {
+        char expr_text[32];
+        long long value;
+        if (advance(parser) || parse_integer_constant_expression(parser, &value) || expect_punct(parser, ":"))
             return -1;
-        }
-        expr_start = parser->current.start;
-        if (parse_expression(parser) != 0) {
-            return -1;
-        }
-        expr_end = parser->current.start;
-        if (expect_punct(parser, ":") != 0) {
-            return -1;
-        }
-        copy_normalized_span(expr_start, expr_end, expr_text, sizeof(expr_text), "0");
-        if (emit_ir_status(parser, compiler_ir_emit_case(&parser->ir, expr_text)) != 0 ||
+        rt_unsigned_to_string((unsigned long long)value, expr_text, sizeof(expr_text));
+        if (check_case(parser, expr_text) ||
+            emit_ir_status(parser, compiler_ir_emit_case(&parser->ir, expr_text)) != 0 ||
             parse_statement(parser) != 0) {
             return -1;
         }
@@ -351,7 +377,7 @@ for_cleanup:
         if (advance(parser) != 0 || expect_punct(parser, ":") != 0) {
             return -1;
         }
-        if (emit_ir_status(parser, compiler_ir_emit_default(&parser->ir)) != 0 || parse_statement(parser) != 0) {
+        if (check_case(parser, 0) || emit_ir_status(parser, compiler_ir_emit_default(&parser->ir)) != 0 || parse_statement(parser) != 0) {
             return -1;
         }
         return 0;
@@ -392,16 +418,15 @@ for_cleanup:
         if (advance(parser) != 0) {
             return -1;
         }
-        if (parser->loop_depth > 0U) {
-            const char *target = rt_strcmp(keyword, "continue") == 0
-                                     ? parser->continue_labels[parser->loop_depth - 1U]
-                                     : parser->break_labels[parser->loop_depth - 1U];
-            if (emit_ir_status(parser, compiler_ir_emit_jump(&parser->ir, target)) != 0) {
-                return -1;
-            }
-        } else if (emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, keyword, "")) != 0) {
+        size_t depth = parser->loop_depth;
+        int continuing = !rt_strcmp(keyword, "continue");
+        while (continuing && depth && !parser->continue_labels[depth - 1][0]) --depth;
+        if (!depth) {
+            set_error(parser, continuing ? "continue outside loop" : "break outside loop or switch");
             return -1;
         }
+        const char *target = continuing ? parser->continue_labels[depth - 1] : parser->break_labels[depth - 1];
+        if (emit_ir_status(parser, compiler_ir_emit_jump(&parser->ir, target))) return -1;
         return expect_punct(parser, ";");
     }
 
@@ -535,7 +560,7 @@ compound_exit:
 
 void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, int dump_ast, int dump_ir, int output_fd) {
     static const char builtin_types[][16] = {
-        "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
+        "_Bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
         "pid_t", "uid_t", "gid_t", "mode_t", "off_t", "time_t",
         "FILE", "DIR", "socklen_t", "sa_family_t", "in_addr_t",
         "nfds_t", "speed_t", "tcflag_t", "sigset_t"
@@ -565,7 +590,11 @@ void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, 
         CompilerType type;
         (void)add_typedef_name(parser, builtin_types[i]);
         compiler_type_init(&type);
-        if (rt_strcmp(builtin_types[i], "size_t") == 0 ||
+        if (!rt_strcmp(builtin_types[i], "_Bool")) {
+            type.base = COMPILER_BASE_CHAR;
+            type.is_bool = 1;
+            type.scalar_bytes = 1;
+        } else if (rt_strcmp(builtin_types[i], "size_t") == 0 ||
             rt_strcmp(builtin_types[i], "ssize_t") == 0 ||
             rt_strcmp(builtin_types[i], "ptrdiff_t") == 0 ||
             rt_strcmp(builtin_types[i], "intptr_t") == 0 ||

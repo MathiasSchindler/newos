@@ -204,8 +204,12 @@ static int directive(ArmObject *obj, char *op, char *arg) {
         size_t width = eq(op, ".byte") ? 1 : eq(op, ".short") ? 2 : eq(op, ".long") ? 4 : eq(op, ".quad") ? 8 : 0;
         if (!width || a->current_section != OBJECT_SECTION_DATA || width > sizeof(a->data) - a->data_size) return -1;
         if (number(arg, &value)) {
-            if (width != 8 || relocation(obj, arg, ARM_ABS64, MACH_ABS)) return -1;
-            value = 0;
+            int64_t addend;
+            if (width != 8 || object_writer_split_addend(arg, &addend) ||
+                relocation(obj, arg, ARM_ABS64, MACH_ABS)) return -1;
+            /* Mach-O stores the addend in the data; ELF uses RELA. */
+            value = obj->darwin ? (uint64_t)addend : 0;
+            if (!obj->darwin) a->relocs[a->reloc_count - 1].addend = addend;
         }
         for (size_t i = 0; i < width; ++i) a->data[a->data_size++] = (unsigned char)(value >> (8 * i));
     }
@@ -325,7 +329,9 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "fmov")) return word(a, (wide ? 0x9e660000U : 0x9e670000U) | dn);
     if (eq(op, "fcmp")) return word(a, 0x1e602000U | d << 5 | n << 16);
     if (eq(op, "scvtf")) return word(a, 0x9e620000U | dn);
+    if (eq(op, "ucvtf")) return word(a, 0x9e630000U | dn);
     if (eq(op, "fcvtzs")) return word(a, 0x9e780000U | dn);
+    if (eq(op, "fcvtzu")) return word(a, 0x9e790000U | dn);
     if ((op[0] == 's' || op[0] == 'u') && op[1] == 'x' && op[2] == 't') {
         unsigned int top = op[3] == 'b' ? 7 : op[3] == 'h' ? 15 : 31;
         return word(a, (wide ? 0x80400000U : 0) | (op[0] == 's' ? 0x13000000U : 0x53000000U) | top << 10 | dn);

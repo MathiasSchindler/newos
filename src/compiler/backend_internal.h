@@ -2,6 +2,7 @@
 #define NEWOS_COMPILER_BACKEND_INTERNAL_H
 
 #include "backend.h"
+#include "ir_internal.h"
 #include "runtime.h"
 #include "tool_util.h"
 
@@ -28,6 +29,7 @@
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
     char return_type[128];
+    char signature[66];
     int global;
     int stack_bytes;
     int returns_object;
@@ -48,8 +50,6 @@ typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
     char type_text[128];
     const char *init_text;
-    long long init_value;
-    int initialized;
     int is_array;
     int pointer_depth;
     int char_based;
@@ -78,11 +78,6 @@ typedef struct {
     char *text;
     size_t length;
 } BackendStringLiteral;
-
-typedef struct {
-    char name[COMPILER_IR_NAME_CAPACITY];
-    long long value;
-} BackendConstant;
 
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
@@ -153,7 +148,7 @@ typedef struct {
     BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];
     BackendGlobal globals[COMPILER_BACKEND_MAX_GLOBALS];
     BackendStringLiteral strings[COMPILER_BACKEND_MAX_STRINGS];
-    BackendConstant constants[COMPILER_BACKEND_MAX_CONSTANTS];
+    IrTrackedValue constants[COMPILER_BACKEND_MAX_CONSTANTS];
     BackendAggregate aggregates[COMPILER_BACKEND_MAX_AGGREGATES];
     BackendAggregateMember aggregate_members[COMPILER_BACKEND_MAX_AGGREGATE_MEMBERS];
     BackendLocal locals[COMPILER_BACKEND_MAX_LOCALS];
@@ -214,6 +209,7 @@ int is_function_name(const BackendState *state, const char *name);
 int function_returns_object(const BackendState *state, const char *name);
 unsigned long long function_wide_parameters(const BackendState *state, const char *name);
 const char *function_return_type(const BackendState *state, const char *name);
+const char *function_signature(const BackendState *state, const char *name);
 int find_global(const BackendState *state, const char *name);
 int find_constant(const BackendState *state, const char *name);
 int add_constant(BackendState *state, const char *name, long long value);
@@ -231,7 +227,6 @@ void reset_local_index(BackendState *state);
 void rebuild_local_index(BackendState *state);
 int allocate_local(BackendState *state, const char *name, const char *type_text, int stack_bytes, int is_array, int pointer_depth, int char_based, int prefers_word_index);
 int allocate_indirect_object_local(BackendState *state, const char *name, const char *type_text, int object_bytes, int char_based, int prefers_word_index);
-int allocate_cached_indirect_object_local(BackendState *state, const char *name, const char *type_text, int object_bytes, int char_based, int prefers_word_index, int cached_register);
 int allocate_cached_local(BackendState *state, const char *name, const char *type_text, int pointer_depth, int char_based, int prefers_word_index, int cached_register);
 int allocate_static_local(BackendState *state, const char *name, const char *symbol_name, const char *type_text, int storage_bytes, int is_array, int pointer_depth, int char_based, int prefers_word_index);
 void build_static_local_symbol_name(const BackendState *state, const char *function_name, const char *name, char *buffer, size_t buffer_size);
@@ -243,13 +238,15 @@ int arm_small_object(const BackendState *state, const char *type);
 int arm_load_object(BackendState *state, int bytes);
 int arm_save_result(BackendState *state, const char *type, int count);
 int arm_stack_slot(int *bytes, int size);
-int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const unsigned char *sizes, int hidden);
+int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const int *sizes, int hidden);
 typedef enum { ARM_VALUE, ARM_DISCARD, ARM_TEST_ONLY, ARM_BACKEDGE, ARM_INCREMENT } ArmUse;
 int arm_try_scalar(BackendState *state, const char *expr, const char *target, const char *branch, ArmUse use);
 const char *lookup_name_type_text(const BackendState *state, const char *name);
 int write_label_name(const BackendState *state, char *buffer, size_t buffer_size, const char *label);
 int emit_pop_to_register(BackendState *state, const char *reg);
 int emit_local_address(BackendState *state, int offset, const char *reg);
+int emit_aarch64_offset_address(BackendState *state, const char *dst_reg, const char *base_reg,
+                                int offset, const char *scratch_reg);
 int emit_load_from_address_into_register(BackendState *state, const char *address_reg, const char *dst_reg, int byte_value);
 int emit_load_from_address_register(BackendState *state, const char *reg, int byte_value);
 int emit_move_value_register(BackendState *state, const char *dst_reg);
@@ -259,10 +256,11 @@ int backend_seed_block_cache_from_register(BackendState *state, int local_index,
 int emit_store_to_address_register(BackendState *state, const char *reg, int byte_value);
 int emit_pop_address_and_store(BackendState *state, int byte_value);
 /* Scalar access widths are at most 8. Bit-field accesses also encode
-   the start and width within an unsigned 32-bit allocation unit. */
+   the start, signedness and width within a 32-bit allocation unit. */
 #define BACKEND_BIT_FIELD(offset, width) (((width) << 8) | (offset))
+#define BACKEND_BIT_SIGNED 128
 #define BACKEND_BIT_WIDTH(access) ((access) >> 8)
-#define BACKEND_BIT_OFFSET(access) ((access) & 255)
+#define BACKEND_BIT_OFFSET(access) ((access) & 31)
 int backend_type_access_size(const char *type_text, int word_index);
 int backend_parse_double_literal_bits(const char *text, long long *bits_out);
 char backend_decode_escaped_char(const char **cursor_inout);
@@ -285,7 +283,7 @@ int add_string_literal(BackendState *state, const char *text);
 int add_string_literal_bytes(BackendState *state, const char *text, size_t length);
 int decl_slot_size(const BackendState *state, const char *type_text);
 int decl_alignment_bytes(const BackendState *state, const char *type_text);
-void maybe_apply_array_initializer_length(char *type_text, size_t type_text_size, const char *expr);
+void maybe_apply_array_initializer_length(BackendState *state, char *type_text, size_t type_text_size, const char *expr);
 int decl_requires_object_storage(const char *type_text);
 int decl_pointer_depth(const char *type_text);
 int decl_char_based(const char *type_text);
@@ -297,7 +295,6 @@ int emit_named_section(BackendState *state,
                        const char *flags,
                        const char *section_type,
                        const char *error_message);
-void collect_global_initializers(BackendState *state, const CompilerIr *ir);
 int emit_globals(BackendState *state);
 int emit_string_literals(BackendState *state);
 int emit_address_of_name(BackendState *state, const char *name);
@@ -346,6 +343,7 @@ int expr_looks_like_compound_literal(ExprParser *parser);
 int expr_looks_like_cast(ExprParser *parser);
 void copy_dereferenced_type(const char *base_type, char *buffer, size_t buffer_size);
 void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size);
+void expr_value_type(ExprParser *parser, char *type, int min);
 int emit_scale_current_value(BackendState *state, int scale);
 int emit_scale_top_of_stack(BackendState *state, int scale);
 int type_is_unsigned_like(const char *type_text);
@@ -362,6 +360,7 @@ int expr_try_cached_identifier_index(ExprParser *parser,
                                      size_t element_type_size);
 int expr_text_looks_unsigned(BackendState *state, const char *expr);
 int emit_expression(BackendState *state, const char *expr);
+int emit_converted_expression(BackendState *state, const char *expr, const char *target);
 int emit_u128_store_expression(BackendState *state, const char *name, const char *expr);
 int emit_u128_eval_expression(BackendState *state, const char *expr);
 int emit_branch_false(BackendState *state, const char *expr, const char *label);

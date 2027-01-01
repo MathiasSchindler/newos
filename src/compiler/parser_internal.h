@@ -7,6 +7,7 @@
 typedef struct {
     char name[COMPILER_TYPEDEF_NAME_CAPACITY];
     int is_function;
+    int function_pointer;
     int is_array;
     int pointer_to_array;
     int pointer_depth;
@@ -17,6 +18,8 @@ typedef struct {
     char parameter_names[64][COMPILER_TYPEDEF_NAME_CAPACITY];
     CompilerType parameter_types[64];
     size_t parameter_count;
+    int prototype;
+    int variadic;
 } CompilerDeclarator;
 
 #define token_text_equals parser_token_text_equals

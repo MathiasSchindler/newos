@@ -92,9 +92,11 @@ static int parse_parameter_declaration(CompilerParser *parser, CompilerDeclarato
         }
     }
 
-    if (owner != 0 &&
-        declarator.name[0] != '\0' &&
-        owner->parameter_count < sizeof(owner->parameter_names) / sizeof(owner->parameter_names[0])) {
+    if (owner) {
+        if (owner->parameter_count >= sizeof(owner->parameter_names) / sizeof(owner->parameter_names[0])) {
+            set_error(parser, "too many function parameters");
+            return -1;
+        }
         rt_copy_string(
             owner->parameter_names[owner->parameter_count],
             sizeof(owner->parameter_names[owner->parameter_count]),
@@ -519,14 +521,17 @@ static int maybe_capture_array_length(CompilerParser *parser, unsigned long long
         return 0;
     }
 
-    if (array_bound_has_conditional(parser)) {
+    if (current_is_punct(parser, "-") || array_bound_has_conditional(parser)) {
         saved_lexer = parser->lexer;
         saved_token = parser->current;
         rt_copy_string(saved_error, sizeof(saved_error), parser->error_message);
         saved_error_line = parser->error_line;
         saved_error_column = parser->error_column;
-        if (parse_integer_constant_expression(parser, &constant_value) == 0 &&
-            current_is_punct(parser, "]") && constant_value > 0) {
+        if (parse_integer_constant_expression(parser, &constant_value) == 0 && current_is_punct(parser, "]")) {
+            if (constant_value <= 0) {
+                set_error(parser, "array bound must be positive");
+                return -1;
+            }
             *value_out = (unsigned long long)constant_value;
             return 0;
         }
@@ -599,14 +604,17 @@ static int maybe_capture_array_length(CompilerParser *parser, unsigned long long
             set_error(parser, "array bound is too large");
             return -1;
         }
-        if (total > 0) {
-            *value_out = (unsigned long long)total;
+        if (total < 0) {
+            set_error(parser, "array bound must be positive");
+            return -1;
         }
+        if (total > 0) *value_out = (unsigned long long)total;
     }
     return 0;
 }
 
 static int parse_parameter_list(CompilerParser *parser, CompilerDeclarator *declarator) {
+    declarator->prototype = 1;
     if (current_is_keyword(parser, "void")) {
         CompilerToken next;
         if (peek_token(parser, &next) == 0 && next.kind == COMPILER_TOKEN_PUNCTUATOR && token_text_equals(&next, ")")) {
@@ -616,6 +624,7 @@ static int parse_parameter_list(CompilerParser *parser, CompilerDeclarator *decl
 
     for (;;) {
         if (current_is_punct(parser, "...")) {
+            declarator->variadic = 1;
             return advance(parser);
         }
 
@@ -655,7 +664,8 @@ static int parse_direct_declarator(CompilerParser *parser, CompilerDeclarator *d
 
     while (current_is_punct(parser, "(") || current_is_punct(parser, "[")) {
         if (current_is_punct(parser, "(")) {
-            declarator->is_function = 1;
+            declarator->function_pointer = parenthesized_pointer;
+            declarator->is_function = !parenthesized_pointer;
             if (advance(parser) != 0) {
                 return -1;
             }
@@ -740,6 +750,19 @@ int parse_declarator(CompilerParser *parser, CompilerDeclarator *declarator, int
     return skip_gnu_attributes(parser) < 0 ? -1 : 0;
 }
 
+/* One ABI class per fixed parameter; a trailing dot starts varargs. */
+static char parameter_class(const CompilerType *type) {
+    if (type->pointer_depth || type->is_array || type->is_function) return 'p';
+    if (type->base == COMPILER_BASE_DOUBLE) return 'd';
+    if (type->base == COMPILER_BASE_STRUCT || type->base == COMPILER_BASE_UNION) return 'a';
+    if (type->is_bool) return 'b';
+    if (type->scalar_bytes == 1) return type->is_unsigned ? 'C' : 'c';
+    if (type->scalar_bytes == 2) return type->is_unsigned ? 'S' : 's';
+    if (type->scalar_bytes == 8) return type->is_unsigned ? 'L' : 'l';
+    if (type->scalar_bytes == 16) return type->is_unsigned ? 'Q' : 'q';
+    return type->is_unsigned ? 'I' : 'i';
+}
+
 static int declare_symbol(
     CompilerParser *parser,
     const CompilerDeclarator *declarator,
@@ -762,6 +785,18 @@ static int declare_symbol(
     symbol_type.array_length = declarator->array_length;
     symbol_type.array_inner_length = declarator->array_inner_length;
     symbol_type.array_stride = declarator->array_stride;
+    if ((declarator->is_function || declarator->function_pointer) && declarator->prototype) {
+        size_t n = declarator->parameter_count;
+        char *codes = rt_arena_alloc(&parser->ir.storage, n + 2);
+        if (!codes) {
+            set_error(parser, "out of memory storing prototype");
+            return -1;
+        }
+        for (size_t i = 0; i < n; ++i) codes[i] = parameter_class(&declarator->parameter_types[i]);
+        if (declarator->variadic) codes[n++] = '.';
+        codes[n] = '\0';
+        symbol_type.signature = codes;
+    }
 
     if (!is_typedef && symbol_type.aggregate_layout_id != 0U && symbol_type.aggregate_name[0] == '\0') {
         /* Untagged objects still need a distinct layout name in the linear IR. */
@@ -819,6 +854,13 @@ static int declare_symbol(
             }
         }
 
+        if (declarator->is_function && !parser->semantic.in_function && symbol_type.signature && *symbol_type.signature) {
+            char note[144];
+            rt_copy_string(note, sizeof(note), symbol_type.signature);
+            rt_copy_string(note + rt_strlen(note), sizeof(note) - rt_strlen(note), " ");
+            rt_copy_string(note + rt_strlen(note), sizeof(note) - rt_strlen(note), declarator->name);
+            if (emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "signature", note))) return -1;
+        }
         if (emit_ir_status(parser, compiler_ir_emit_decl(&parser->ir, storage, declarator->is_function, &symbol_type, declarator->name)) != 0) {
             return -1;
         }
@@ -924,10 +966,25 @@ int parse_declaration_or_function(CompilerParser *parser, int allow_function_bod
                 return -1;
             }
             init_start = parser->current.start;
+            CompilerToken first = parser->current;
             if (parse_initializer(parser) != 0) {
                 return -1;
             }
             copy_normalized_span(init_start, parser->current.start, init_text, sizeof(init_text), "0");
+            if (declarator.is_array && declarator.array_length && !declarator.array_stride &&
+                init_text[0] == '{' && rt_find_byte(init_text, rt_strlen(init_text), '[') == rt_strlen(init_text) &&
+                count_braced_initializer_elements(init_text) > declarator.array_length) {
+                set_error(parser, "excess elements in array initializer");
+                return -1;
+            }
+            if (!declarator.is_array && (declarator.pointer_depth || declared_type.pointer_depth) &&
+                first.kind == COMPILER_TOKEN_NUMBER && first.length == rt_strlen(init_text)) {
+                unsigned long long num;
+                if (!parse_array_length_token_value(&first, &num) && num) {
+                    set_error(parser, "nonzero integer initializer for pointer");
+                    return -1;
+                }
+            }
             if (update_inferred_string_array_length(parser, &declarator, &declared_type, init_text) != 0) {
                 return -1;
             }
@@ -935,7 +992,9 @@ int parse_declaration_or_function(CompilerParser *parser, int allow_function_bod
                 return -1;
             }
             if (declarator.name[0] != '\0' &&
-                emit_ir_status(parser, compiler_ir_emit_assign(&parser->ir, declarator.name, init_text)) != 0) {
+                emit_ir_status(parser, (is_static || !parser->semantic.in_function) ?
+                    compiler_ir_emit_initializer(&parser->ir, declarator.name, init_text) :
+                    compiler_ir_emit_assign(&parser->ir, declarator.name, init_text)) != 0) {
                 return -1;
             }
         }

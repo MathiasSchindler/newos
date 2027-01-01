@@ -1,6 +1,7 @@
 /* Runtime expression and initializer parsing helpers. */
 
 #include "parser_internal.h"
+#include "ir_internal.h"
 
 /* Forward declarations for mutually-recursive static helpers. */
 static int parse_multiplicative_expression(CompilerParser *parser);
@@ -86,6 +87,21 @@ static int parse_primary_expression(CompilerParser *parser) {
         char name[COMPILER_TYPEDEF_NAME_CAPACITY];
         int as_call = 0;
 
+        if (kind == COMPILER_TOKEN_NUMBER) {
+            char text[COMPILER_IR_NAME_CAPACITY];
+            IrInteger value;
+            copy_token_text(&parser->current, text, sizeof(text));
+            int hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+            int floating = 0;
+            for (size_t i = 0; text[i]; ++i)
+                if (text[i] == '.' || (hex ? text[i] == 'p' || text[i] == 'P' : text[i] == 'e' || text[i] == 'E'))
+                    floating = 1;
+            if (!floating && (parser->current.length >= sizeof(text) || ir_evaluate_integer(text, 0, &value))) {
+                set_error(parser, "invalid integer literal");
+                return -1;
+            }
+        }
+        parser->expression_lvalue = kind == COMPILER_TOKEN_IDENTIFIER;
         if (kind == COMPILER_TOKEN_IDENTIFIER) {
             copy_token_text(&parser->current, name, sizeof(name));
             if (peek_token(parser, &next) == 0 && next.kind == COMPILER_TOKEN_PUNCTUATOR && token_text_equals(&next, "(")) {
@@ -113,7 +129,9 @@ static int parse_primary_expression(CompilerParser *parser) {
         if (advance(parser) != 0 || parse_type_name(parser) != 0 || expect_punct(parser, ")") != 0) {
             return -1;
         }
-        return parse_initializer(parser);
+        if (parse_initializer(parser)) return -1;
+        parser->expression_lvalue = 1;
+        return 0;
     }
 
     if (current_is_punct(parser, "(")) {
@@ -128,6 +146,14 @@ static int parse_primary_expression(CompilerParser *parser) {
 }
 
 static int parse_postfix_expression(CompilerParser *parser) {
+    const char *signature = 0;
+    if (current_is_identifier(parser)) {
+        CompilerType type;
+        char name[COMPILER_TYPEDEF_NAME_CAPACITY];
+        copy_token_text(&parser->current, name, sizeof(name));
+        if (!compiler_semantic_lookup_symbol_type(&parser->semantic, name, &type))
+            signature = type.signature;
+    }
     if (parse_primary_expression(parser) != 0) {
         return -1;
     }
@@ -148,10 +174,13 @@ static int parse_postfix_expression(CompilerParser *parser) {
             if (expect_punct(parser, "]") != 0) {
                 return -1;
             }
+            parser->expression_lvalue = 1;
+            signature = 0;
             continue;
         }
 
         if (current_is_punct(parser, "(")) {
+            size_t count = 0;
             if (advance(parser) != 0) {
                 return -1;
             }
@@ -160,6 +189,7 @@ static int parse_postfix_expression(CompilerParser *parser) {
                     if (parse_assignment_expression(parser) != 0) {
                         return -1;
                     }
+                    ++count;
                     if (!current_is_punct(parser, ",")) {
                         break;
                     }
@@ -168,6 +198,16 @@ static int parse_postfix_expression(CompilerParser *parser) {
                     }
                 }
             }
+            if (signature) {
+                size_t n = rt_strlen(signature);
+                int variadic = n && signature[n - 1] == '.';
+                if (variadic ? count < n - 1 : count != n) {
+                    set_error(parser, "wrong number of arguments to function");
+                    return -1;
+                }
+            }
+            signature = 0;
+            parser->expression_lvalue = 0;
             if (expect_punct(parser, ")") != 0) {
                 return -1;
             }
@@ -175,12 +215,19 @@ static int parse_postfix_expression(CompilerParser *parser) {
         }
 
         if (current_is_punct(parser, ".") || current_is_punct(parser, "->")) {
+            signature = 0;
+            parser->expression_lvalue = 1;
             if (advance(parser) != 0 || expect_identifier(parser, 0, 0, 0) != 0) {
                 return -1;
             }
             continue;
         }
 
+        if (!parser->expression_lvalue) {
+            set_error(parser, "increment requires a modifiable lvalue");
+            return -1;
+        }
+        parser->expression_lvalue = 0;
         if (advance(parser) != 0) {
             return -1;
         }
@@ -200,10 +247,32 @@ static int parse_unary_expression(CompilerParser *parser) {
         current_is_punct(parser, "-") ||
         current_is_punct(parser, "!") ||
         current_is_punct(parser, "~")) {
+        int deref = current_is_punct(parser, "*");
+        int update = current_is_punct(parser, "++") || current_is_punct(parser, "--");
         if (advance(parser) != 0) {
             return -1;
         }
-        return parse_cast_expression(parser);
+        if (deref && current_is_identifier(parser)) {
+            CompilerType type;
+            CompilerToken next;
+            char name[COMPILER_TYPEDEF_NAME_CAPACITY];
+            copy_token_text(&parser->current, name, sizeof(name));
+            if (!compiler_semantic_lookup_symbol_type(&parser->semantic, name, &type) &&
+                !type.pointer_depth && !type.is_array && !type.is_function &&
+                type.base != COMPILER_BASE_UNKNOWN && !peek_token(parser, &next) &&
+                !token_text_equals(&next, ".") && !token_text_equals(&next, "->") &&
+                !token_text_equals(&next, "[") && !token_text_equals(&next, "(")) {
+                set_error(parser, "dereference requires a pointer");
+                return -1;
+            }
+        }
+        if (parse_cast_expression(parser)) return -1;
+        if (update && !parser->expression_lvalue) {
+            set_error(parser, "increment requires a modifiable lvalue");
+            return -1;
+        }
+        parser->expression_lvalue = deref;
+        return 0;
     }
 
     if (current_is_keyword(parser, "sizeof")) {
@@ -214,9 +283,12 @@ static int parse_unary_expression(CompilerParser *parser) {
             if (advance(parser) != 0 || parse_type_name(parser) != 0 || expect_punct(parser, ")") != 0) {
                 return -1;
             }
+            parser->expression_lvalue = 0;
             return 0;
         }
-        return parse_cast_expression(parser);
+        if (parse_cast_expression(parser)) return -1;
+        parser->expression_lvalue = 0;
+        return 0;
     }
 
     return parse_postfix_expression(parser);
@@ -229,7 +301,9 @@ static int parse_cast_expression(CompilerParser *parser) {
         if (advance(parser) != 0 || parse_type_name(parser) != 0 || expect_punct(parser, ")") != 0) {
             return -1;
         }
-        return parse_cast_expression(parser);
+        if (parse_cast_expression(parser)) return -1;
+        parser->expression_lvalue = 0;
+        return 0;
     }
 
     return parse_unary_expression(parser);
@@ -289,6 +363,7 @@ static int parse_binary_chain(CompilerParser *parser, int level) {
         if (parse_level_operand(parser, level) != 0) {
             return -1;
         }
+        parser->expression_lvalue = 0;
     }
 
     return 0;
@@ -346,6 +421,7 @@ static int parse_conditional_expression(CompilerParser *parser) {
             parse_conditional_expression(parser) != 0) {
             return -1;
         }
+        parser->expression_lvalue = 0;
     }
 
     return 0;
@@ -357,9 +433,14 @@ int parse_assignment_expression(CompilerParser *parser) {
     }
 
     if (current_is_assignment_op(parser)) {
+        if (!parser->expression_lvalue) {
+            set_error(parser, "assignment requires a modifiable lvalue");
+            return -1;
+        }
         if (advance(parser) != 0 || parse_assignment_expression(parser) != 0) {
             return -1;
         }
+        parser->expression_lvalue = 0;
     }
 
     return 0;
@@ -374,6 +455,7 @@ int parse_expression(CompilerParser *parser) {
         if (advance(parser) != 0 || parse_assignment_expression(parser) != 0) {
             return -1;
         }
+        parser->expression_lvalue = 0;
     }
 
     return 0;

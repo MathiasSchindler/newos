@@ -1262,6 +1262,33 @@ static int ir_expand_exact_store_call(CompilerIr *ir,
     if (function == 0 || function->expression_only || arg_count != function->param_count) {
         return 0;
     }
+    /* Preserve the callee's conversion before assigning to the caller. */
+    IrIntegerType result_type;
+    if (inline_integer_type(function->result_type, &result_type)) return 0;
+    for (i = function->body_start; i < function->body_end; ++i) {
+        if (ir_starts_with(ir->lines[i], "decl local_static ")) return 0;
+    }
+    for (i = index; i > 0; --i) {
+        const char *decl = ir->lines[i - 1];
+        if (ir_starts_with(decl, "func ")) break;
+        if (!ir_starts_with(decl, "decl ")) continue;
+        char local[COMPILER_IR_NAME_CAPACITY];
+        if (ir_copy_last_identifier(decl, local, sizeof(local), 0)) continue;
+        for (size_t j = function->body_start; j < function->body_end; ++j) {
+            const char *s = ir->lines[j];
+            size_t n = rt_strlen(local);
+            while (*s) {
+                if (!ir_is_identifier_char(*s)) { ++s; continue; }
+                const char *start = s;
+                while (ir_is_identifier_char(*s)) ++s;
+                if ((size_t)(s - start) == n && !rt_strncmp(start, local, n)) {
+                    size_t k = 0;
+                    while (k < arg_count && !ir_text_equals(function->params[k].name, local)) ++k;
+                    if (k == arg_count) return 0;
+                }
+            }
+        }
+    }
     /* Array parameters decay at a call, but not in a local declaration. */
     for (i = 0; i < arg_count; ++i) {
         if (ir_find_separator_outside_quotes(function->params[i].type_text, "[")) return 0;
@@ -1328,8 +1355,15 @@ static int ir_expand_exact_store_call(CompilerIr *ir,
         char rewritten[COMPILER_IR_LINE_CAPACITY];
 
         if (ir_starts_with(ir->lines[i], "ret ")) {
+            char converted[COMPILER_IR_LINE_CAPACITY];
+            size_t used = 0;
             if (ir_rewrite_identifiers(ir->lines[i] + 4, mappings, mapping_count, rewritten, sizeof(rewritten)) != 0 ||
-                ir_append_joined_line(lines, &line_count, "store ", target, " <- ", rewritten) != 0 ||
+                append_text(converted, sizeof(converted), &used, "(") ||
+                append_text(converted, sizeof(converted), &used, function->result_type) ||
+                append_text(converted, sizeof(converted), &used, ")(") ||
+                append_text(converted, sizeof(converted), &used, rewritten) ||
+                append_text(converted, sizeof(converted), &used, ")") ||
+                ir_append_joined_line(lines, &line_count, "store ", target, " <- ", converted) != 0 ||
                 ir_append_joined_line(lines, &line_count, "jump ", end_label, 0, 0) != 0) {
                 goto fail;
             }
@@ -1526,7 +1560,7 @@ static void format_type(const CompilerType *type, char *buffer, size_t buffer_si
     if (type->base == COMPILER_BASE_VOID) {
         base = "void";
     } else if (type->base == COMPILER_BASE_CHAR) {
-        base = "char";
+        base = type->is_bool ? "_Bool" : "char";
     } else if (type->base == COMPILER_BASE_DOUBLE) {
         base = "double";
     } else if (type->base == COMPILER_BASE_STRUCT) {
@@ -2534,7 +2568,7 @@ static void ir_discard_unused_statics(CompilerIr *ir) {
     unsigned long long used[64] = {0};
     for (size_t i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
-        if (line && !ir_starts_with(line, "func ") && !ir_starts_with(line, "endfunc ") &&
+        if (line && !ir_starts_with(line, "signature ") && !ir_starts_with(line, "func ") && !ir_starts_with(line, "endfunc ") &&
             !ir_starts_with(line, "decl static func ")) ir_note_identifiers(used, line);
     }
     for (size_t i = 1; i < ir->count; ++i) {
@@ -2870,7 +2904,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                 char rewritten[COMPILER_IR_LINE_CAPACITY];
                 size_t offset = 0;
 
-                ir_format_signed_value(value, number, sizeof(number));
+                rt_copy_string(number, sizeof(number), optimized_expr);
                 rewritten[0] = '\0';
                 if (append_text(rewritten, sizeof(rewritten), &offset, "store ") != 0 ||
                     append_text(rewritten, sizeof(rewritten), &offset, name) != 0 ||
@@ -2930,7 +2964,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                         char rewritten[COMPILER_IR_LINE_CAPACITY];
                         size_t offset = 0;
 
-                        ir_format_signed_value(value, number, sizeof(number));
+                        rt_copy_string(number, sizeof(number), optimized_expr);
                         rewritten[0] = '\0';
                         if (append_text(rewritten, sizeof(rewritten), &offset, "store ") != 0 ||
                             append_text(rewritten, sizeof(rewritten), &offset, name) != 0 ||
@@ -2989,7 +3023,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
                             char rewritten[COMPILER_IR_LINE_CAPACITY];
                             size_t offset = 0;
 
-                            ir_format_signed_value(result.value, number, sizeof(number));
+                            ir_format_integer(result, number, sizeof(number));
                             rewritten[0] = '\0';
                             if (append_text(rewritten, sizeof(rewritten), &offset, "store ") != 0 ||
                                 append_text(rewritten, sizeof(rewritten), &offset, name) != 0 ||
@@ -3054,9 +3088,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
             if (op->expression &&
                 ir_optimize_expr_text(op->expression, &state, optimized_expr, sizeof(optimized_expr), &expr_changed, &expr_constant, &value) == 0) {
                 if (expr_constant) {
-                    char number[32];
-                    ir_format_signed_value(value, number, sizeof(number));
-                    if (ir_rewrite_expr_line(ir, i, "ret ", number) != 0) {
+                    if (ir_rewrite_expr_line(ir, i, "ret ", optimized_expr) != 0) {
                         return -1;
                     }
                 } else if (expr_changed && ir_rewrite_expr_line(ir, i, "ret ", optimized_expr) != 0) {
@@ -3166,6 +3198,10 @@ int compiler_ir_emit_decl(CompilerIr *ir, const char *storage, int is_function, 
 
 int compiler_ir_emit_assign(CompilerIr *ir, const char *name, const char *expr) {
     return emit_line(ir, "store ", name, " <- ", expr);
+}
+
+int compiler_ir_emit_initializer(CompilerIr *ir, const char *name, const char *expr) {
+    return emit_line(ir, "initg ", name, " <- ", expr);
 }
 
 int compiler_ir_emit_eval(CompilerIr *ir, const char *expr) {

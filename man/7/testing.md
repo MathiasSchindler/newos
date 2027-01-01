@@ -63,7 +63,8 @@ changes.
 - `tests/compiler/` — focused compiler checks and synthetic ncc-vs-gcc
   benchmark cases for code quality, size, and runtime tracking
 - `make test-compiler-differential` — compare generated programs with a native
-  reference compiler. See [compiler tests](../../tests/compiler/README.md)
+  reference compiler, check assembly invariants and verify rejection of
+  invalid C. See [compiler tests](../../tests/compiler/README.md)
   for platform and compiler selection.
 - `tests/tmp/` — scratch output and per-suite logs; safe to delete
 

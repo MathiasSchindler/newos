@@ -376,7 +376,7 @@ int emit_local_address(BackendState *state, int offset, const char *reg) {
     return emit_instruction(state, line);
 }
 
-static int emit_aarch64_offset_address(BackendState *state,
+int emit_aarch64_offset_address(BackendState *state,
                                        const char *dst_reg,
                                        const char *base_reg,
                                        int offset,
@@ -671,6 +671,12 @@ static int field_immediate(BackendState *state, const char *prefix, unsigned int
     return emit_instruction(state, line);
 }
 
+static int extend_signed_field(BackendState *state, unsigned int width) {
+    int arm = backend_is_aarch64(state);
+    if (field_immediate(state, arm ? "lsl x0, x0, #" : "shlq $", 64 - width, arm ? "" : ", %rax")) return -1;
+    return field_immediate(state, arm ? "asr x0, x0, #" : "sarq $", 64 - width, arm ? "" : ", %rax");
+}
+
 int emit_load_from_address_register(BackendState *state, const char *reg, int byte_value) {
     if (byte_value >= BACKEND_BIT_FIELD(0, 1)) {
         int arm = backend_is_aarch64(state);
@@ -678,6 +684,7 @@ int emit_load_from_address_register(BackendState *state, const char *reg, int by
         unsigned int width = BACKEND_BIT_WIDTH(byte_value);
         if (emit_load_from_address_into_register(state, reg, arm ? "x0" : "%rax", 4)) return -1;
         if (offset && field_immediate(state, arm ? "lsr w0, w0, #" : "shrl $", offset, arm ? "" : ", %eax")) return -1;
+        if (byte_value & BACKEND_BIT_SIGNED) return extend_signed_field(state, width);
         if (width == 32) return 0;
         return field_immediate(state, arm ? "and w0, w0, #" : "andl $", (1U << width) - 1, arm ? "" : ", %eax");
     }
@@ -875,21 +882,22 @@ int emit_pop_address_and_store(BackendState *state, int byte_value) {
         backend_invalidate_block_cache(state);
         if (backend_is_aarch64(state)) {
             if (emit_pop_to_register(state, "x1")) return -1;
-            if (width == 32) return emit_instruction(state, "str w0, [x1]");
-            if (field_immediate(state, "and w0, w0, #", mask, "") ||
+            if (width == 32) {
+                if (emit_instruction(state, "uxtw x0, w0") || emit_instruction(state, "str w0, [x1]")) return -1;
+            } else if (field_immediate(state, "and w0, w0, #", mask, "") ||
                 emit_instruction(state, "ldr w2, [x1]") ||
                 field_immediate(state, "and w2, w2, #", ~(mask << offset), "") ||
-                field_immediate(state, "orr w2, w2, w0, lsl #", offset, "")) return -1;
-            return emit_instruction(state, "str w2, [x1]");
-        }
-        if (emit_pop_to_register(state, "%rcx") ||
+                field_immediate(state, "orr w2, w2, w0, lsl #", offset, "") ||
+                emit_instruction(state, "str w2, [x1]")) return -1;
+        } else if (emit_pop_to_register(state, "%rcx") ||
             field_immediate(state, "andl $", mask, ", %eax") ||
             emit_instruction(state, "movl %eax, %edx") ||
             field_immediate(state, "shll $", offset, ", %edx") ||
             emit_instruction(state, "movl (%rcx), %r8d") ||
             field_immediate(state, "andl $", ~(mask << offset), ", %r8d") ||
-            emit_instruction(state, "orl %edx, %r8d")) return -1;
-        return emit_instruction(state, "movl %r8d, (%rcx)");
+            emit_instruction(state, "orl %edx, %r8d") ||
+            emit_instruction(state, "movl %r8d, (%rcx)")) return -1;
+        return byte_value & BACKEND_BIT_SIGNED ? extend_signed_field(state, width) : 0;
     }
     backend_invalidate_block_cache(state);
     return emit_pop_to_register(state, backend_is_aarch64(state) ? "x1" : "%rcx") == 0 &&
@@ -1221,7 +1229,7 @@ int emit_load_name_into_register(BackendState *state, const char *name, const ch
     }
 
     if (constant_index >= 0) {
-        return emit_load_immediate_register(state, dst_reg, state->constants[constant_index].value);
+        return emit_load_immediate_register(state, dst_reg, state->constants[constant_index].integer.value);
     }
 
     if (is_function_name(state, name)) {
@@ -1339,7 +1347,7 @@ int emit_load_name(BackendState *state, const char *name) {
     }
 
     if (constant_index >= 0) {
-        return emit_load_immediate(state, state->constants[constant_index].value);
+        return emit_load_immediate(state, state->constants[constant_index].integer.value);
     }
 
     if (is_function_name(state, name)) {

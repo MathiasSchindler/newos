@@ -116,6 +116,7 @@ typedef struct {
 } ObjectAssembler;
 
 void object_writer_set_error(CompilerObjectWriter *writer, const char *message);
+int object_writer_split_addend(char *name, int64_t *addend);
 ObjectAssembler *object_writer_begin(CompilerObjectWriter *writer);
 int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int machine);
 int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir,

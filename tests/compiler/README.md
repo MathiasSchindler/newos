@@ -11,9 +11,14 @@ or `REFERENCE_CC=gcc` to select another native reference. Set
 `NEWOS_TEST_BUILD_DIR` to test a different project binary tree.
 
 The runner compares exit status, stdout and stderr for focused and seeded C
-programs. It checks the normal pipeline and then disables inlining and local
-constant propagation separately. It also checks volatile reads in assembly
-and verifies that compatibility `-O` spellings do not change the output.
+programs. It checks the normal pipeline and disables inlining and local
+constant propagation separately and together. Cases cover switch control
+flow, pointer arithmetic, inlining, static initializers, `sizeof`, by-value
+aggregates, mixed scalar conversions, volatile reads and narrowing.
+It checks stack depths at switch joins in x86-64 and AArch64 assembly,
+counts volatile reads and verifies that compatibility `-O` spellings do
+not change the output. Invalid programs must produce diagnostics in both
+`-fsyntax-only` and `-c` modes without creating object files.
 Failures include the C input and flags. Temporary builds live in `tests/tmp`.
 These checks exercise individual semantics, not a self-hosting build.
 

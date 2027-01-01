@@ -4,7 +4,6 @@
 
 #include <limits.h>
 
-static const char *find_global_initializer_expr(const BackendState *state, const char *name);
 int resolve_static_value(const BackendState *state, const char *expr, long long *value_out);
 
 typedef enum {
@@ -18,6 +17,7 @@ typedef enum {
 
 typedef struct {
     const char *cursor;
+    const char *start;
     GlobalInitTokenKind kind;
     char text[COMPILER_IR_LINE_CAPACITY];
     size_t text_length;
@@ -28,7 +28,7 @@ static void global_init_next(GlobalInitParser *parser) {
     const char *cursor = skip_spaces(parser->cursor);
     size_t length = 0;
 
-    parser->cursor = cursor;
+    parser->start = parser->cursor = cursor;
     parser->text[0] = '\0';
     parser->text_length = 0U;
     parser->number_value = 0;
@@ -54,19 +54,22 @@ static void global_init_next(GlobalInitParser *parser) {
     if (*cursor == '"' || *cursor == '\'') {
         char quote = *cursor++;
         parser->kind = quote == '"' ? GLOBAL_INIT_STRING : GLOBAL_INIT_CHAR;
-        while (*cursor != '\0' && *cursor != quote && length + 1 < sizeof(parser->text)) {
-            if (*cursor == '\\' && cursor[1] != '\0') {
-                cursor += 1;
-                parser->text[length++] = backend_decode_escaped_char(&cursor);
-                continue;
+        for (;;) {
+            while (*cursor != '\0' && *cursor != quote && length + 1 < sizeof(parser->text)) {
+                if (*cursor == '\\' && cursor[1] != '\0') {
+                    cursor += 1;
+                    parser->text[length++] = backend_decode_escaped_char(&cursor);
+                    continue;
+                }
+                parser->text[length++] = *cursor++;
             }
-            parser->text[length++] = *cursor++;
+            if (*cursor != quote) break;
+            cursor = skip_spaces(cursor + 1);
+            if (quote != '"' || *cursor != '"') break;
+            ++cursor;
         }
         parser->text[length] = '\0';
         parser->text_length = length;
-        if (*cursor == quote) {
-            cursor += 1;
-        }
         if (parser->kind == GLOBAL_INIT_CHAR) {
             parser->number_value = (long long)(unsigned char)parser->text[0];
         }
@@ -296,6 +299,156 @@ static void skip_global_initializer_casts(GlobalInitParser *parser) {
     }
 }
 
+typedef struct {
+    const char *start;
+    const char *type;
+    size_t offset;
+    size_t order;
+} GlobalItem;
+
+static int compare_items(const void *a, const void *b) {
+    const GlobalItem *x = a, *y = b;
+    if (x->offset != y->offset) return x->offset < y->offset ? -1 : 1;
+    return (x->order > y->order) - (x->order < y->order);
+}
+
+static int init_punct(const GlobalInitParser *parser, const char *punct) {
+    return parser->kind == GLOBAL_INIT_PUNCT && names_equal(parser->text, punct);
+}
+
+static int skip_initializer(GlobalInitParser *parser) {
+    int depth = 0;
+    const char *start = parser->start;
+    while (parser->kind != GLOBAL_INIT_EOF) {
+        if (!depth && (init_punct(parser, ",") || init_punct(parser, "}"))) break;
+        if (init_punct(parser, "{") || init_punct(parser, "(")) ++depth;
+        if (init_punct(parser, "}") || init_punct(parser, ")")) --depth;
+        global_init_next(parser);
+    }
+
+    return depth || start == parser->start ? -1 : 0;
+}
+
+static int static_integer(BackendState *state, const char *text, long long *value) {
+    IrOptimizerState constants = {0};
+    constants.global_constants = state->constants;
+    constants.global_constant_count = state->constant_count;
+    return ir_evaluate_constant_expression(text, &constants, value);
+}
+
+static int read_scalar_text(GlobalInitParser *parser, char *text) {
+    const char *start = parser->start;
+    if (skip_initializer(parser)) return -1;
+    size_t n = (size_t)(parser->start - start);
+    while (n && rt_is_space(start[n-1])) --n;
+    if (!n || n >= COMPILER_IR_LINE_CAPACITY) return -1;
+    memcpy(text, start, n);
+    text[n] = '\0';
+    return 0;
+}
+
+/* Designators need not be in storage order. Resolve positions before
+   emitting bytes so an overridden initializer cannot leave a relocation. */
+static int emit_designated_list(BackendState *state, const char *type, GlobalInitParser *parser,
+                                unsigned long long *written) {
+    char tag[COMPILER_IR_NAME_CAPACITY], element[128];
+    size_t total = (size_t)global_type_storage_bytes(state, type);
+    int array = text_contains(type, "[");
+    size_t index = 0, count = 0, stride = 0, emitted = 0;
+    if (array) {
+        copy_indexed_type_text(type, element, sizeof(element));
+        stride = (size_t)global_type_storage_bytes(state, element);
+    } else copy_aggregate_name_from_type_text(type, tag, sizeof(tag));
+    GlobalInitParser scan = *parser;
+    global_init_next(&scan);
+    while (!init_punct(&scan, "}")) {
+        if (skip_initializer(&scan)) return -1;
+        ++count;
+        if (init_punct(&scan, ",")) global_init_next(&scan);
+    }
+    GlobalItem *items = rt_arena_alloc_array(state->literals, count, sizeof(*items));
+    if (count && !items) return -1;
+    global_init_next(parser);
+    for (size_t i = 0; i < count; ++i) {
+        GlobalItem *item = &items[i];
+        int designated = init_punct(parser, array ? "[" : ".");
+        if (designated) global_init_next(parser);
+        if (array) {
+            if (designated) {
+                long long val = parser->number_value;
+                if (parser->kind != GLOBAL_INIT_CHAR && static_integer(state, parser->text, &val)) return -1;
+                index = (size_t)val;
+                global_init_next(parser);
+                if (!init_punct(parser, "]")) return -1;
+                global_init_next(parser);
+            }
+            if (!stride || index >= total / stride) return -1;
+            item->offset = index++ * stride;
+            item->type = element;
+        } else {
+            if (designated) index = 0;
+            while (index < state->aggregate_member_count &&
+                  (!names_equal(state->aggregate_members[index].aggregate_name, tag) ||
+                   (designated && !names_equal(state->aggregate_members[index].name, parser->text)))) ++index;
+            if (index == state->aggregate_member_count) return -1;
+            item->type = state->aggregate_members[index].type_text;
+            item->offset = (size_t)state->aggregate_members[index++].offset_bytes;
+            if (designated) global_init_next(parser);
+        }
+        if (designated) {
+            if (!init_punct(parser, "=")) return -1;
+            global_init_next(parser);
+        }
+        item->start = parser->start;
+        item->order = i;
+        if (skip_initializer(parser)) return -1;
+        if (init_punct(parser, ",")) global_init_next(parser);
+    }
+    if (!init_punct(parser, "}")) return -1;
+    global_init_next(parser);
+    rt_sort(items, count, sizeof(*items), compare_items);
+    for (size_t i = 0; i < count; ++i) {
+        GlobalItem *item = &items[i];
+        if (type_access_size(item->type, 1) >= BACKEND_BIT_FIELD(0, 1) && !starts_with(type, "union:")) {
+            unsigned int bits = 0;
+            if (item->offset < emitted || item->offset >= total || emit_zero_fill(state, item->offset - emitted)) return -1;
+            do {
+                char text[COMPILER_IR_LINE_CAPACITY];
+                long long value;
+                int field = type_access_size(items[i].type, 1);
+                if (field < BACKEND_BIT_FIELD(0, 1)) return -1;
+                unsigned int shift = BACKEND_BIT_OFFSET(field);
+                unsigned int mask = (unsigned int)((1ULL << BACKEND_BIT_WIDTH(field)) - 1) << shift;
+                scan.cursor = items[i].start;
+                global_init_next(&scan);
+                if (read_scalar_text(&scan, text) || static_integer(state, text, &value)) return -1;
+                bits = (bits & ~mask) | (((unsigned int)value << shift) & mask);
+                ++i;
+            } while (i < count && items[i].offset == item->offset);
+            size_t end = i < count ? items[i].offset : total;
+            emitted = item->offset;
+            while (emitted < end && emitted - item->offset < 4) {
+                if (emit_data_integer(state, 1, bits & 255U)) return -1;
+                bits >>= 8;
+                ++emitted;
+            }
+            --i;
+            continue;
+        }
+        if (i + 1 < count && item->offset == items[i+1].offset) continue;
+        if (item->offset < emitted || item->offset >= total ||
+            emit_zero_fill(state, item->offset - emitted)) return -1;
+        scan.cursor = item->start;
+        global_init_next(&scan);
+        unsigned long long bytes;
+        if (emit_global_initializer_value(state, item->type, &scan, &bytes) || bytes > total - item->offset)
+            return -1;
+        emitted = item->offset + (size_t)bytes;
+    }
+    *written = total;
+    return emit_zero_fill(state, total - emitted);
+}
+
 static int emit_global_initializer_aggregate(BackendState *state,
                                              const char *type_text,
                                              GlobalInitParser *parser,
@@ -411,6 +564,48 @@ static int emit_global_initializer_array(BackendState *state,
     return 0;
 }
 
+static int emit_static_scalar(BackendState *state, const char *type, GlobalInitParser *parser, int size) {
+    char text[COMPILER_IR_LINE_CAPACITY];
+    if (read_scalar_text(parser, text)) return -1;
+    size_t n = rt_strlen(text);
+    long long value;
+    if (text_contains(type, "*") && !names_equal(text, "NULL") &&
+        (*text == '&' || ((*text < '0' || *text > '9') && ir_is_identifier_char(*text) &&
+                          find_constant(state, text) < 0))) {
+        const char *s = skip_spaces(text + (*text == '&'));
+        char name[COMPILER_IR_NAME_CAPACITY], symbol[128];
+        size_t len = 0;
+        while (ir_is_identifier_char(s[len])) ++len;
+        if (!len || len >= sizeof(name)) return -1;
+        memcpy(name, s, len);
+        name[len] = '\0';
+        if (find_global(state, name) < 0 && !is_function_name(state, name)) return -1;
+        format_symbol_name(state, name, symbol, sizeof(symbol));
+        s = skip_spaces(s + len);
+        if (*s) {
+            if (*s != '+' && *s != '-' && *s != '[') return -1;
+            int bracket = *s == '[';
+            if (bracket && text[n-1] == ']') text[n-1] = '\0';
+            if (static_integer(state, skip_spaces(s+1), &value) || value < 0) return -1;
+            int scale = array_index_scale(state, type, 1);
+            if (scale <= 0 || value > LLONG_MAX / scale) return -1;
+            size_t at = rt_strlen(symbol);
+            symbol[at++] = *s == '-' ? '-' : '+';
+            rt_unsigned_to_string((unsigned long long)value * scale, symbol + at, sizeof(symbol) - at);
+        }
+        return emit_data_symbol_ref(state, symbol);
+    }
+    if (names_equal(type, "double")) {
+        int negative = text[0] == '-';
+        if (backend_parse_double_literal_bits(skip_spaces(text + negative), &value)) return -1;
+        if (negative) value = (long long)((unsigned long long)value ^ (1ULL << 63));
+    } else if (static_integer(state, text, &value) && resolve_static_value(state, text, &value)) return -1;
+    if (names_equal(type, "_Bool")) value = value != 0;
+    if (size == 1 || size == 2 || size == 4) value = (long long)((unsigned long long)value & ((1ULL << (8 * size)) - 1));
+    else if (size != 8) return -1;
+    return emit_data_integer(state, size, value);
+}
+
 static int emit_global_initializer_value(BackendState *state,
                                          const char *type_text,
                                          GlobalInitParser *parser,
@@ -420,10 +615,22 @@ static int emit_global_initializer_value(BackendState *state,
 
     skip_global_initializer_casts(parser);
 
+    if (init_punct(parser, "{")) {
+        if (!text_contains(type, "[") && !decl_requires_object_storage(type)) {
+            global_init_next(parser);
+            if (emit_global_initializer_value(state, type, parser, bytes_out)) return -1;
+            if (init_punct(parser, ",")) global_init_next(parser);
+            if (!init_punct(parser, "}")) return -1;
+            global_init_next(parser);
+            return 0;
+        }
+        if (!text_contains(type, "[") || text_contains(parser->start, "="))
+            return emit_designated_list(state, type, parser, bytes_out);
+    }
     if (text_contains(type, "[")) {
         return emit_global_initializer_array(state, type, parser, bytes_out);
     }
-    if (starts_with(type, "struct:") || starts_with(type, "union:")) {
+    if (!text_contains(type, "*") && (starts_with(type, "struct:") || starts_with(type, "union:"))) {
         return emit_global_initializer_aggregate(state, type, parser, bytes_out);
     }
     if (parser->kind == GLOBAL_INIT_STRING && text_contains(type, "*")) {
@@ -438,35 +645,7 @@ static int emit_global_initializer_value(BackendState *state,
             return -1;
         }
         global_init_next(parser);
-    } else if (parser->kind == GLOBAL_INIT_IDENTIFIER) {
-        long long value = 0;
-        if (resolve_static_value(state, parser->text, &value) == 0) {
-            if (emit_data_integer(state, size_bytes, value) != 0) {
-                return -1;
-            }
-        } else if (text_contains(type, "*")) {
-            char symbol[COMPILER_IR_NAME_CAPACITY];
-            format_symbol_name(state, parser->text, symbol, sizeof(symbol));
-            if (emit_data_symbol_ref(state, symbol) != 0) {
-                return -1;
-            }
-        } else if (emit_data_integer(state, size_bytes, 0) != 0) {
-            return -1;
-        }
-        global_init_next(parser);
-    } else if (parser->kind == GLOBAL_INIT_NUMBER || parser->kind == GLOBAL_INIT_CHAR) {
-        if (emit_data_integer(state, size_bytes, parser->number_value) != 0) {
-            return -1;
-        }
-        global_init_next(parser);
-    } else {
-        if (emit_zero_fill(state, (unsigned long long)(size_bytes > 0 ? size_bytes : 1)) != 0) {
-            return -1;
-        }
-        if (parser->kind != GLOBAL_INIT_EOF) {
-            global_init_next(parser);
-        }
-    }
+    } else if (emit_static_scalar(state, type, parser, size_bytes)) return -1;
 
     if (bytes_out != 0) {
         *bytes_out = (unsigned long long)(size_bytes > 0 ? size_bytes : 1);
@@ -696,7 +875,7 @@ static unsigned long long count_string_initializer_bytes(const char *expr) {
     return count + 1ULL;
 }
 
-static unsigned long long count_top_level_initializer_items(const char *expr) {
+static unsigned long long count_top_level_initializer_items(BackendState *state, const char *expr) {
     const char *cursor = skip_spaces(expr != 0 ? expr : "");
     unsigned long long count = 0ULL;
     unsigned long long maximum = 0ULL;
@@ -785,10 +964,12 @@ static unsigned long long count_top_level_initializer_items(const char *expr) {
                 parser.state = 0;
                 parser.cursor = cursor + 1;
                 expr_next(&parser);
-                if ((parser.current.kind == EXPR_TOKEN_CHAR || parser.current.kind == EXPR_TOKEN_NUMBER) &&
-                    parser.current.number_value >= 0 && parser.current.number_value < BACKEND_MAX_OBJECT_STACK_BYTES) {
+                long long position = parser.current.number_value;
+                if ((parser.current.kind == EXPR_TOKEN_CHAR || parser.current.kind == EXPR_TOKEN_NUMBER ||
+                     (parser.current.kind == EXPR_TOKEN_IDENTIFIER && !resolve_static_value(state, parser.current.text, &position))) &&
+                    position >= 0 && position < BACKEND_MAX_OBJECT_STACK_BYTES) {
                     if (count > maximum) maximum = count;
-                    count = (unsigned long long)parser.current.number_value;
+                    count = (unsigned long long)position;
                 }
             }
             saw_item = 1;
@@ -810,7 +991,7 @@ static unsigned long long count_top_level_initializer_items(const char *expr) {
     return count > maximum ? count : maximum;
 }
 
-void maybe_apply_array_initializer_length(char *type_text, size_t type_text_size, const char *expr) {
+void maybe_apply_array_initializer_length(BackendState *state, char *type_text, size_t type_text_size, const char *expr) {
     const char *type = skip_spaces(type_text != 0 ? type_text : "");
     const char *value = skip_spaces(expr != 0 ? expr : "");
     unsigned long long length = 0ULL;
@@ -825,7 +1006,7 @@ void maybe_apply_array_initializer_length(char *type_text, size_t type_text_size
          starts_with(type, "unsigned char["))) {
         length = count_string_initializer_bytes(value);
     } else if (value[0] == '{') {
-        length = count_top_level_initializer_items(value);
+        length = count_top_level_initializer_items(state, value);
     } else {
         length = 1ULL;
     }
@@ -906,7 +1087,7 @@ int resolve_static_value(const BackendState *state, const char *expr, long long 
         return -1;
     }
 
-    *value_out = state->constants[index].value;
+    *value_out = state->constants[index].integer.value;
     if (negative) {
         *value_out = -*value_out;
     }
@@ -974,24 +1155,14 @@ int emit_globals(BackendState *state) {
         char digits[32];
         char line[128];
         char symbol[COMPILER_IR_NAME_CAPACITY];
-        int storage_bytes = decl_slot_size(state, state->globals[i].type_text);
+        int storage_bytes = global_type_storage_bytes(state, state->globals[i].type_text);
         int align_bytes = decl_alignment_bytes(state, state->globals[i].type_text);
-        int needs_object_storage = decl_requires_object_storage(state->globals[i].type_text);
-        const char *init_expr = state->globals[i].init_text[0] != '\0'
-                                    ? state->globals[i].init_text
-                                    : find_global_initializer_expr(state, state->globals[i].name);
-        int use_bss = 0;
+        const char *init_expr = state->globals[i].init_text;
+        int use_bss = !*init_expr;
         format_symbol_name(state, state->globals[i].name, symbol, sizeof(symbol));
 
         if (!state->globals[i].has_storage) {
             continue;
-        }
-
-        if (needs_object_storage) {
-            use_bss = init_expr == 0 || init_expr[0] == '\0';
-        } else if (state->globals[i].init_text[0] == '\0' &&
-                   (!state->globals[i].initialized || state->globals[i].init_value == 0)) {
-            use_bss = 1;
         }
 
         if ((state->backend->data_sections && backend_supports_named_sections(state)) || current_section != use_bss) {
@@ -1027,61 +1198,19 @@ int emit_globals(BackendState *state) {
             return -1;
         }
 
-        if (needs_object_storage) {
-            if (!use_bss && init_expr != 0 && init_expr[0] != '\0') {
-                GlobalInitParser parser;
-                unsigned long long bytes_written = 0ULL;
-
-                parser.cursor = init_expr;
-                global_init_next(&parser);
-                if (emit_global_initializer_value(state, state->globals[i].type_text, &parser, &bytes_written) != 0) {
-                    backend_set_error(state->backend, "failed to emit global object initializer");
-                    return -1;
-                }
-                if (storage_bytes > 0 && bytes_written < (unsigned long long)storage_bytes &&
-                    emit_zero_fill(state, (unsigned long long)storage_bytes - bytes_written) != 0) {
-                    backend_set_error(state->backend, "failed to pad global object initializer");
-                    return -1;
-                }
-            } else {
-                if (storage_bytes <= 0) {
-                    storage_bytes = backend_stack_slot_size(state);
-                }
-                rt_copy_string(line, sizeof(line), "    .zero ");
-                rt_unsigned_to_string((unsigned long long)storage_bytes, digits, sizeof(digits));
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), digits);
-                if (emit_line(state, line) != 0) {
-                    backend_set_error(state->backend, "failed to emit global object storage");
-                    return -1;
-                }
-            }
-            continue;
-        }
-
-        if (use_bss) {
-            if (storage_bytes <= 0) {
-                storage_bytes = 8;
-            }
-            rt_copy_string(line, sizeof(line), "    .zero ");
-            rt_unsigned_to_string((unsigned long long)storage_bytes, digits, sizeof(digits));
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), digits);
-            if (emit_line(state, line) != 0) {
-                backend_set_error(state->backend, "failed to emit zero-initialized global storage");
+        unsigned long long bytes_written = 0;
+        if (!use_bss) {
+            GlobalInitParser parser;
+            parser.cursor = init_expr;
+            global_init_next(&parser);
+            if (emit_global_initializer_value(state, state->globals[i].type_text, &parser, &bytes_written) ||
+                parser.kind != GLOBAL_INIT_EOF || bytes_written > (unsigned long long)storage_bytes) {
+                backend_set_error_with_line(state->backend, "invalid or unsupported static initializer", init_expr);
                 return -1;
             }
-            continue;
         }
-
-        rt_copy_string(line, sizeof(line), "    .quad ");
-        if (state->globals[i].init_value < 0) {
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "-");
-            rt_unsigned_to_string(0ULL - (unsigned long long)state->globals[i].init_value, digits, sizeof(digits));
-        } else {
-            rt_unsigned_to_string((unsigned long long)state->globals[i].init_value, digits, sizeof(digits));
-        }
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), digits);
-        if (emit_line(state, line) != 0) {
-            backend_set_error(state->backend, "failed to emit global initializer");
+        if (emit_zero_fill(state, (unsigned long long)storage_bytes - bytes_written)) {
+            backend_set_error(state->backend, "failed to emit global object storage");
             return -1;
         }
     }
@@ -1097,81 +1226,6 @@ const char *extract_store_name(const char *cursor, char *name, size_t name_size)
     }
     name[length] = '\0';
     return skip_spaces(cursor + 4);
-}
-
-static const char *find_global_initializer_expr(const BackendState *state, const char *name) {
-    size_t i;
-    int in_function = 0;
-
-    if (state == 0 || state->ir == 0 || name == 0 || name[0] == '\0') {
-        return 0;
-    }
-
-    for (i = 0; i < state->ir->count; ++i) {
-        const char *line = state->ir->lines[i];
-        const char *expr = line + 6;
-        char store_name[COMPILER_IR_NAME_CAPACITY];
-
-        if (starts_with(line, "func ")) {
-            in_function = 1;
-            continue;
-        }
-        if (starts_with(line, "endfunc ")) {
-            in_function = 0;
-            continue;
-        }
-        if (in_function || !starts_with(line, "store ")) {
-            continue;
-        }
-
-        expr = extract_store_name(expr, store_name, sizeof(store_name));
-        if (names_equal(store_name, name)) {
-            return expr;
-        }
-    }
-
-    return 0;
-}
-
-void collect_global_initializers(BackendState *state, const CompilerIr *ir) {
-    size_t i;
-    int in_function = 0;
-
-    for (i = 0; i < ir->count; ++i) {
-        const char *line = ir->lines[i];
-
-        if (starts_with(line, "func ")) {
-            in_function = 1;
-            continue;
-        }
-        if (starts_with(line, "endfunc ")) {
-            in_function = 0;
-            continue;
-        }
-        if (in_function || !starts_with(line, "store ")) {
-            continue;
-        }
-
-        {
-            char name[COMPILER_IR_NAME_CAPACITY];
-            const char *expr = line + 6;
-            int global_index;
-            long long value = 0;
-
-            expr = extract_store_name(expr, name, sizeof(name));
-            global_index = find_global(state, name);
-            if (global_index < 0) {
-                continue;
-            }
-            if (resolve_static_value(state, expr, &value) == 0) {
-                state->globals[global_index].init_value = value;
-                state->globals[global_index].initialized = 1;
-            } else if (expr[0] != '\0') {
-                state->globals[global_index].init_text = expr;
-                state->globals[global_index].initialized = 1;
-            }
-        }
-    }
 }
 
 int emit_string_literals(BackendState *state) {

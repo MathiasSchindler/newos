@@ -12,6 +12,8 @@ static int types_are_compatible(const CompilerType *lhs, const CompilerType *rhs
     }
 
     return lhs->base == rhs->base &&
+           lhs->is_bool == rhs->is_bool &&
+           (!lhs->signature || !rhs->signature || names_equal(lhs->signature, rhs->signature)) &&
            lhs->pointer_depth == rhs->pointer_depth &&
            lhs->is_function == rhs->is_function &&
            lhs->is_array == rhs->is_array &&
@@ -127,6 +129,10 @@ int compiler_semantic_declare(
         CompilerSymbol *symbol = &semantic->symbols[existing];
 
         if (symbol->kind == COMPILER_SYMBOL_FUNCTION && kind == COMPILER_SYMBOL_FUNCTION) {
+            if (!types_are_compatible(&symbol->type, type)) {
+                set_error(semantic, "conflicting function declarations");
+                return -1;
+            }
             if (symbol->defined && is_definition) {
                 set_error(semantic, "redefinition of function");
                 return -1;
@@ -134,7 +140,9 @@ int compiler_semantic_declare(
             if (is_definition) {
                 symbol->defined = 1;
             }
+            const char *signature = symbol->type.signature;
             symbol->type = *type;
+            if (!type->signature) symbol->type.signature = signature;
             return 0;
         }
 
@@ -206,7 +214,6 @@ int compiler_semantic_declare_constant(CompilerSemantic *semantic, const char *n
 
 int compiler_semantic_use_identifier(CompilerSemantic *semantic, const char *name, int as_function_call) {
     int index;
-    CompilerType implicit_type;
 
     if (name == 0 || name[0] == '\0' || is_macro_like_name(name)) {
         return 0;
@@ -214,13 +221,12 @@ int compiler_semantic_use_identifier(CompilerSemantic *semantic, const char *nam
 
     index = find_symbol(semantic, name);
     if (index < 0) {
-        if (as_function_call) {
-            compiler_type_init(&implicit_type);
-            implicit_type.is_function = 1;
-            return compiler_semantic_declare(semantic, name, COMPILER_SYMBOL_FUNCTION, &implicit_type, 0);
-        }
-
-        set_error(semantic, "use of undeclared identifier");
+        if (as_function_call && (!rt_strncmp(name, "__builtin_", 10) || !rt_strncmp(name, "__atomic_", 9) ||
+                                 names_equal(name, "__sync_synchronize") || names_equal(name, "memset") ||
+                                 names_equal(name, "memcpy") || names_equal(name, "memmove") ||
+                                 names_equal(name, "memcmp") || names_equal(name, "strlen") ||
+                                 names_equal(name, "strcmp"))) return 0;
+        set_error(semantic, as_function_call ? "call to undeclared function" : "use of undeclared identifier");
         return -1;
     }
 
@@ -231,7 +237,7 @@ int compiler_semantic_use_identifier(CompilerSemantic *semantic, const char *nam
 
     if (as_function_call &&
         semantic->symbols[index].kind != COMPILER_SYMBOL_FUNCTION &&
-        semantic->symbols[index].kind != COMPILER_SYMBOL_OBJECT) {
+        !semantic->symbols[index].type.pointer_depth && !semantic->symbols[index].type.is_function) {
         set_error(semantic, "called object is not a function");
         return -1;
     }
@@ -318,6 +324,11 @@ int compiler_semantic_check_return(CompilerSemantic *semantic, int has_value) {
         return 0;
     }
 
+    if (!has_value && (semantic->current_function_type.base != COMPILER_BASE_VOID ||
+                       semantic->current_function_type.pointer_depth)) {
+        set_error(semantic, "non-void function must return a value");
+        return -1;
+    }
     if (semantic->current_function_type.base == COMPILER_BASE_VOID &&
         semantic->current_function_type.pointer_depth == 0 &&
         has_value) {

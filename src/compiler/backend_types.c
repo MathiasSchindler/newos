@@ -153,7 +153,7 @@ static BackendTypeInfo analyze_backend_type(const char *type_text) {
     info.is_struct = starts_with(info.text, "struct");
     info.is_union = starts_with(info.text, "union");
     info.is_enum = starts_with(info.text, "enum");
-    info.has_char = text_contains(info.text, "char");
+    info.has_char = text_contains(info.text, "char") || starts_with(info.text, "_Bool");
     info.has_short = text_contains(info.text, "short");
     info.has_int = text_contains(info.text, "int");
     info.has_long = text_contains(info.text, "long");
@@ -205,15 +205,16 @@ static int copy_pointer_to_array_element_type(const char *base_type, char *buffe
 int backend_type_access_size(const char *type_text, int word_index) {
     BackendTypeInfo info = analyze_backend_type(type_text);
 
-    if (starts_with(info.text, "unsigned int:")) {
-        const char *p = info.text + 13;
+    if (starts_with(info.text, "unsigned int:") || starts_with(info.text, "int:")) {
+        const char *p = info.text + (info.is_unsigned ? 13 : 4);
         int offset = 0;
         int width = 0;
         while (*p >= '0' && *p <= '9' && offset < 32) offset = offset * 10 + *p++ - '0';
         if (*p == ':') {
             ++p;
             while (*p >= '0' && *p <= '9' && width < 32) width = width * 10 + *p++ - '0';
-            if (!*p && width > 0 && offset + width <= 32) return BACKEND_BIT_FIELD(offset, width);
+            if (!*p && width > 0 && offset + width <= 32)
+                return BACKEND_BIT_FIELD(offset, width) | (info.is_unsigned ? 0 : BACKEND_BIT_SIGNED);
         }
     }
     if (info.text[0] == '\0') {

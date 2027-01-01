@@ -45,6 +45,11 @@ int arm_stack_slot(int *bytes, int size) {
 static int stack_access(BackendState *state, const char *op, int offset) {
     char line[96];
     rt_copy_string(line, sizeof(line), op);
+    if (offset > 32760) {
+        if (emit_aarch64_offset_address(state, "x10", "sp", offset, "x11")) return -1;
+        append(line, ", [x10]");
+        return emit_instruction(state, line);
+    }
     append(line, ", [sp, #");
     rt_unsigned_to_string((unsigned int)offset, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
     append(line, "]");
@@ -57,7 +62,7 @@ int arm_small_object(const BackendState *s, const char *type) {
     if (!backend_is_aarch64(s) || !starts_with(type, "struct:") ||
         text_contains(type, "*") || text_contains(type, "[")) return 0;
     int size = lookup_aggregate_size(s, type);
-    if (size != 4 && size != 8 && size != 16) return 0;
+    if (size != 4 && size != 8 && size != 12 && size != 16) return 0;
     int found = 0;
     for (size_t i = 0; i < s->aggregate_member_count; ++i) {
         const BackendAggregateMember *field = &s->aggregate_members[i];
@@ -70,38 +75,64 @@ int arm_small_object(const BackendState *s, const char *type) {
 }
 
 int arm_load_object(BackendState *state, int bytes) {
+    if (bytes == 12 && emit_instruction(state, "ldr w1, [x0, #8]")) return -1;
     return emit_instruction(state, bytes == 16 ? "ldp x0, x1, [x0]" :
-                             bytes == 8 ? "ldr x0, [x0]" : "ldr w0, [x0]");
+                             bytes >= 8 ? "ldr x0, [x0]" : "ldr w0, [x0]");
 }
 
 int arm_save_result(BackendState *state, const char *type, int count) {
     int bytes = arm_small_object(state, type);
     if (!bytes) return 0;
     if (stack_access(state, "ldr x9", (count - 1) * 16)) return -1;
+    if (bytes == 12 && emit_instruction(state, "str w1, [x9, #8]")) return -1;
     return emit_instruction(state, bytes == 16 ? "stp x0, x1, [x9]" :
-                             bytes == 8 ? "str x0, [x9]" : "str w0, [x9]");
+                             bytes >= 8 ? "str x0, [x9]" : "str w0, [x9]");
 }
 
 /* Expression evaluation stages values in reverse order in 16-byte slots.
    Spill overflow arguments below that area so no unread argument is lost. */
-int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, const unsigned char *sizes, int hidden) {
+int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, const int *sizes, int hidden) {
     int gp = 0, fp = 0, bytes = 0;
     int regs[32], offsets[32];
     for (int i = 0; i < *count; ++i) {
         int is_fp = (doubles >> i) & 1U;
         /* A pair which does not fit entirely in GPRs starts on the stack. */
-        if (i >= hidden && sizes[i] == 16 && gp == 7) ++gp;
+        if (i >= hidden && sizes[i] > 8 && gp == 7) ++gp;
         regs[i] = i < hidden ? 8 : is_fp ? fp++ : gp++;
         if (i >= hidden && regs[i] >= 8) {
             regs[i] = -1;
-            offsets[i] = arm_stack_slot(&bytes, sizes[i] == 16 ? 8 : sizes[i]);
+            offsets[i] = arm_stack_slot(&bytes, sizes[i] > 8 || sizes[i] < 0 ? 8 : sizes[i]);
+        }
+    }
+    /* Negative widths denote indirect aggregate arguments. The caller
+       owns the copy even when the callee is compiled by another compiler. */
+    int copy = (bytes + 15) & ~15;
+    bytes = copy;
+    for (int i = hidden; i < *count; ++i) {
+        if (sizes[i] < 0) {
+            if (sizes[i] < -BACKEND_MAX_OBJECT_STACK_BYTES || bytes > BACKEND_MAX_OBJECT_STACK_BYTES + sizes[i]) {
+                backend_set_error(s->backend, "aggregate argument area exceeds stack capacity");
+                return -1;
+            }
+            bytes += (15 - sizes[i]) & ~15;
         }
     }
     bytes = (bytes + 15) & ~15;
-    if (bytes) {
+    if (bytes > 4095) {
+        if (emit_load_immediate_register(s, "x9", bytes) || emit_instruction(s, "sub sp, sp, x9")) return -1;
+    } else if (bytes) {
         char line[64] = "sub sp, sp, #";
         rt_unsigned_to_string((unsigned int)bytes, line + 13, sizeof(line) - 13);
         if (emit_instruction(s, line)) return -1;
+    }
+    for (int i = hidden; i < *count; ++i) {
+        if (sizes[i] >= 0) continue;
+        int source = bytes + (*count - 1 - i) * 16;
+        if (emit_aarch64_offset_address(s, "x0", "sp", copy, "x9") || emit_push_value(s) ||
+            stack_access(s, "ldr x0", source + 16) ||
+            emit_copy_object_to_pushed_address(s, -sizes[i]) ||
+            stack_access(s, "str x0", source)) return -1;
+        copy += (15 - sizes[i]) & ~15;
     }
     for (int i = 0; i < *count; ++i) {
         int is_fp = (doubles >> i) & 1U;
