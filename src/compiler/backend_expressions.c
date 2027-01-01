@@ -4129,6 +4129,8 @@ static int emit_offset_address(BackendState *state, const char *name, int offset
         return -1;
     }
     if (offset_bytes > 0) {
+        if (backend_is_aarch64(state))
+            return emit_aarch64_offset_address(state, "x0", "x0", offset_bytes, "x9");
         if (emit_push_value(state) != 0 ||
             emit_load_immediate(state, offset_bytes) != 0 ||
             emit_binary_op(state, "+") != 0) {
@@ -4139,6 +4141,10 @@ static int emit_offset_address(BackendState *state, const char *name, int offset
 }
 
 static int zero_initializer(BackendState *state, const char *name, int bytes) {
+    if (bytes > 0 && backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name)) {
+        if (emit_address_of_name(state, name)) return -1;
+        return arm_bulk(state, bytes, 0, ARM_NO_REG);
+    }
     for (int i = 0; i < bytes;) {
         int left = bytes - i;
         int width = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
@@ -4395,6 +4401,59 @@ static int emit_named_object_initializer_store(BackendState *state, const char *
     return 0;
 }
 
+/* Materialize only side-effect-free integer lists. The pooled bytes are
+   never exposed as the address of the mutable destination. */
+static int arm_array_template(ExprParser parser, const char *name, int width, int bytes) {
+    BackendState *state = parser.state;
+    char data[COMPILER_IR_LINE_CAPACITY];
+    const char *source = data;
+    int length = 0;
+    if (width == 1 && parser.current.kind == EXPR_TOKEN_STRING) {
+        source = parser.current.text;
+        length = (int)parser.current.text_length;
+        if (length > bytes) length = bytes;
+        expr_next(&parser);
+    } else {
+        if (!expr_match_punct(&parser, "{")) return 0;
+        while (!expr_match_punct(&parser, "}")) {
+            if ((parser.current.kind != EXPR_TOKEN_NUMBER && parser.current.kind != EXPR_TOKEN_CHAR) ||
+                parser.current.number_is_floating || length + width > bytes ||
+                length + width >= COMPILER_IR_LINE_CAPACITY) return 0;
+            unsigned long long value = (unsigned long long)parser.current.number_value;
+            for (int i = 0; i < width; ++i) data[length++] = (char)(value >> (8 * i));
+            expr_next(&parser);
+            if (!expr_match_punct(&parser, ",")) {
+                if (!expr_match_punct(&parser, "}")) return 0;
+                break;
+            }
+        }
+    }
+    if (parser.current.kind != EXPR_TOKEN_EOF) return 0;
+    while (length && !source[length - 1]) --length;
+    if (!length) return zero_initializer(state, name, bytes) ? -1 : 1;
+    if (length <= 16) {
+        if (emit_address_of_name(state, name)) return -1;
+        int offset = 0;
+        while (offset < length) {
+            int left = bytes - offset;
+            int size = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+            unsigned long long value = 0;
+            for (int j = 0; j < size && offset + j < length; ++j)
+                value |= (unsigned long long)(unsigned char)source[offset + j] << (8 * j);
+            if (arm_constant(state, 9, value) || arm_memory(state, 1, size, 9, 0, ARM_NO_REG, offset)) return -1;
+            offset += size;
+        }
+        length = offset;
+    } else {
+        if (emit_load_string_literal_bytes(state, source, (size_t)length) ||
+            arm_regs(state, A64_MOV, 1, 1, 0, 0, 0) || emit_address_of_name(state, name) ||
+            arm_bulk(state, length, 0, 1)) return -1;
+    }
+    if (length < bytes && (emit_offset_address(state, name, length) ||
+                           arm_bulk(state, bytes - length, 0, ARM_NO_REG))) return -1;
+    return 1;
+}
+
 int emit_array_initializer_store(BackendState *state, const char *name, const char *expr) {
     ExprParser parser;
     unsigned long long index = 0;
@@ -4421,6 +4480,9 @@ int emit_array_initializer_store(BackendState *state, const char *name, const ch
     if (storage_bytes <= 0) {
         storage_bytes = BACKEND_ARRAY_STACK_BYTES;
     }
+    int bulk = backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name);
+    if (bulk && (names_equal(expr, "{0}") || names_equal(expr, "{ 0 }")))
+        return zero_initializer(state, name, storage_bytes);
     if (element_scale > 8 || text_contains(target_type, "][") || text_contains(expr, "] =") ||
         text_contains(expr, "]=") || starts_with(target_type, "double[") || starts_with(target_type, "_Bool[")) {
         if (zero_initializer(state, name, storage_bytes) ||
@@ -4433,14 +4495,22 @@ int emit_array_initializer_store(BackendState *state, const char *name, const ch
         slot_limit = 1ULL;
     }
 
-    for (index = 0ULL; index < slot_limit; ++index) {
-        if (emit_array_element_address(state, name, element_scale, index) != 0 ||
-            emit_load_immediate(state, 0) != 0 ||
-            emit_pop_address_and_store(state, byte_sized) != 0) {
-            return -1;
+    if (bulk) {
+        if ((element_scale == 1 || element_scale == 2 || element_scale == 4 || element_scale == 8) &&
+            !text_contains(target_type, "*") && !text_contains(target_type, "float") &&
+            !text_contains(target_type, "double") && !text_contains(target_type, "_Bool")) {
+            int result = arm_array_template(parser, name, element_scale, storage_bytes);
+            if (result) return result < 0 ? -1 : 0;
         }
+        if (zero_initializer(state, name, storage_bytes)) return -1;
+    } else {
+        for (index = 0ULL; index < slot_limit; ++index) {
+            if (emit_array_element_address(state, name, element_scale, index) != 0 ||
+                emit_load_immediate(state, 0) != 0 ||
+                emit_pop_address_and_store(state, byte_sized) != 0) return -1;
+        }
+        index = 0ULL;
     }
-    index = 0ULL;
 
     if (parser.current.kind == EXPR_TOKEN_STRING) {
         size_t i;

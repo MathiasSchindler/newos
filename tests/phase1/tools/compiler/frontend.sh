@@ -58,6 +58,15 @@ assert_file_contains "$WORK_DIR/noinline.ir" '^ret 7$' "disabling inlining also 
 assert_file_contains "$WORK_DIR/noprop.ir" '^ret n.*+.*4$' "diagnostic flag did not disable propagation"
 assert_file_contains "$WORK_DIR/noprop.ir" '^ret .*argc.*+.*1' "disabling propagation also disabled inlining"
 
+cat > "$WORK_DIR/inline_budget.c" <<'EOF'
+static unsigned mix(unsigned x) { return (x*65539U+3U) ^ (x*131071U+5U); }
+unsigned repeated(unsigned a, unsigned b) { return mix(a)+mix(b)+mix(a)+mix(b); }
+unsigned folded(void) { return mix(0U); }
+EOF
+"$TEST_BIN_DIR/ncc" --dump-ir "$WORK_DIR/inline_budget.c" > "$WORK_DIR/inline_budget.ir"
+assert_file_contains "$WORK_DIR/inline_budget.ir" '^ret .*mix(a).*mix(b)' "inliner duplicated a costly repeated helper"
+assert_file_contains "$WORK_DIR/inline_budget.ir" '^ret 6U$' "size budget blocked a constant call fold"
+
 cat > "$WORK_DIR/typed_inline.c" <<'EOF'
 static unsigned int mix(unsigned int a, unsigned int b) { return a * 3U + b; }
 int main(void) {

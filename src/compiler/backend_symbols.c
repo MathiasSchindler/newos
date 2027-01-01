@@ -204,42 +204,6 @@ static void remember_local_index(BackendState *state, const char *name, unsigned
     }
 }
 
-static int find_string_indexed(const BackendState *state, const char *text) {
-    size_t bucket = backend_index_bucket(backend_hash_text(text), COMPILER_BACKEND_STRING_INDEX_CAPACITY);
-    size_t probe;
-
-    for (probe = 0; probe < COMPILER_BACKEND_STRING_INDEX_CAPACITY; ++probe) {
-        unsigned int stored = state->string_index[bucket];
-        int index;
-
-        if (stored == 0U) {
-            return -1;
-        }
-        index = (int)stored - 1;
-        if (index >= 0 && (size_t)index < state->string_count && names_equal(state->strings[index].text, text)) {
-            return index;
-        }
-        bucket = (bucket + 1U) & (COMPILER_BACKEND_STRING_INDEX_CAPACITY - 1U);
-    }
-    return -1;
-}
-
-static void remember_string_index(BackendState *state, const char *text, unsigned int index) {
-    size_t bucket = backend_index_bucket(backend_hash_text(text), COMPILER_BACKEND_STRING_INDEX_CAPACITY);
-    size_t probe;
-
-    for (probe = 0; probe < COMPILER_BACKEND_STRING_INDEX_CAPACITY; ++probe) {
-        unsigned int stored = state->string_index[bucket];
-        int existing = (int)stored - 1;
-
-        if (stored == 0U || (existing >= 0 && (size_t)existing < state->string_count && names_equal(state->strings[existing].text, text))) {
-            state->string_index[bucket] = index + 1U;
-            return;
-        }
-        bucket = (bucket + 1U) & (COMPILER_BACKEND_STRING_INDEX_CAPACITY - 1U);
-    }
-}
-
 static int find_aggregate_member_indexed(const BackendState *state, const char *aggregate_name, const char *member_name) {
     size_t bucket = backend_index_bucket(backend_hash_pair(aggregate_name, member_name), COMPILER_BACKEND_AGGREGATE_MEMBER_INDEX_CAPACITY);
     size_t probe;
@@ -749,10 +713,6 @@ const char *lookup_name_type_text(const BackendState *state, const char *name) {
     return "";
 }
 
-int find_string_literal(const BackendState *state, const char *text) {
-    return find_string_indexed(state, text);
-}
-
 int add_string_literal(BackendState *state, const char *text) {
     return add_string_literal_bytes(state, text, rt_strlen(text != 0 ? text : ""));
 }
@@ -760,25 +720,19 @@ int add_string_literal(BackendState *state, const char *text) {
 int add_string_literal_bytes(BackendState *state, const char *text, size_t length) {
     char digits[32];
     unsigned int index;
-    int existing = -1;
-    size_t i;
-
-    text = text != 0 ? text : "";
-    if (length >= COMPILER_IR_LINE_CAPACITY) {
+    if ((!text && length) || length >= COMPILER_IR_LINE_CAPACITY) {
         backend_set_error(state->backend, "string literal too large for backend");
         return -1;
     }
-    if (length == rt_strlen(text)) {
-        existing = find_string_literal(state, text);
-        if (existing >= 0) {
-            return existing;
-        }
-    } else {
-        for (i = 0; i < state->string_count; ++i) {
-            if (state->strings[i].length == length && memcmp(state->strings[i].text, text, length) == 0) {
-                return (int)i;
-            }
-        }
+    if (!text) text = "";
+    unsigned hash = 2166136261U;
+    for (size_t i = 0; i < length; ++i) hash = (hash ^ (unsigned char)text[i]) * 16777619U;
+    size_t bucket = backend_index_bucket(hash, COMPILER_BACKEND_STRING_INDEX_CAPACITY);
+    while (state->string_index[bucket]) {
+        index = state->string_index[bucket] - 1;
+        if (state->strings[index].length == length && !memcmp(state->strings[index].text, text, length))
+            return (int)index;
+        bucket = (bucket + 1) & (COMPILER_BACKEND_STRING_INDEX_CAPACITY - 1);
     }
     if (state->string_count >= COMPILER_BACKEND_MAX_STRINGS) {
         backend_set_error(state->backend, "too many string literals for backend");
@@ -799,9 +753,7 @@ int add_string_literal_bytes(BackendState *state, const char *text, size_t lengt
     memcpy(state->strings[index].text, text, length);
     state->strings[index].text[length] = '\0';
     state->strings[index].length = length;
-    if (length == rt_strlen(text)) {
-        remember_string_index(state, text, index);
-    }
+    state->string_index[bucket] = index + 1;
     state->string_count += 1U;
     return (int)index;
 }

@@ -638,7 +638,7 @@ static int emit_global_initializer_value(BackendState *state,
         if (string_index < 0) {
             return -1;
         }
-        rt_copy_string(symbol, sizeof(symbol), backend_private_label_prefix(state));
+        rt_copy_string(symbol, sizeof(symbol), backend_literal_prefix(state));
         rt_copy_string(symbol + rt_strlen(symbol), sizeof(symbol) - rt_strlen(symbol), state->strings[string_index].label);
         if (emit_data_symbol_ref(state, symbol) != 0) {
             return -1;
@@ -1220,7 +1220,8 @@ int emit_string_literals(BackendState *state) {
     if (state->string_count == 0) {
         return 0;
     }
-    if (!(state->backend->data_sections && backend_supports_named_sections(state)) && emit_line(state, ".data") != 0) {
+    if (!(state->backend->data_sections && backend_supports_named_sections(state)) &&
+        emit_line(state, backend_is_darwin(state) ? ".const" : ".data") != 0) {
         backend_set_error(state->backend, "failed to emit string literal section");
         return -1;
     }
@@ -1238,7 +1239,7 @@ int emit_string_literals(BackendState *state) {
             }
         }
 
-        rt_copy_string(line, sizeof(line), backend_private_label_prefix(state));
+        rt_copy_string(line, sizeof(line), backend_literal_prefix(state));
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), state->strings[i].label);
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ":");
         if (emit_line(state, line) != 0) {

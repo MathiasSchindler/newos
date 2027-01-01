@@ -3,7 +3,7 @@
 
 #include "backend_internal.h"
 
-enum { ARM_NO_REG = -1, ARM_SP = 31 };
+enum { ARM_NO_REG = -1, ARM_SP = 31, ARM_ZR = 31 };
 typedef enum {
     A64_ADD, A64_SUB, A64_AND, A64_ORR, A64_EOR, A64_MUL, A64_UDIV, A64_SDIV,
     A64_LSL, A64_LSR, A64_ASR, A64_UMULH, A64_UMULL, A64_MADD, A64_MSUB,
@@ -40,7 +40,7 @@ int arm_binary_opcode(const char *name);
 unsigned arm_encode_regs(ArmOp op, int wide, unsigned d, unsigned n, unsigned m, unsigned extra);
 unsigned arm_encode_immediate(ArmOp op, int wide, unsigned d, unsigned n, unsigned long long value);
 unsigned arm_memory_opcode(int store, int access);
-unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned base, int offset, ArmAddressMode mode);
+unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned base, int offset, ArmAddressMode mode, int vector);
 unsigned arm_encode_vector(ArmVectorOp op, unsigned d, unsigned n, unsigned operand);
 
 /* Registers are in assembly order, including CMP's two inputs. The final
@@ -52,6 +52,7 @@ int arm_constant(BackendState *s, int d, unsigned long long value);
    rather than a register scaled by the access width. */
 int arm_memory(BackendState *s, int store, int access, int d, int base, int index, unsigned offset);
 int arm_pair(BackendState *s, int store, int first, int second, int base, int offset, ArmAddressMode mode);
+int arm_bulk(BackendState *s, int bytes, int dst, int src);
 int arm_frame_store(BackendState *s, int src, int offset);
 int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m);
 int arm_atomic(BackendState *s, ArmAtomicOp op, int width);

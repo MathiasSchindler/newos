@@ -94,10 +94,12 @@ Branch lowering and loop lookahead use bounded ranges of existing operands.
 Integer facts survive lexical blocks when valid; declarations hide outer
 facts, and control-flow joins and possible indirect writes invalidate them.
 After propagation, the optimizer drops unread constant stores and their
-automatic scalar declarations. The inliner limits expansion by body and
-argument cost, folds calls with constant integer arguments, and removes
-unreferenced internal functions. Address and callback references count as
-uses. Dead instructions are marked in place and compacted once.
+automatic scalar declarations. The inliner indexes direct calls and
+estimates duplication cost from call count, body operations, arguments
+and literals. It credits removal of the original helper only when there
+is no non-call use. Fully constant calls may still fold even when the
+expansion budget rejects other calls. Address and callback references
+keep internal functions live. Dead instructions are compacted once.
 
 After compaction a lexical binding pass records uses, updates, address
 escapes and last-use positions per declaration. The backend resolves call
@@ -125,7 +127,16 @@ loops use two NEON vectors per batch: byte and word reductions, comparisons,
 adjacent-word XOR sums, selected constant remainders and word copy or
 arithmetic stores. The original scalar loop handles short inputs and tails.
 Stores check the source/destination distance before vector execution, and
-volatile operands are excluded. `-fno-vectorize` disables only this pass.
+volatile operands are excluded. `-fno-vectorize` disables NEON lowering.
+
+AArch64 clears nonvolatile local aggregates with paired stores and copies
+structures without introducing an external `memcpy` call. Large transfers
+use a counted loop, with 64-byte NEON batches from 256 bytes onward and
+exact-width tails. `-fno-vectorize` selects the scalar bulk loop instead.
+Short, simple local integer arrays use packed stores. Longer literal and
+integer initializers can copy a private constant template into independent
+writable storage. Designators and expressions with side effects retain
+their normal evaluation path.
 
 `signature` records the fixed parameter classes for direct calls. AArch64
 uses separate integer and binary64 register banks and packs overflow
@@ -140,6 +151,12 @@ Assembly and IR dumps use checked buffered output. For macOS AArch64 C
 objects, the backend emits instruction words and typed relocation or branch
 fixups without parsing assembly instructions. Labels and data directives
 still use the line interface. Explicit assembly input retains its own reader.
+Darwin objects preserve calls as relocations when subsections are enabled.
+The project linker compacts live subsections and updates symbol values,
+relocation offsets and the entry point before computing layout and rebases.
+Compiler-owned `l_ncc_str` symbols delimit immutable bytes in `__TEXT,__const`;
+pooling compares their entire contents, including embedded zeros. It does
+not merge named C objects merely because they have the same initializer.
 The ELF writer tracks named fragments of the text, data and BSS
 buffers. Symbols and relocation offsets are relative to their fragment;
 calls crossing section boundaries must remain relocatable. The encoders

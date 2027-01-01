@@ -83,9 +83,11 @@ aliases.
   its memory size includes any alignment gap before BSS.
 - `--gc-sections` - keep only sections reachable from the entry symbol through
   relocations. This is most useful with compiler inputs built using
-  `-ffunction-sections -fdata-sections`. On Mach-O arm64, the final backend is
-  still conservative after Clang LTO materializes one native object, but this
-  option asks the Clang/ld64 LTO prelink step to use `-dead_strip`. The macOS
+  `-ffunction-sections -fdata-sections`. On Mach-O arm64, the native linker
+  follows symbol relocations from the entry point and no-dead-strip roots,
+  including function pointers and data initializers. It keeps unsplit inputs,
+  alternate-entry objects and inputs with section-relative relocations intact.
+  This option also asks the Clang/ld64 LTO prelink step to use `-dead_strip`. The macOS
   project runtime depends on narrow `used` annotations for the Darwin/libc-shaped
   wrappers ld64 must materialize; broad annotations defeat this dead-strip pass
   and keep unused runtime wrappers in small tools.
@@ -128,7 +130,11 @@ aliases.
   ordering has first priority, the weighted profile follows, and
   `--call-graph-order` supplies the deterministic fallback. Unknown symbols are
   ignored so profiles tolerate source changes; malformed records are errors.
-- `--merge-constants` - coalesce duplicate entries in eligible non-string ELF
+- `--merge-constants` - on Mach-O arm64, coalesce byte-identical private
+  `ncc` literals and constant templates in `__TEXT,__const`. Named objects,
+  writable data and entries containing relocations are not pooled. The
+  `ncc` native macOS driver requests both collection and pooling by default.
+  On ELF, coalesce duplicate entries in eligible non-string ELF
   `SHF_MERGE` sections. Input-section alignment and output-pool alignment are
   tracked separately, and unsupported relocation patterns leave a section on
   the normal path. The option is not enabled by default; see the measured result

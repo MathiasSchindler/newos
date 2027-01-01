@@ -325,7 +325,7 @@ if grep -q 'setne %al' "$WORK_DIR/direct_branch_linux.s"; then
 fi
 
 "${TEST_BIN_DIR}/ncc" -S --target macos-aarch64 "$WORK_DIR/flow.c" -o "$WORK_DIR/flow_macos.s"
-assert_file_contains "$WORK_DIR/flow_macos.s" 'b\.ge \.L[a-zA-Z0-9_]*_else[0-9][0-9]*' "compiler macOS AArch64 backend should branch directly on relational conditions"
+assert_file_contains "$WORK_DIR/flow_macos.s" 'b\.ge L[a-zA-Z0-9_]*_else[0-9][0-9]*' "compiler macOS AArch64 backend should branch directly on relational conditions"
 assert_file_contains "$WORK_DIR/flow_macos.s" 'add w[0-9]*, w[0-9]*, #1' "compiler should update the cached int at its native width"
 
 cat > "$WORK_DIR/scalar_loop.c" <<'EOF'
@@ -440,7 +440,17 @@ int main(void) {
 EOF
 
 "${TEST_BIN_DIR}/ncc" -S --target macos-aarch64 "$WORK_DIR/backend_expr.c" -o "$WORK_DIR/backend_expr_macos.s"
-assert_file_contains "$WORK_DIR/backend_expr_macos.s" '^\.Lstr[0-9][0-9]*:$' "compiler backend missing string literal emission"
+assert_file_contains "$WORK_DIR/backend_expr_macos.s" '^l_ncc_str[0-9][0-9]*:$' "compiler backend missing string literal emission"
+
+cat > "$WORK_DIR/bulk.c" <<'EOF'
+extern int consume(unsigned char *, unsigned long);
+int large(void) { unsigned char a[16387]={0}; return consume(a,sizeof(a)); }
+EOF
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/bulk.c" -o "$WORK_DIR/bulk.o"
+[ "$(wc -c < "$WORK_DIR/bulk.o")" -lt 2048 ] || fail "large zero initializer expanded into individual stores"
+"$TEST_BIN_DIR/ncc" --target macos-aarch64 -S "$WORK_DIR/bulk.c" -o "$WORK_DIR/bulk.s"
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/bulk.s" -o "$WORK_DIR/bulk_asm.o"
+assert_files_equal "$WORK_DIR/bulk.o" "$WORK_DIR/bulk_asm.o" "bulk transfer assembler and direct encodings disagree"
 
 cat > "$WORK_DIR/call_index_expr.c" <<'EOF'
 const char *pick(void) {

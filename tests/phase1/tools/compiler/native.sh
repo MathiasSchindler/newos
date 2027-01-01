@@ -179,13 +179,64 @@ int main(void) {
 }
 EOF
     for mode in plain split; do
-        set --
+        set -- -fno-function-sections -fno-data-sections
         if [ "$mode" = split ]; then set -- -ffunction-sections -fdata-sections; fi
         "$TEST_BIN_DIR/ncc" --strict-integrated --toolchain-report -nostdlib -Wl,--entry=_main "$@" \
             "$WORK_DIR/native_entry.c" "$WORK_DIR/native_data.c" -o "$WORK_DIR/native_link" 2>"$WORK_DIR/report"
         assert_file_contains "$WORK_DIR/report" '^ncc external_assemblies=0 external_links=0$' "unexpected external tools"
         assert_command_succeeds "$WORK_DIR/native_link"
     done
+    cat > "$WORK_DIR/gc_entry.c" <<'EOF'
+extern const char *other(void);
+extern int (*callback)(int);
+extern char mutable_b[];
+char mutable_a[] = "KEEP_MUTABLE";
+const char *message = "NCC_SHARED_PAYLOAD\0suffix";
+int main(void) {
+    mutable_a[0] = 'X';
+    return callback(6) == 11 && mutable_b[0] == 'K' && message[19] == 's' &&
+           other()[19] == 's' && other()[24] == 'x' ? 0 : 1;
+}
+EOF
+    cat > "$WORK_DIR/gc_library.c" <<'EOF'
+int unused_region[1024];
+const char *unused_name = "NCC_DISCARD_DATA";
+const char *unused(void) { return "NCC_DISCARD_CODE"; }
+int plus(int value) { return value + 5; }
+int (*callback)(int) = plus;
+char mutable_b[] = "KEEP_MUTABLE";
+const char *other(void) { return "NCC_SHARED_PAYLOAD\0suffix"; }
+EOF
+    for mode in reduced retained; do
+        set --
+        if [ "$mode" = retained ]; then set -- -Wl,--no-gc-sections -Wl,--no-merge-constants; fi
+        "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main "$@" \
+            "$WORK_DIR/gc_entry.c" "$WORK_DIR/gc_library.c" -o "$WORK_DIR/$mode"
+        assert_command_succeeds "$WORK_DIR/$mode"
+    done
+    if LC_ALL=C grep -aq 'NCC_DISCARD_' "$WORK_DIR/reduced"; then
+        fail "unreachable Mach-O data or function literal survived collection"
+    fi
+    for marker in NCC_DISCARD_DATA NCC_DISCARD_CODE; do
+        LC_ALL=C grep -aq "$marker" "$WORK_DIR/retained" || fail "disabled GC discarded $marker"
+    done
+    [ "$(LC_ALL=C grep -ao NCC_SHARED_PAYLOAD "$WORK_DIR/reduced" | wc -l)" -eq 1 ] ||
+        fail "same immutable literal from two objects was not pooled"
+    [ "$(LC_ALL=C grep -ao NCC_SHARED_PAYLOAD "$WORK_DIR/retained" | wc -l)" -eq 2 ] ||
+        fail "disabled pooling unexpectedly merged immutable literals"
+    cat > "$WORK_DIR/gc_missing.c" <<'EOF'
+extern int missing(void);
+int unused(void) { return missing(); }
+int main(void) { return 0; }
+EOF
+    "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main \
+        "$WORK_DIR/gc_missing.c" -o "$WORK_DIR/gc_missing"
+    assert_command_succeeds "$WORK_DIR/gc_missing"
+    if "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_unused \
+        "$WORK_DIR/gc_missing.c" -o "$WORK_DIR/gc_live" 2>"$WORK_DIR/gc_live.err"; then
+        fail "live unresolved symbol was not diagnosed after GC"
+    fi
+    assert_file_contains "$WORK_DIR/gc_live.err" 'missing' "wrong diagnostic for live undefined symbol"
     if "$TEST_BIN_DIR/ncc" --strict-integrated "$WORK_DIR/sample.c" -o "$WORK_DIR/host_link" 2>"$WORK_DIR/strict.err"; then
         fail "strict mode allowed a host linker"
     fi

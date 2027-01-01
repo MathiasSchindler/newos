@@ -37,6 +37,11 @@ The AArch64 checks cover stack-free integer loops and scaled loads. On
 macOS arm64 the native suite links `ncc` and system-compiled objects in
 both directions to exercise mixed binary64/integer calls, stack arguments,
 small structures and indirect results.
+The macOS groups also check the object-size bound for a large zero
+initializer, agreement between direct and assembled bulk operations,
+cross-object callback reachability, missing symbols in dead versus live
+code, and literal pooling without aliasing writable arrays. The differential
+suite exercises odd aggregate tails and partial integer and byte templates.
 It also runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
 results, vector tails, overlapping buffers, zero trips and early returns.

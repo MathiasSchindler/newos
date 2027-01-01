@@ -103,6 +103,23 @@ CASES = {
     "branch_precedence": "int a=2,b=3; if (a & b == 3) return 1; if (a | b == 4) return 2; return 3;",
     "branch_groups": 'int i=0; if ((++i==1 && (i+=2)) && ("a&&b"[1]==38 || i++)) return i; return 9;',
     "long_expression": "volatile int v=1; int x=v; return " + "+".join(["x"] * 180) + ";",
+    "odd_zero_tail": """
+        unsigned char a[4099]={0}; unsigned sum=0;
+        for(int i=0;i<4099;i++)sum+=a[i];
+        return sum!=0;
+    """,
+    "partial_literal": """
+        char a[67]="0123456789abcdef\\0ABCD";
+        char b[19]="0123456789abcdef\\0AB";
+        a[0]='z';
+        return b[0]=='0' && b[18]=='B' && a[16]==0 && a[20]=='D' && !a[21] && !a[66];
+    """,
+    "integer_template": """
+        unsigned a[37]={0xffffffffU,2,3,4,0x12345678U,0,19};
+        unsigned b[37]={0xffffffffU,2,3,4,0x12345678U,0,19};
+        a[4]=7;return a[0]==0xffffffffU && b[4]==0x12345678U && a[6]==19 && !b[36];
+    """,
+    "initializer_side_effect": "int i=1; int a[80]={2,i++,4}; return i+a[0]+a[1]+a[2]+a[79];",
     "volatile": "volatile unsigned int flag=1; flag=flag; return flag-flag;",
     "cast": "return ((unsigned long)-1 / 255U) == 0x0101010101010101UL;",
     "signed_cast": "return ((signed char)255 < 0) + 2*((short)65535 < 0) + 4*((int)4294967295U < 0);",
@@ -364,6 +381,17 @@ def programs():
     for name, body in CASES.items():
         yield name, "int main(void) {" + body + "}"
     yield from PROGRAMS.items()
+    for size in (15, 16, 17, 47, 48, 49, 65, 129, 257, 319):
+        yield f"copy_tail{size}", f"""
+            typedef struct {{unsigned char data[{size}];}} Block;
+            int main(void){{
+                Block a={{0}},b={{0}};
+                for(int i=0;i<{size};++i)a.data[i]=(unsigned char)(i+3);
+                b=a; a.data[0]=19;
+                for(int i=0;i<{size};++i)if(b.data[i]!=(unsigned char)(i+3))return 1;
+                return 0;
+            }}
+        """
     for size, fields, values in ((12, "int x,y,z", "1,2,3"), (16, "long x,y", "1,2"),
                                  (24, "long x,y,z", "1,2,3")):
         yield f"struct_copy{size}", f"""

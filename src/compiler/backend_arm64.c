@@ -281,7 +281,8 @@ static int memory_access(BackendState *s, int store, int access, int d, int base
         access == -1 ? "ldrsb " : access == -2 ? "ldrsh " : access == -4 ? "ldrsw " :
         scale == 0 ? "ldrb " : scale == 1 ? "ldrh " : "ldr ";
     rt_copy_string(line, sizeof(line), op);
-    append_reg(line, d, scale == 3 || (!store && access < 0));
+    if (d == ARM_ZR) append(line, scale == 3 ? "xzr" : "wzr");
+    else append_reg(line, d, scale == 3 || (!store && access < 0));
     append(line, ", [");
     append_reg(line, base, 1);
     if (index != ARM_NO_REG) {
@@ -303,20 +304,29 @@ int arm_memory(BackendState *s, int store, int access, int d, int base, int inde
     return memory_access(s, store, access, d, base, index, offset, 0);
 }
 
-unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned base, int offset, ArmAddressMode mode) {
-    if (offset % 8 || offset < -512 || offset > 504) return 0;
+unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned base, int offset, ArmAddressMode mode, int vector) {
+    int width = vector ? 16 : 8;
+    if (offset % width || offset < -64 * width || offset >= 64 * width) return 0;
     unsigned code = mode == A64_PRE_INDEX ? 0xa9800000U : mode == A64_POST_INDEX ? 0xa8800000U : 0xa9000000U;
-    return code | (store ? 0 : 1U << 22) | ((unsigned)(offset / 8) & 127) << 15 |
+    return code | (vector ? 1U << 26 : 0) | (store ? 0 : 1U << 22) | ((unsigned)(offset / width) & 127) << 15 |
            second << 10 | base << 5 | first;
 }
 
-int arm_pair(BackendState *s, int store, int first, int second, int base, int offset, ArmAddressMode mode) {
-    if (s->backend->arm_word) return machine(s, arm_encode_pair(store, first, second, base, offset, mode));
+static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand);
+static void vector_reg_name(char *line, const char *shape, unsigned reg);
+
+static int pair_transfer(BackendState *s, int store, int first, int second, int base,
+                         int offset, ArmAddressMode mode, int vector) {
+    if (s->backend->arm_word) return machine(s, arm_encode_pair(store, first, second, base, offset, mode, vector));
     char line[96];
     rt_copy_string(line, sizeof(line), store ? "stp " : "ldp ");
-    append_reg(line, first, 1);
+    if (vector) vector_reg_name(line, "q", first);
+    else if (first == ARM_ZR) append(line, "xzr");
+    else append_reg(line, first, 1);
     append(line, ", ");
-    append_reg(line, second, 1);
+    if (vector) vector_reg_name(line, "q", second);
+    else if (second == ARM_ZR) append(line, "xzr");
+    else append_reg(line, second, 1);
     append(line, ", [");
     append_reg(line, base, 1);
     if (mode == A64_POST_INDEX) append(line, "]");
@@ -326,6 +336,49 @@ int arm_pair(BackendState *s, int store, int first, int second, int base, int of
     }
     if (mode != A64_POST_INDEX) append(line, mode == A64_PRE_INDEX ? "]!" : "]");
     return emit_instruction(s, line);
+}
+
+int arm_pair(BackendState *s, int store, int first, int second, int base, int offset, ArmAddressMode mode) {
+    return pair_transfer(s, store, first, second, base, offset, mode, 0);
+}
+
+/* Copy or clear exactly bytes, including unaligned tails. x9-x11 and
+   q16-q19 are scratch; post-indexing advances the address registers. */
+int arm_bulk(BackendState *s, int bytes, int dst, int src) {
+    int copy = src != ARM_NO_REG;
+    int lo = copy ? 10 : ARM_ZR, hi = copy ? 11 : ARM_ZR;
+    int offset = 0;
+    if (bytes >= 256 && !(s->ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE)) {
+        if ((!copy && vector_op(s, V_MOVI, 16, 0, 0)) ||
+            arm_constant(s, 9, (unsigned)bytes / 64) || emit_line(s, "4:")) return -1;
+        if (copy && (pair_transfer(s, 0, 18, 19, src, 32, A64_OFFSET, 1) ||
+                     pair_transfer(s, 0, 16, 17, src, 64, A64_POST_INDEX, 1))) return -1;
+        if (pair_transfer(s, 1, copy ? 18 : 16, copy ? 19 : 16, dst, 32, A64_OFFSET, 1) ||
+            pair_transfer(s, 1, 16, copy ? 17 : 16, dst, 64, A64_POST_INDEX, 1) ||
+            arm_immediate(s, A64_SUB, 1, 9, 9, 1) ||
+            arm_local_branch(s, 0xb5000009U, ARM_FIX_BRANCH19, "4b", "cbnz x9, 4b")) return -1;
+        bytes %= 64;
+    } else if (bytes > (copy ? 48 : 80)) {
+        if (arm_constant(s, 9, (unsigned)bytes / 32) || emit_line(s, "4:")) return -1;
+        for (int i = 0; i < 2; ++i) {
+            if ((copy && arm_pair(s, 0, lo, hi, src, 16, A64_POST_INDEX)) ||
+                arm_pair(s, 1, lo, hi, dst, 16, A64_POST_INDEX)) return -1;
+        }
+        if (arm_immediate(s, A64_SUB, 1, 9, 9, 1) ||
+            arm_local_branch(s, 0xb5000009U, ARM_FIX_BRANCH19, "4b", "cbnz x9, 4b")) return -1;
+        bytes %= 32;
+    }
+    for (; bytes >= 16; bytes -= 16, offset += 16) {
+        if ((copy && arm_pair(s, 0, lo, hi, src, offset, A64_OFFSET)) ||
+            arm_pair(s, 1, lo, hi, dst, offset, A64_OFFSET)) return -1;
+    }
+    for (int width = 8; width; width /= 2) {
+        if (!(bytes & width)) continue;
+        if ((copy && arm_memory(s, 0, width, lo, src, ARM_NO_REG, offset)) ||
+            arm_memory(s, 1, width, lo, dst, ARM_NO_REG, offset)) return -1;
+        offset += width;
+    }
+    return 0;
 }
 
 static int copy_reg(BackendState *s, int dst, int src, int width) {

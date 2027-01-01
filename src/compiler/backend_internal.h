@@ -272,7 +272,7 @@ void backend_copy_sizeof_indexed_type_text(const char *base_type, char *buffer, 
 void backend_copy_dereferenced_type_text(const char *base_type, char *buffer, size_t buffer_size);
 long long backend_type_storage_bytes(const BackendState *state, const char *type_text);
 int backend_array_index_scale(const BackendState *state, const char *base_type, int word_index);
-int find_string_literal(const BackendState *state, const char *text);
+const char *backend_literal_prefix(const BackendState *state);
 int add_string_literal(BackendState *state, const char *text);
 int add_string_literal_bytes(BackendState *state, const char *text, size_t length);
 int decl_slot_size(const BackendState *state, const char *type_text);

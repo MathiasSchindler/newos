@@ -30,7 +30,8 @@ choices are isolated in the backend and target-description layers under
 - token, AST, and IR dumps for compiler debugging
 - assembly output with `-S` and object output with `-c`. All three targets
   have integrated instruction encoders. ELF targets support per-function
-  and per-data sections; Darwin uses Mach-O subsections via symbols
+  and per-data sections; Darwin enables Mach-O subsections via symbols
+  by default
 - default executable output on supported targets when linking succeeds
 - opt-in `-flto` multi-source linking that combines eligible C inputs into one
   optimized ncc IR object before the final link, renaming file-scope `static`
@@ -72,6 +73,10 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output
 - `-S`, `--emit-asm` — compile to assembly output
 - `-c` — compile to object file without linking
+- `-ffunction-sections`, `-fdata-sections` — preserve separate functions
+  or data for dead stripping. On Darwin either enables the single Mach-O
+  subsections flag. Use `-fno-function-sections -fno-data-sections` to
+  produce an indivisible object
 - `--compile-manifest FILE` — compile a stream of translation units; `-`
   reads the manifest from standard input. Object mode is the default.
   For `-c` and `-S`, give an input path and output path per line, separated
@@ -95,6 +100,10 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `-nostdlib` on macOS arm64 — link with the in-tree Mach-O linker.
   Supply the startup and project runtime objects, or use
   `-Wl,--entry=_main` for a standalone C entry that needs no runtime
+- `-Wl,--gc-sections`, `-Wl,--merge-constants` — enabled by default for
+  native macOS links. Keep reachable subsections and pool identical
+  private literals and initializer templates. Disable independently with
+  `-Wl,--no-gc-sections` and `-Wl,--no-merge-constants`
 - `-nostdlib -static -Wl,--static-pie` — request a relocation-free static PIE
   from the native Linux ELF linker; supply a suitable `_start` object
 - `-flto`, `--lto` — during executable linking, compile multiple C inputs as a

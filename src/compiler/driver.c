@@ -217,6 +217,10 @@ static void apply_native_linker_option_token(CompilerLinkerOptions *link_options
         link_options->merge_constants = 1;
         return;
     }
+    if (text_equals(token, "--no-merge-constants")) {
+        link_options->merge_constants = 0;
+        return;
+    }
     if (starts_with(token, "--entry=")) {
         set_native_linker_string(&link_options->entry_symbol, entry_buffer, entry_buffer_size, token + 8);
         return;
@@ -300,6 +304,10 @@ static void configure_native_linker_options(const CompilerOptions *options,
     size_t i;
 
     rt_memset(link_options, 0, sizeof(*link_options));
+    if (options->target == COMPILER_TARGET_MACOS_AARCH64) {
+        link_options->gc_sections = 1;
+        link_options->merge_constants = 1;
+    }
     link_options->target = options->target == COMPILER_TARGET_LINUX_AARCH64 ? COMPILER_LINKER_TARGET_ELF64_AARCH64 :
                            options->target == COMPILER_TARGET_MACOS_AARCH64 ? COMPILER_LINKER_TARGET_MACHO64_AARCH64 :
                            COMPILER_LINKER_TARGET_ELF64_X86_64;
@@ -1557,6 +1565,7 @@ static void write_version(void) {
 
 static int parse_options(int argc, char **argv, CompilerOptions *options) {
     int i;
+    int explicit_sections = 0;
 
     rt_memset(options, 0, sizeof(*options));
     options->program_name = (argc > 0) ? tool_base_name(argv[0]) : "ncc";
@@ -1642,10 +1651,12 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
             continue;
         }
         if (text_equals(arg, "-ffunction-sections")) {
+            explicit_sections = 1;
             options->function_sections = 1;
             continue;
         }
         if (text_equals(arg, "-fdata-sections")) {
+            explicit_sections = 1;
             options->data_sections = 1;
             continue;
         }
@@ -1654,10 +1665,12 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
             continue;
         }
         if (text_equals(arg, "-fno-function-sections")) {
+            explicit_sections = 1;
             options->function_sections = 0;
             continue;
         }
         if (text_equals(arg, "-fno-data-sections")) {
+            explicit_sections = 1;
             options->data_sections = 0;
             continue;
         }
@@ -1751,6 +1764,10 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         }
     }
 
+    if (!explicit_sections && options->target == COMPILER_TARGET_MACOS_AARCH64) {
+        options->function_sections = 1;
+        options->data_sections = 1;
+    }
     if (options->input_count == 0 && options->compile_manifest_path == 0) {
         write_usage(options->program_name);
         return -1;

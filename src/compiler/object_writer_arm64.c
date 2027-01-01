@@ -14,6 +14,8 @@ typedef struct {
     int darwin;
     int read_instructions;
     int subsections;
+    int literals;
+    size_t literal_start;
     unsigned int local[10];
     unsigned int alignment[4];
 } ArmObject;
@@ -203,7 +205,12 @@ static int directive(ArmObject *obj, char *op, char *arg) {
     ObjectAssembler *a = obj->a;
     uint64_t value;
     if (eq(op, ".text")) return object_writer_section(a, op, OBJECT_SECTION_TEXT);
-    else if (eq(op, ".data")) return object_writer_section(a, op, OBJECT_SECTION_DATA);
+    else if (eq(op, ".data")) return obj->literals ? -1 : object_writer_section(a, op, OBJECT_SECTION_DATA);
+    else if (obj->darwin && eq(op, ".const")) {
+        if (!obj->literals) obj->literal_start = a->data_size;
+        obj->literals = 1;
+        return object_writer_section(a, ".data", OBJECT_SECTION_DATA);
+    }
     else if (eq(op, ".bss")) return object_writer_section(a, op, OBJECT_SECTION_BSS);
     else if (eq(op, ".section") && !obj->darwin) {
         ObjectSection kind = !rt_strncmp(arg, ".text.", 6) ? OBJECT_SECTION_TEXT :
@@ -365,6 +372,14 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     ObjectAssembler *a = obj->a;
     const char *op = v[0];
     uint64_t imm = 0;
+    if ((eq(op, "ldp") || eq(op, "stp")) && v[1][0] == 'q') {
+        int first = vector_reg(v[1], 'q', ""), second = vector_reg(v[2], 'q', ""), base = reg(v[3]);
+        if (first < 0 || second < 0 || base < 0 || (v[3][0] != 'x' && !eq(v[3], "sp")) ||
+            (count != 4 && count != 5) || (count == 5 && number(v[4], &imm)) ||
+            imm % 16 || imm + 1024 > 2032) return -1;
+        ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
+        return word(a, arm_encode_pair(op[0] == 's', first, second, base, (int)imm, mode, 1));
+    }
     if ((count >= 3 && (v[1][0] == 'v' || v[1][0] == 'q')) || eq(op, "addv") ||
         (eq(op, "fmov") && v[2][0] == 's'))
         return pre || post ? -1 : neon(a, v, count);
@@ -441,7 +456,7 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "stp") || eq(op, "ldp")) {
         if (rm < 0 || (count > 4 && number(v[4], &imm)) || imm % 8 || imm + 512 > 1016) return -1;
         ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
-        return word(a, arm_encode_pair(op[0] == 's', d, n, rm, (int)imm, mode));
+        return word(a, arm_encode_pair(op[0] == 's', d, n, rm, (int)imm, mode, 0));
     }
     if (!rt_strncmp(op, "ldar", 4) || !rt_strncmp(op, "stlr", 4) ||
         !rt_strncmp(op, "ldaxr", 5) || !rt_strncmp(op, "stlxr", 5)) {
@@ -550,14 +565,16 @@ static size_t aligned(size_t n, unsigned int shift) {
     return (n + mask) & ~mask;
 }
 
-/* One unnamed MH_OBJECT segment with __text, __data and zero-fill __bss.
-   Indices are shared by the nlist entries and external relocation records. */
+/* Literals are the final bytes of the data buffer, but belong in __TEXT.
+   Keep zero-fill last and translate the internal section IDs at output. */
 static int write_macho(ArmObject *obj, int fd) {
     ObjectAssembler *a = obj->a;
-    enum { SEGMENT = 32, BUILD = SEGMENT + 72 + 3 * 80, SYMTAB = BUILD + 24,
-           DYSYMTAB = SYMTAB + 24, CONTENT = DYSYMTAB + 80 + 8 };
-    const char names[][8] = {"", "__text", "__data", "__bss"};
-    size_t sizes[] = {0, a->text_size, a->data_size, a->bss_size};
+    unsigned sections = obj->literals ? 4 : 3;
+    size_t SEGMENT = 32, BUILD = SEGMENT + 72 + sections * 80, SYMTAB = BUILD + 24;
+    size_t DYSYMTAB = SYMTAB + 24, CONTENT = DYSYMTAB + 80 + 8;
+    const char names[][8] = {"", "__text", "__data", "__bss", "__const"};
+    size_t writable = obj->literals ? obj->literal_start : a->data_size;
+    size_t sizes[] = {0, a->text_size, writable, a->bss_size, a->data_size - writable};
     size_t addresses[4] = {0};
     addresses[2] = aligned(a->text_size, obj->alignment[2]);
     size_t file_bytes = addresses[2] + a->data_size;
@@ -585,7 +602,7 @@ static int write_macho(ArmObject *obj, int fd) {
     tool_store_u64_le(seg + 48, file_bytes);
     tool_store_u32_le(seg + 56, 7);
     tool_store_u32_le(seg + 60, 7);
-    tool_store_u32_le(seg + 64, 3);
+    tool_store_u32_le(seg + 64, sections);
     tool_store_u32_le(file + BUILD, 0x32);
     tool_store_u32_le(file + BUILD + 4, 24);
     tool_store_u32_le(file + BUILD + 8, 1);
@@ -611,31 +628,35 @@ static int write_macho(ArmObject *obj, int fd) {
             memcpy(file + strings + str, s->name, length);
             str += (unsigned int)length;
             entry[4] = (unsigned char)((s->defined ? 0xe : 0) | s->global);
-            entry[5] = (unsigned char)s->section;
+            entry[5] = (unsigned char)(s->section == OBJECT_SECTION_BSS ? sections :
+                       s->section == OBJECT_SECTION_DATA && obj->literals && s->offset >= writable ? 3 : s->section);
             tool_store_u64_le(entry + 8, addresses[s->section] + s->offset);
         }
         tool_store_u32_le(file + DYSYMTAB + 8 + group * 8, first);
         tool_store_u32_le(file + DYSYMTAB + 12 + group * 8, index - first);
     }
-    for (unsigned int sec = 1; sec <= 3; ++sec) {
-        unsigned char *h = seg + 72 + (sec - 1) * 80;
+    for (unsigned int ordinal = 1; ordinal <= sections; ++ordinal) {
+        unsigned sec = ordinal < 3 ? ordinal : ordinal == sections ? 3 : 4;
+        unsigned char *h = seg + 72 + (ordinal - 1) * 80;
+        size_t address = sec == 4 ? addresses[2] + writable : addresses[sec];
         rt_copy_string((char *)h, 16, names[sec]);
-        rt_copy_string((char *)h + 16, 16, sec == 1 ? "__TEXT" : "__DATA");
-        tool_store_u64_le(h + 32, addresses[sec]);
+        rt_copy_string((char *)h + 16, 16, sec == 1 || sec == 4 ? "__TEXT" : "__DATA");
+        tool_store_u64_le(h + 32, address);
         tool_store_u64_le(h + 40, sizes[sec]);
-        if (sec != 3) tool_store_u32_le(h + 48, (uint32_t)(CONTENT + addresses[sec]));
-        tool_store_u32_le(h + 52, obj->alignment[sec]);
+        if (sec != 3) tool_store_u32_le(h + 48, (uint32_t)(CONTENT + address));
+        tool_store_u32_le(h + 52, sec == 4 ? 0 : obj->alignment[sec]);
         tool_store_u32_le(h + 64, sec == 1 ? 0x80000400U : sec == 3 ? 1 : 0);
         size_t start = reloc;
         for (size_t i = a->reloc_count; i; --i) {
             const ObjectRelocation *r = &a->relocs[i-1];
-            if ((unsigned int)r->section != sec) continue;
+            int literal = r->section == OBJECT_SECTION_DATA && r->offset >= writable;
+            if ((literal ? 4U : (unsigned)r->section) != sec) continue;
             int sym = object_writer_find_symbol(a, r->name);
             if (sym < 0) { rt_free(file); return -1; }
             uint32_t info = a->symbols[sym].sym_index | (1U << 27) | (r->type << 28);
             info |= (r->type == MACH_ABS ? 3U : 2U) << 25;
             if (r->type == MACH_CALL || r->type == MACH_PAGE || r->type == MACH_GOT) info |= 1U << 24;
-            tool_store_u32_le(file + reloc, (uint32_t)r->offset);
+            tool_store_u32_le(file + reloc, (uint32_t)(literal ? r->offset - writable : r->offset));
             tool_store_u32_le(file + reloc + 4, info);
             reloc += 8;
         }

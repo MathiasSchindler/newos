@@ -64,6 +64,9 @@ typedef struct {
     size_t body_start;
     size_t body_end;
     int expression_only;
+    unsigned calls;
+    unsigned cost;
+    int address_used;
     char return_expr[COMPILER_IR_LINE_CAPACITY];
 } IrInlineFunction;
 
@@ -600,7 +603,8 @@ static int ir_line_declares_static_function(const char *line, const char *name) 
            ir_text_equals(decl_name, name);
 }
 
-static int ir_text_calls_function(const char *text, const char *function_name) {
+static void ir_count_inline_uses(const char *text, IrInlineFunction *functions,
+                                 const unsigned *slots, unsigned char *edges) {
     size_t i = 0;
     int in_string = 0;
     int in_char = 0;
@@ -628,15 +632,33 @@ static int ir_text_calls_function(const char *text, const char *function_name) {
             while (text[i] == ' ' || text[i] == '\t') {
                 i += 1U;
             }
-            if (text[i] == '(' && rt_strlen(function_name) == name_length &&
-                rt_strncmp(text + start, function_name, name_length) == 0) {
-                return 1;
+            unsigned mask = 2 * IR_INLINE_FUNCTION_CAPACITY - 1;
+            unsigned bucket = ir_name_key(text + start) & mask;
+            while (slots[bucket]) {
+                unsigned target = slots[bucket] - 1;
+                IrInlineFunction *fn = &functions[target];
+                if (rt_strlen(fn->name) == name_length && !rt_strncmp(text + start, fn->name, name_length)) {
+                    if (text[i] == '(') {
+                        ++fn->calls;
+                        if (edges) edges[target] = 1;
+                    } else fn->address_used = 1;
+                    break;
+                }
+                bucket = (bucket + 1) & mask;
             }
             continue;
         }
         i += 1U;
     }
-    return 0;
+}
+
+/* Approximate instruction growth, crediting the removed body only if
+   there is no non-call use. A folded constant never duplicates the body. */
+static int ir_inline_fits(const IrInlineFunction *fn) {
+    unsigned call = 2 + 2 * (unsigned)fn->param_count;
+    if (fn->cost <= call) return 1;
+    unsigned saved = fn->address_used ? 0 : fn->cost + 1;
+    return fn->calls <= saved / (fn->cost - call);
 }
 
 static void ir_filter_recursive_inline_functions(const CompilerIr *ir,
@@ -648,18 +670,24 @@ static void ir_filter_recursive_inline_functions(const CompilerIr *ir,
     size_t through;
     size_t kept = 0;
 
+    if (!*function_count) return;
+    unsigned slots[2 * IR_INLINE_FUNCTION_CAPACITY] = {0};
+    unsigned mask = 2 * IR_INLINE_FUNCTION_CAPACITY - 1;
     rt_memset(reaches, 0, sizeof(reaches));
-    for (source = 0; source < *function_count; ++source) {
-        size_t line;
-
-        for (target = 0; target < *function_count; ++target) {
-            for (line = functions[source].body_start; line < functions[source].body_end; ++line) {
-                if (ir_text_calls_function(ir->lines[line], functions[target].name)) {
-                    reaches[source][target] = 1U;
-                    break;
-                }
-            }
-        }
+    for (target = 0; target < *function_count; ++target) {
+        unsigned bucket = ir_name_key(functions[target].name) & mask;
+        while (slots[bucket]) bucket = (bucket + 1) & mask;
+        slots[bucket] = (unsigned)target + 1;
+    }
+    source = 0;
+    for (size_t line = 0; line < ir->count; ++line) {
+        const char *text = ir->lines[line];
+        if (!ir_starts_with(text, "store ") && !ir_starts_with(text, "eval ") &&
+            !ir_starts_with(text, "ret ") && !ir_starts_with(text, "brfalse ") &&
+            !ir_starts_with(text, "switch ") && !ir_starts_with(text, "initg ")) continue;
+        while (source < *function_count && line >= functions[source].body_end) ++source;
+        unsigned char *edges = source < *function_count && line >= functions[source].body_start ? reaches[source] : 0;
+        ir_count_inline_uses(text, functions, slots, edges);
     }
     for (through = 0; through < *function_count; ++through) {
         for (source = 0; source < *function_count; ++source) {
@@ -674,7 +702,8 @@ static void ir_filter_recursive_inline_functions(const CompilerIr *ir,
         }
     }
     for (source = 0; source < *function_count; ++source) {
-        if (!reaches[source][source]) {
+        if (!reaches[source][source] && functions[source].calls &&
+            (functions[source].expression_only || ir_inline_fits(&functions[source]))) {
             if (kept != source) {
                 functions[kept] = functions[source];
             }
@@ -757,6 +786,12 @@ static int ir_collect_inline_functions(const CompilerIr *ir, IrInlineFunction *f
         body_lines = candidate.body_end - candidate.body_start;
         /* Avoid duplicating large control-flow regions at every store site. */
         if (body_lines + 2 * candidate.param_count > 32) continue;
+        candidate.cost = (unsigned)(2 * body_lines + 2 * candidate.param_count);
+        for (cursor = body_start; cursor < candidate.body_end; ++cursor) {
+            const char *line = ir->lines[cursor];
+            if (ir_starts_with(line, "brfalse ") || ir_starts_with(line, "switch ")) candidate.cost += 3;
+            if (ir_find_separator_outside_quotes(line, "{")) candidate.cost += 8;
+        }
         if (body_lines == 1U && ir_starts_with(ir->lines[body_start], "ret ") &&
             !ir_expr_has_side_effect_risk(ir->lines[body_start] + 4)) {
             IrConstParser scan;
@@ -769,7 +804,10 @@ static int ir_collect_inline_functions(const CompilerIr *ir, IrInlineFunction *f
                 if (scan.current.kind == IR_CONST_TOKEN_PUNCT) {
                     char ch = scan.current.text[0];
                     if (ch == '[' || ch == ']' || ch == '.' || ch == '?' || ch == ':') break;
+                    if (ch != '(' && ch != ')') candidate.cost += ch == '/' || ch == '%' ? 4 : 1;
                 }
+                if (scan.current.kind == IR_CONST_TOKEN_NUMBER &&
+                    (unsigned long long)scan.current.integer.value > 65535ULL) candidate.cost += 2;
                 if (scan.current.kind == IR_CONST_TOKEN_IDENTIFIER) {
                     size_t arg = 0;
                     while (arg < candidate.param_count && !ir_text_equals(candidate.params[arg].name, scan.current.text)) ++arg;
@@ -951,6 +989,7 @@ static int ir_build_inline_expression(const IrInlineFunction *function,
                append_text(buffer, buffer_size, &out, literal) ||
                append_text(buffer, buffer_size, &out, ")") ? -1 : 0;
     }
+    if (!ir_inline_fits(function)) return -1;
     if (ir_rewrite_identifiers(function->return_expr, mappings, mapping_count, rewritten, sizeof(rewritten)) != 0) {
         return -1;
     }

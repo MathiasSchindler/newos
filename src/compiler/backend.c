@@ -151,6 +151,12 @@ const char *backend_private_label_prefix(const BackendState *state) {
     return ".L";
 }
 
+const char *backend_literal_prefix(const BackendState *state) {
+    if (backend_is_darwin(state) && (state->backend->function_sections || state->backend->data_sections))
+        return "l_ncc_";
+    return backend_private_label_prefix(state);
+}
+
 int backend_stack_slot_size(const BackendState *state) {
     const CompilerTargetInfo *info = compiler_target_get_info(state->backend->target);
     return info != 0 ? (int)info->stack_slot_size : 8;
@@ -385,12 +391,9 @@ static int object_copy_chunk_size(int remaining) {
     return 1;
 }
 
-static int emit_aarch64_load_copy_chunk(BackendState *state, int chunk_size) {
-    return arm_memory(state, 0, chunk_size, 11, 14, ARM_NO_REG, 0);
-}
-
-static int emit_aarch64_store_copy_chunk(BackendState *state, int chunk_size) {
-    return arm_memory(state, 1, chunk_size, 11, 14, ARM_NO_REG, 0);
+static int emit_arm_object_copy(BackendState *state, int bytes) {
+    if (arm_regs(state, A64_MOV, 1, 0, 13, 0, 0)) return -1;
+    return arm_bulk(state, bytes, 13, 12);
 }
 
 static int emit_x86_copy_chunk(BackendState *state, const char *src_reg, const char *dst_reg, int offset, int chunk_size) {
@@ -905,7 +908,7 @@ int emit_load_string_literal_bytes(BackendState *state, const char *text, size_t
     }
     label = state->strings[index].label;
     if (backend_is_aarch64(state)) {
-        rt_copy_string(line, sizeof(line), backend_private_label_prefix(state));
+        rt_copy_string(line, sizeof(line), backend_literal_prefix(state));
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
         return arm_global_address(state, 0, line, 0);
     }
@@ -1313,20 +1316,11 @@ int emit_store_name(BackendState *state, const char *name) {
     return -1;
 }
 
-static int emit_copy_memory_call(BackendState *state, int bytes, const char *dst_reg, const char *src_reg) {
+static int emit_x86_copy_memory(BackendState *state, int bytes, const char *dst_reg, const char *src_reg) {
     char line[96];
-    char symbol[COMPILER_IR_NAME_CAPACITY];
 
     if (bytes <= 0) {
         return 0;
-    }
-
-    format_symbol_name(state, "memcpy", symbol, sizeof(symbol));
-    if (backend_is_aarch64(state)) {
-        if (arm_copy_scalar(state, "x0", dst_reg, 0) || arm_copy_scalar(state, "x1", src_reg, 0) ||
-            arm_constant(state, 2, bytes)) return -1;
-        backend_invalidate_block_cache(state);
-        return arm_call(state, symbol);
     }
 
     if (!names_equal(dst_reg, "%rdi")) {
@@ -1383,19 +1377,7 @@ int emit_copy_object_to_name(BackendState *state, const char *name) {
         if ((local_index < 0 || state->locals[local_index].static_storage) && arm_regs(state, A64_MOV, 1, 13, 0, 0, 0)) {
             return -1;
         }
-        if (bytes > 128) {
-            return emit_copy_memory_call(state, bytes, "x13", "x12");
-        }
-        for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
-            int chunk_size = object_copy_chunk_size(bytes - chunk);
-            if (emit_aarch64_offset_address(state, "x14", "x12", chunk, "x15") != 0 ||
-                emit_aarch64_load_copy_chunk(state, chunk_size) != 0 ||
-                emit_aarch64_offset_address(state, "x14", "x13", chunk, "x15") != 0 ||
-                emit_aarch64_store_copy_chunk(state, chunk_size) != 0) {
-                return -1;
-            }
-        }
-        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
+        return emit_arm_object_copy(state, bytes);
     }
 
     if (emit_instruction(state, "movq %rax, %rdx") != 0 ||
@@ -1408,7 +1390,7 @@ int emit_copy_object_to_name(BackendState *state, const char *name) {
         return -1;
     }
     if (bytes > 128) {
-        return emit_copy_memory_call(state, bytes, "%rcx", "%rdx");
+        return emit_x86_copy_memory(state, bytes, "%rcx", "%rdx");
     }
     for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
         int chunk_size = object_copy_chunk_size(bytes - chunk);
@@ -1446,19 +1428,7 @@ int emit_copy_name_to_pointer_name(BackendState *state, const char *src_name, co
         if (state->locals[local_index].static_storage && arm_regs(state, A64_MOV, 1, 12, 0, 0, 0)) {
             return -1;
         }
-        if (bytes > 128) {
-            return emit_copy_memory_call(state, bytes, "x13", "x12");
-        }
-        for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
-            int chunk_size = object_copy_chunk_size(bytes - chunk);
-            if (emit_aarch64_offset_address(state, "x14", "x12", chunk, "x15") != 0 ||
-                emit_aarch64_load_copy_chunk(state, chunk_size) != 0 ||
-                emit_aarch64_offset_address(state, "x14", "x13", chunk, "x15") != 0 ||
-                emit_aarch64_store_copy_chunk(state, chunk_size) != 0) {
-                return -1;
-            }
-        }
-        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
+        return emit_arm_object_copy(state, bytes);
     }
 
     if (emit_load_name_into_register(state, dst_pointer_name, "%rcx") != 0 ||
@@ -1471,7 +1441,7 @@ int emit_copy_name_to_pointer_name(BackendState *state, const char *src_name, co
         return -1;
     }
     if (bytes > 128) {
-        return emit_copy_memory_call(state, bytes, "%rcx", "%rdx");
+        return emit_x86_copy_memory(state, bytes, "%rcx", "%rdx");
     }
     for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
         int chunk_size = object_copy_chunk_size(bytes - chunk);
@@ -1493,19 +1463,7 @@ int emit_copy_object_to_pushed_address(BackendState *state, int bytes) {
         if (arm_regs(state, A64_MOV, 1, 12, 0, 0, 0) || emit_pop_to_register(state, "x13")) {
             return -1;
         }
-        if (bytes > 128) {
-            return emit_copy_memory_call(state, bytes, "x13", "x12");
-        }
-        for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
-            int chunk_size = object_copy_chunk_size(bytes - chunk);
-            if (emit_aarch64_offset_address(state, "x14", "x12", chunk, "x15") != 0 ||
-                emit_aarch64_load_copy_chunk(state, chunk_size) != 0 ||
-                emit_aarch64_offset_address(state, "x14", "x13", chunk, "x15") != 0 ||
-                emit_aarch64_store_copy_chunk(state, chunk_size) != 0) {
-                return -1;
-            }
-        }
-        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
+        return emit_arm_object_copy(state, bytes);
     }
 
     if (emit_instruction(state, "movq %rax, %rdx") != 0 ||
@@ -1513,7 +1471,7 @@ int emit_copy_object_to_pushed_address(BackendState *state, int bytes) {
         return -1;
     }
     if (bytes > 128) {
-        return emit_copy_memory_call(state, bytes, "%rcx", "%rdx");
+        return emit_x86_copy_memory(state, bytes, "%rcx", "%rdx");
     }
     for (chunk = 0; chunk < bytes; chunk += object_copy_chunk_size(bytes - chunk)) {
         int chunk_size = object_copy_chunk_size(bytes - chunk);
