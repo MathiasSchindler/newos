@@ -7,10 +7,22 @@
     (defined(__GNUC__) || defined(__clang__)) && !defined(NEWOS_MEMORY_DISABLE_NEON)
 #include "../../arch/aarch64/memory.h"
 #define RT_VECTOR_MEMORY 1
-#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(NEWOS_MEMORY_DISABLE_SSE2)
-#include "../../arch/x86_64/scan.h"
+#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
+#include "../../arch/x86_64/memory.h"
+#if !defined(NEWOS_MEMORY_DISABLE_SSE2)
 #define RT_SSE2_MEMORY 1
+#endif
+#if !defined(NEWOS_DISABLE_AVX2)
+#include "../../arch/x86_64/avx2.h"
+
+size_t x86_skip_long(uintptr_t p, size_t n, unsigned char byte) {
+    return (x86_features() & X86_AVX2) ? x86_wide_skip(p, n, byte) : 0;
+}
+
+size_t x86_compare_long(uintptr_t a, uintptr_t b, size_t n, int strings) {
+    return (x86_features() & X86_AVX2) ? x86_wide_equal(a, b, n, strings) : 0;
+}
+#endif
 #endif
 
 #define NEWOS_RUNTIME_ALLOC_LOCK_NONE 0
@@ -234,6 +246,9 @@ typedef RtWord RtCopyLane;
 #endif
 
 static void *rt_copy_forward(void *dst, const void *src, size_t count) {
+#if defined(RT_SSE2_MEMORY)
+    return x86_copy_forward(dst, src, count);
+#else
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
@@ -274,8 +289,8 @@ static void *rt_copy_forward(void *dst, const void *src, size_t count) {
         *out++ = *in++;
         --count;
     }
-
     return dst;
+#endif
 }
 
 void *memcpy(void *dst, const void *src, size_t count) {
@@ -324,6 +339,9 @@ size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
 }
 
 void *memset(void *buffer, int byte_value, size_t count) {
+#if defined(RT_SSE2_MEMORY)
+    x86_fill(buffer, (unsigned char)byte_value, count);
+#else
     volatile unsigned char *out = (volatile unsigned char *)buffer;
     unsigned char value = (unsigned char)byte_value;
     RtWord word = (RtWord)(((size_t)-1 / 255U) * value);
@@ -345,7 +363,7 @@ void *memset(void *buffer, int byte_value, size_t count) {
         *out++ = value;
         --count;
     }
-
+#endif
     return buffer;
 }
 

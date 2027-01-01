@@ -245,3 +245,51 @@ The 216 static PIE files grew by 1,976 bytes in total (+0.04%). `seq`
 grew by 640 bytes, `wc` by 120 and `grep` by 224. The accompanying `ncc`
 fix preserves unsigned division and remainder in immediate expressions;
 otherwise the compiler folded the decimal overflow cutoff to zero.
+
+## Linux x86-64: SSE2, ERMS and AVX2 dispatch
+
+Ryzen 9 7900, Linux x86-64, GCC 15.2 `-Oz` with LTO, glibc 2.43.
+Compared `b3a0067` with three builds of the new loops on the same CPU:
+SSE2 (`-DNEWOS_DISABLE_AVX2 -DNEWOS_MEMORY_DISABLE_ERMS`), SSE2 plus
+ERMS (`-DNEWOS_DISABLE_AVX2`) and default runtime dispatch. The SSE2
+build still uses baseline `rep stosb` for short fills. These are medians
+of ten runs per binary, rotating the five binaries and running each
+family separately with a 3 ms calibration target. Times exclude startup.
+
+| 4 KiB, ns/op | Before | SSE2 | + ERMS | Default | glibc |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `memset`, aligned | 52.78 | 47.45 | 25.32 | 25.38 | 23.90 |
+| `memcpy`, aligned | 47.99 | 47.63 | 28.58 | 28.56 | 24.42 |
+| `memcpy`, destination offset one | 57.79 | 47.78 | 47.73 | 47.81 | 27.41 |
+| `memmove`, left one | 47.69 | 47.65 | 29.01 | 28.78 | 30.89 |
+| `memmove`, right one | 46.97 | 46.92 | 46.90 | 47.04 | 29.66 |
+| `strlen` | 44.03 | 40.28 | 40.48 | 27.17 | 16.83 |
+| `strcmp`, equal | 92.24 | 65.40 | 65.45 | 46.20 | 27.48 |
+| `strncmp`, equal | 74.13 | 63.92 | 63.97 | 44.64 | 27.13 |
+| `memcmp`, equal | 49.76 | 50.51 | 49.81 | 33.17 | 26.10 |
+| Byte search, unaligned miss | 38.29 | 38.09 | 38.15 | 23.67 | 20.90 |
+
+Bulk REP was not universally faster. In trials it was especially slow
+for copies with a one-byte forward page-offset alias and for 16 MiB
+fills and leftward moves. The [selection rules](../../man/7/memory.md#x86-64)
+exclude those cases. A 127-byte aligned copy improved from 7.07 to
+4.26 ns, but `strlen` at 127 bytes rose from 6.12 to 9.08 ns. First-byte
+`strcmp` mismatches took 2.58 vs 2.97 ns. The 80-byte-stride record scan
+took 4.38 vs 3.68 us per 64 KiB; entering AVX2 on the first vector miss
+instead of checking a group first was slower.
+
+For production, 15 rotating warm runs with checked output on the 16 MiB
+`needle` fixtures above gave these medians for 4 KiB records:
+
+| Command, ms | Before | No AVX2 | Default |
+| --- | ---: | ---: | ---: |
+| `awk '/Y/ {print}'` | 2.54 | 2.31 | 2.02 |
+| `uniq -c` | 1.08 | 1.08 | 1.00 |
+| `grep -Fc needle` | 1.93 | 1.93 | 2.02 |
+| `wc -l` | 1.19 | 1.16 | 1.27 |
+
+These changes do not speed up every consumer. The 216 project-linked
+static PIE files totaled 4,846,325 bytes before, 4,917,235 without AVX2
+and 5,022,542 with default dispatch (+3.64%). `true` and `ncc` were
+unchanged; `yes` grew from 747 to 1,093 bytes and `sort` from 24,588 to
+28,684 bytes. These are file sizes, not resident memory.

@@ -19,10 +19,11 @@ hosted and freestanding builds.
   (`rt_find_byte` returns the supplied length on a miss), size-class heap allocation,
   page-backed large allocations, checked array helpers, and arenas; see
   [memory](memory.md) for the allocator design. `memmove` handles overlapping
-  shifts in the safe direction. On x86-64, GCC and Clang builds with SSE2
-  use 16-byte lanes for bulk copies, moves, comparisons and byte searches.
-  Bounded scans never load past the supplied count. Define
-  `NEWOS_MEMORY_DISABLE_SSE2` to compare with the word-at-a-time path.
+  shifts in the safe direction. On x86-64, GCC and Clang builds use SSE2
+  with runtime selection of ERMS for bulk fills and forward copies and
+  AVX2 for long comparisons and byte searches. Bounded scans never load
+  past the supplied count. See [memory](memory.md) for selection rules
+  and build switches.
   The generic `rt_sort` recognizes ordered and strictly descending inputs.
   Its partition scans from both ends to avoid moving keys already on the
   correct side, groups equal keys together, and falls back to heapsort at
@@ -33,7 +34,7 @@ hosted and freestanding builds.
 - `string.c` — string copying, comparison, parsing, and path joining helpers.
   `rt_unsigned_to_string` returns the number of digits written, excluding
   the terminator, so callers can append without scanning the result.
-  The little-endian AArch64 NEON and x86-64 SSE2 string scanners may load
+  The little-endian AArch64 NEON and x86-64 SSE2/AVX2 string scanners may load
   beyond a terminator within one readable 4 KiB subpage, never beyond an
   explicit count. Other targets and checked builds with address or memory
   sanitizers use scalar scans, as do memory-tagging builds on AArch64.

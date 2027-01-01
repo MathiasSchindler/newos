@@ -168,7 +168,7 @@ static Result mixed_copy(size_t n) {
 static int guarded_scan_checks(void) {
     size_t page = platform_page_size();
     char *base = platform_allocate_pages(3 * page);
-    CHECK(base && page > 129);
+    CHECK(base && page >= 1057);
     char *end = base + 2 * page;
     /* Leave the next page unmapped throughout these allocation-free scans. */
     CHECK(!platform_free_pages(end, page));
@@ -214,13 +214,26 @@ static int guarded_scan_checks(void) {
     memset(other, 0x80, length);
     s[length] = other[length] = 0;
     CHECK(strlen(s) == length && !strcmp(s, other));
-    for (size_t i = 64; i < 128; ++i) {
+    /* Exercise every lane in a long group, including differently aligned operands. */
+    for (size_t i = 64; i < 640; ++i) {
         s[i] = 0;
         s[i + 1] = (char)0xff;
         CHECK(strlen(s) == i && strcmp(s, other) < 0);
         CHECK(!strncmp(other, s, i) && strncmp(other, s, length) > 0);
-        CHECK(memcmp(s, other, length) < 0 && rt_find_byte(s, length, 0xff) == i + 1);
+        CHECK(!memcmp(other, s, i) && memcmp(s, other, length) < 0);
+        CHECK(rt_find_byte(s, length, 0xff) == i + 1);
         s[i] = s[i + 1] = (char)0x80;
+    }
+    for (size_t n = 993; n <= 1057; ++n) {
+        char *p = end - n;
+        memset(p, 0x7f, n);
+        memset(other, 0x7f, n);
+        CHECK(!strncmp(p, other, n) && !memcmp(other, p, n));
+        CHECK(rt_find_byte(p, n, 0xff) == n);
+        CHECK(memcpy(other, p, n) == other);
+        p[n - 1] = 0;
+        CHECK(strlen(p) == n - 1 && other[n - 1] == 0x7f);
+        CHECK(memcpy(p, other, n) == p && p[n - 1] == 0x7f);
     }
     CHECK(!platform_free_pages(base, 2 * page));
     return 0;
@@ -231,10 +244,15 @@ static int memory_checks(void) {
 #ifndef LIBC_BASELINE
     CHECK(!guarded_scan_checks());
 #endif
-    for (size_t shift = 1; shift <= 16; ++shift) {
-        for (size_t i = 0; i < 1057; ++i) a[i] = b[i] = (unsigned char)i;
-        CHECK(memmove(a + shift, a, 1057) == a + shift);
-        CHECK(!memcmp(a, b, shift) && !memcmp(a + shift, b, 1057));
+    const size_t moves[] = {127, 1023, 1024, 1057, 4096, 1048576, 1048577};
+    for (size_t j = 0; j < COUNT(moves); ++j) {
+        size_t n = moves[j];
+        for (size_t i = 0; i < n; ++i) a[i] = b[i] = (unsigned char)(i ^ (i >> 8));
+        for (size_t shift = 1; shift <= 16; ++shift) {
+            CHECK(memmove(a + shift, a, n) == a + shift);
+            CHECK(!memcmp(a, b, shift) && !memcmp(a + shift, b, n));
+            CHECK(memmove(a, a + shift, n) == a && !memcmp(a, b, n));
+        }
     }
     for (size_t n = 0; n <= 129; ++n) {
         for (offset = 0; offset < 16; ++offset) {

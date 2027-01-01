@@ -105,6 +105,35 @@ optional 32-byte block and scalar tails. Each vector block loads its source
 before storing, so the same path handles overlapping moves toward lower
 addresses.
 
+### x86-64
+
+GCC and Clang builds use SSE2 as the baseline. The first eligible bulk
+operation checks CPU features and caches the result. AVX2 requires both
+CPU support and OS management of XMM and YMM state. No startup hooks,
+dynamic loader or global `-mavx2` flag are needed. `ncc` uses the
+portable implementation.
+
+- Fills shorter than 128 bytes use the baseline `rep stosb` instruction.
+  For 1 KiB through 1 MiB, ERMS enables `rep stosb` and forward
+  `rep movsb`. The copy path avoids REP when the destination is 1–63
+  bytes ahead of the source modulo 4 KiB. This alias can be expensive
+  even for disjoint buffers. Larger ranges use cached SSE2 stores.
+- Forward vector copies save the last vector before writing, so the tail
+  may overlap an earlier store even for a leftward `memmove`. Large
+  vector copies align the destination. Overlapping rightward moves use
+  the descending loop.
+- The string length loop aligns groups so loads cannot span pages.
+  String comparison limits each bulk loop to the readable portion of
+  **both** pages and the explicit count. After early SSE2 checks, AVX2
+  can skip 128-byte groups in long strings and bounded byte spans. SSE2
+  locates the first difference or hit inside a candidate group.
+
+For comparisons, `NEWOS_DISABLE_AVX2` disables wide scans and
+`NEWOS_MEMORY_DISABLE_ERMS` disables bulk REP selection. The portable
+alternatives are `NEWOS_MEMORY_DISABLE_SSE2` for memory primitives and
+`NEWOS_STRING_DISABLE_SSE2` for strings. Use a fresh `BUILD_ROOT` for
+each flag combination.
+
 ## GENERAL HEAP
 
 The general heap is a compact size-class allocator, not a first-fit coalescing
