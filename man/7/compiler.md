@@ -138,6 +138,13 @@ integer initializers can copy a private constant template into independent
 writable storage. Designators and expressions with side effects retain
 their normal evaluation path.
 
+The AArch64 emitter combines temporary stack transfers with pre/post-indexed
+address updates and uses unscaled loads and stores for nearby frame slots.
+Constant materialization chooses a zero or inverted initial halfword and
+patches only the remaining differing halfwords. When the frame consists of
+callee saves alone, paired stores and loads also adjust the stack pointer.
+Framed functions with multiple returns share their restore sequence.
+
 `signature` records the fixed parameter classes for direct calls. AArch64
 uses separate integer and binary64 register banks and packs overflow
 arguments by declared width on Darwin or in eight-byte Linux slots.
@@ -154,6 +161,11 @@ still use the line interface. Explicit assembly input retains its own reader.
 Darwin objects preserve calls as relocations when subsections are enabled.
 The project linker compacts live subsections and updates symbol values,
 relocation offsets and the entry point before computing layout and rebases.
+Paired page addends that address a merged global preserve the layout of
+its data section without pinning unrelated functions. Safe code folding
+compares direct-call-only functions after reachability analysis. Matching
+relocations must name the same definitions, even when two different symbols
+reside in one indivisible input section. Non-call uses preserve identity.
 Compiler-owned `l_ncc_str` symbols delimit immutable bytes in `__TEXT,__const`;
 pooling compares their entire contents, including embedded zeros. It does
 not merge named C objects merely because they have the same initializer.

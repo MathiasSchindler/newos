@@ -54,6 +54,9 @@ int arm_memory(BackendState *s, int store, int access, int d, int base, int inde
 int arm_pair(BackendState *s, int store, int first, int second, int base, int offset, ArmAddressMode mode);
 int arm_bulk(BackendState *s, int bytes, int dst, int src);
 int arm_frame_store(BackendState *s, int src, int offset);
+int arm_frame_access(BackendState *s, int store, int access, int reg, int offset);
+int arm_stack_transfer(BackendState *s, int push, int reg);
+unsigned arm_encode_unscaled(int store, int access, unsigned reg, unsigned base, int offset, ArmAddressMode mode);
 int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m);
 int arm_atomic(BackendState *s, ArmAtomicOp op, int width);
 int arm_fixed(BackendState *s, unsigned word, const char *assembly);

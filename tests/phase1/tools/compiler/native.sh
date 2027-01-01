@@ -237,6 +237,73 @@ EOF
         fail "live unresolved symbol was not diagnosed after GC"
     fi
     assert_file_contains "$WORK_DIR/gc_live.err" 'missing' "wrong diagnostic for live undefined symbol"
+
+    cat > "$WORK_DIR/fold_a.c" <<'EOF'
+extern int source_a(void);
+int left(int x) { return x+7; }
+int observed_a(int x) { return x+7; }
+int same_a(void) { return source_a()+8; }
+int distinct_a(void) { return source_a()+2; }
+EOF
+    cat > "$WORK_DIR/fold_b.c" <<'EOF'
+extern int source_a(void);
+extern int source_b(void);
+int right(int x) { return x+7; }
+int observed_b(int x) { return x+7; }
+int same_b(void) { return source_a()+8; }
+int distinct_b(void) { return source_b()+2; }
+EOF
+    cat > "$WORK_DIR/fold_main.c" <<'EOF'
+extern int left(int);
+extern int right(int);
+extern int observed_a(int);
+extern int observed_b(int);
+extern int same_a(void);
+extern int same_b(void);
+extern int distinct_a(void);
+extern int distinct_b(void);
+int (*p)(int) = observed_a;
+int (*q)(int) = observed_b;
+int main(void) {
+    return p != q && p(3)==10 && q(4)==11 && left(5)==12 && right(6)==13 &&
+           same_a()==19 && same_b()==19 && distinct_a()==13 && distinct_b()==25 ? 0 : 1;
+}
+EOF
+    printf 'int source_a(void){return 11;}\nint source_b(void){return 23;}\n' > "$WORK_DIR/sources.c"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -fno-function-sections -fno-data-sections \
+        -c "$WORK_DIR/sources.c" -o "$WORK_DIR/sources.o"
+    for policy in safe none; do
+        "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main "-Wl,--icf=$policy" \
+            "-Wl,--map=$WORK_DIR/$policy.map" "$WORK_DIR/fold_main.c" "$WORK_DIR/fold_a.c" \
+            "$WORK_DIR/fold_b.c" "$WORK_DIR/sources.o" -o "$WORK_DIR/fold_$policy"
+        assert_command_succeeds "$WORK_DIR/fold_$policy"
+    done
+    assert_file_contains "$WORK_DIR/safe.map" '^folded functions/bytes: 2/[1-9]' "incorrect safe folding of identical call targets"
+    assert_file_contains "$WORK_DIR/none.map" '^folded functions/bytes: 0/0$' "disabled folding changed function identity"
+
+    cat > "$WORK_DIR/paired_addend.s" <<'EOF'
+.subsections_via_symbols
+.text
+.globl _read_second
+_read_second:
+    adrp x0, _items@PAGE+8
+    add x0, x0, _items@PAGEOFF+8
+    ldr x0, [x0]
+    ret
+.globl _unreachable
+_unreachable:
+    bl _not_linked
+    ret
+.data
+_items:
+    .quad 42
+_second:
+    .quad 0
+EOF
+    cc -c "$WORK_DIR/paired_addend.s" -o "$WORK_DIR/paired_addend.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_read_second \
+        "$WORK_DIR/paired_addend.o" -o "$WORK_DIR/paired_addend"
+    assert_command_succeeds "$WORK_DIR/paired_addend"
     if "$TEST_BIN_DIR/ncc" --strict-integrated "$WORK_DIR/sample.c" -o "$WORK_DIR/host_link" 2>"$WORK_DIR/strict.err"; then
         fail "strict mode allowed a host linker"
     fi

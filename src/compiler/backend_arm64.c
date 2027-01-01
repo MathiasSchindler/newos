@@ -82,19 +82,46 @@ int arm_local_branch(BackendState *s, unsigned opcode, ArmFixup fixup, const cha
     return emit_instruction(s, assembly);
 }
 
-int arm_frame_store(BackendState *s, int src, int offset) {
-    if (offset > 255) {
-        if (emit_local_address(s, offset, "x10")) return -1;
-        return arm_memory(s, 1, 8, src, 10, ARM_NO_REG, 0);
+unsigned arm_encode_unscaled(int store, int access, unsigned reg, unsigned base, int offset, ArmAddressMode mode) {
+    if (offset < -256 || offset > 255) return 0;
+    unsigned opcode = arm_memory_opcode(store, access) & ~0x01000000U;
+    unsigned update = mode == A64_PRE_INDEX ? 0xc00U : mode == A64_POST_INDEX ? 0x400U : 0;
+    return opcode | ((unsigned)offset & 511U) << 12 | update | base << 5 | reg;
+}
+
+int arm_stack_transfer(BackendState *s, int push, int reg) {
+    if (s->backend->arm_word)
+        return machine(s, arm_encode_unscaled(push, 8, reg, ARM_SP, push ? -16 : 16,
+                                             push ? A64_PRE_INDEX : A64_POST_INDEX));
+    char line[96];
+    rt_copy_string(line, sizeof(line), push ? "str " : "ldr ");
+    append_reg(line, reg, 1);
+    append(line, push ? ", [sp, #-16]!" : ", [sp], #16");
+    return emit_instruction(s, line);
+}
+
+int arm_frame_access(BackendState *s, int store, int access, int reg, int offset) {
+    if (offset > 256) {
+        int scratch = reg == 9 ? 10 : 9;
+        if (emit_local_address(s, offset, xregs[scratch])) return -1;
+        return arm_memory(s, store, access, reg, scratch, ARM_NO_REG, 0);
     }
     if (s->backend->arm_word)
-        return machine(s, 0xf8000000U | ((unsigned)-offset & 511U) << 12 | 29U << 5 | (unsigned)src);
-    char line[96] = "stur ";
-    append_reg(line, src, 1);
+        return machine(s, arm_encode_unscaled(store, access, reg, 29, -offset, A64_OFFSET));
+    int size = access < 0 ? -access : access;
+    char line[96];
+    rt_copy_string(line, sizeof(line), store ? "stur" : "ldur");
+    if (!store && access < 0 && size < 8) append(line, "s");
+    append(line, size == 1 ? "b " : size == 2 ? "h " : !store && access == -4 ? "w " : " ");
+    append_reg(line, reg, !size || size == 8 || (!store && access < 0));
     append(line, ", [x29, #-");
     append_number(line, (unsigned)offset);
     append(line, "]");
     return emit_instruction(s, line);
+}
+
+int arm_frame_store(BackendState *s, int src, int offset) {
+    return arm_frame_access(s, 1, 8, src, offset);
 }
 
 int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m) {
@@ -234,15 +261,24 @@ int arm_immediate(BackendState *s, ArmOp op, int wide, int d, int n, unsigned va
 }
 
 int arm_constant(BackendState *s, int d, unsigned long long value) {
+    unsigned zeros = 0, ones = 0;
     for (unsigned shift = 0; shift < 64; shift += 16) {
         unsigned part = (unsigned)(value >> shift) & 65535;
-        if (shift && !part) continue;
+        zeros += part == 0;
+        ones += part == 65535;
+    }
+    int invert = ones > zeros;
+    int started = 0;
+    for (unsigned shift = 0; shift < 64; shift += 16) {
+        unsigned part = (unsigned)(value >> shift) & 65535;
+        if (part == (invert ? 65535U : 0U) && (started || (zeros != 4 && ones != 4))) continue;
+        if (invert && !started) part ^= 65535U;
         if (s->backend->arm_word) {
-            if (machine(s, (shift ? 0xf2800000U : 0xd2800000U) | (shift / 16) << 21 |
+            if (machine(s, (started ? 0xf2800000U : invert ? 0x92800000U : 0xd2800000U) | (shift / 16) << 21 |
                         part << 5 | (unsigned)d)) return -1;
         } else {
             char line[96];
-            rt_copy_string(line, sizeof(line), shift ? "movk " : "movz ");
+            rt_copy_string(line, sizeof(line), started ? "movk " : invert ? "movn " : "movz ");
             append_reg(line, d, 1);
             append(line, ", #");
             append_number(line, part);
@@ -252,6 +288,7 @@ int arm_constant(BackendState *s, int d, unsigned long long value) {
             }
             if (emit_instruction(s, line)) return -1;
         }
+        started = 1;
     }
     return 0;
 }
@@ -950,8 +987,7 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
             return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
         }
         if (v->frame) {
-            if (emit_local_address(s, v->frame->offset, "x9")) return -1;
-            return arm_memory(s, 0, type_access_size(v->frame->type_text, 1), v->reg, 9, ARM_NO_REG, 0);
+            return arm_frame_access(s, 0, type_access_size(v->frame->type_text, 1), v->reg, v->frame->offset);
         }
         return 0;
     }

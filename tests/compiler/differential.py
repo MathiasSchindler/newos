@@ -169,6 +169,24 @@ PROGRAMS = {
         static int a=7; static int f(int x){int y=x+a;return y;}
         int main(void){int a=2; int y=f(1); return y;}
     """,
+    "constant_halfwords": """
+        unsigned long a(void){return 0xffff1234ffffffffUL;}
+        unsigned long b(void){return 0x5678000000000000UL;}
+        unsigned long c(void){return 0xffffabcdffff1234UL;}
+        int main(void){return (a()>>32)==0xffff1234UL && (b()>>48)==0x5678UL &&
+            (c()&65535)==4660 && (c()>>32)==0xffffabcdUL;}
+    """,
+    "saved_frame_returns": """
+        long inc(long x){return x+1;}
+        long f(long a,long b,long c,long d,long e){
+            if(a<0)return inc(b)+c+d+e;
+            if(a==0)goto epilogue;
+            return inc(d)+b+c+e;
+        epilogue:
+            return inc(c)+b+d+e;
+        }
+        int main(void){return f(-1,2,3,4,5)+f(0,3,4,5,6)+f(1,4,5,6,7);}
+    """,
     "grouped_address": """
         int f(int x){int *p=&((x)); *p=17; return x+x;}
         int main(void){return f(3);}

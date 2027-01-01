@@ -46,6 +46,31 @@ It also runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
 results, vector tails, overlapping buffers, zero trips and early returns.
 
+## Self-hosted executable size
+
+On macOS arm64, run `make benchmark-compiler-size`. This performs the
+three-stage bootstrap and utility smoke tests and writes `sizes.csv` in
+the self-host build directory (normally `build/selfhost-macos-aarch64`).
+Save a copy before changing the compiler to compare revisions by `name`.
+The report counts each linked executable once, excluding the `rg` alias.
+It measures the project-linked `ncc` tree, not the Clang bootstrap.
+
+All sizes are bytes. Two views of the same signed file reconcile as follows:
+
+- `file = text + const + cstring + data + headers + file_padding + rebase + signature`
+- `text + const + cstring + data = tool + runtime + startup + support + section_padding`
+
+The first view reads Mach-O load commands. The second uses the final linker
+map: `tool` covers command sources and, for `ncc`, compiler sources;
+`runtime` covers the common runtime inputs, `startup` the entry assembly,
+and `support` remaining tool-specific dependencies. Shared bytes are charged
+to the retained copy. `section_padding` is linker-inserted alignment within
+the file-backed sections; `file_padding` includes page and signature gaps.
+`bss` is virtual zero-fill, not file content. `relocations` counts retained
+input relocation records. `discarded_text` and `folded_bytes` measure removed
+code before final alignment, not additional bytes to subtract from `file`.
+Check `text` even when page rounding leaves `file` unchanged.
+
 ## Compiler throughput
 
 Save a baseline executable before rebuilding. From the repository root, run

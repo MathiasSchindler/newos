@@ -38,6 +38,9 @@ changes.
   of two successive compiler rebuilds, build the Mac tool set, run native
   smoke tests and compare the self-hosted compiler's project-linked output
   with the native reference compiler. See [build](build.md) for prerequisites.
+- `make benchmark-compiler-size` on macOS arm64 — rebuild the self-hosted
+  tool tree with link maps and save a [per-executable size report](../../tests/compiler/README.md#self-hosted-executable-size)
+  to `build/selfhost-macos-aarch64/sizes.csv`
 - `tests/suites/userland.sh` — isolated shell-session checks run through
   `scripts/test.sh` and `scripts/run-userland.sh`
 - `tests/benchmarks/` — performance comparisons against host-system tools

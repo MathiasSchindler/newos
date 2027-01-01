@@ -80,12 +80,17 @@ typedef struct {
     MachoSectionClass section_class;
     MachoAtom *atoms;
     size_t atom_count;
+    int indivisible;
+    uint64_t padding;
     uint64_t out_offset;
     uint64_t out_addr;
 } MachoInputSection;
 
 typedef struct MachoEdge {
     MachoAtom *target;
+    const unsigned char *symbol;
+    uint32_t offset;
+    uint32_t attributes;
     struct MachoEdge *next;
 } MachoEdge;
 
@@ -100,6 +105,8 @@ struct MachoAtom {
     size_t literal_size;
     unsigned definitions;
     int live;
+    int unique;
+    int called;
 };
 
 typedef struct {
@@ -148,6 +155,9 @@ typedef struct {
 typedef struct {
     MachoInputObject *objects;
     RtArena atom_storage;
+    uint64_t folded_bytes;
+    uint64_t folded_functions;
+    uint64_t discarded_text;
     size_t object_count;
     MachoGlobalSymbol globals[LINKER_MAX_GLOBALS];
     size_t global_count;
@@ -1146,15 +1156,13 @@ static int macho_collect_global_symbols(MachoLinkImage *link, const char *entry_
             const unsigned char *symbol = object->file + object->symoff + symbol_index * MACHO_NLIST64_SIZE;
             uint32_t strx = read_u32(symbol);
             unsigned char type = symbol[4];
-            unsigned char sect = symbol[5];
-            uint64_t value = read_u64(symbol + 8U);
             const char *name;
             uint64_t runtime_value;
             if (strx >= object->strsize || (type & MACHO_N_EXT) == 0U || (type & MACHO_N_TYPE_MASK) != MACHO_N_SECT) {
                 continue;
             }
             name = (const char *)(object->file + object->stroff + strx);
-            if (macho_symbol_value_in_object(object, name, type, sect, value, &runtime_value, error_out, error_size) != 0) {
+            if (macho_symbol_value(link, object_index, (uint32_t)symbol_index, 1, &runtime_value, error_out, error_size) != 0) {
                 return -1;
             }
             if (macho_add_global_symbol(link, name, object_index, (uint32_t)symbol_index, runtime_value, error_out, error_size) != 0) {
@@ -1209,6 +1217,7 @@ static unsigned macho_hash_bytes(const unsigned char *data, size_t length) {
 typedef struct {
     const char *name;
     MachoAtom *atom;
+    const unsigned char *symbol;
 } MachoDefinition;
 
 static MachoDefinition *macho_definition(MachoDefinition *table, const char *name) {
@@ -1218,9 +1227,9 @@ static MachoDefinition *macho_definition(MachoDefinition *table, const char *nam
     return &table[slot];
 }
 
-/* Only symbol-relative relocations describe all edges between movable
-   subsections. Keep objects with section-relative addends intact. */
-static int macho_can_split(const MachoInputObject *obj) {
+/* A paired page addend can point inside a merged global. Keep the target
+   section together, without pinning every function in the source object. */
+static int macho_can_split(MachoInputObject *obj) {
     if (!(read_u32(obj->file + 24) & MACHO_SUBSECTIONS_VIA_SYMBOLS)) return 0;
     for (size_t i = 0; i < obj->nsyms; ++i) {
         const unsigned char *sym = obj->file + obj->symoff + i * MACHO_NLIST64_SIZE;
@@ -1229,8 +1238,19 @@ static int macho_can_split(const MachoInputObject *obj) {
     for (size_t i = 0; i < obj->section_count; ++i) {
         const MachoInputSection *sec = &obj->sections[i];
         for (size_t j = 0; j < sec->nreloc; ++j) {
-            uint32_t info = read_u32(obj->file + sec->reloff + j * MACHO_RELOC_SIZE + 4);
-            if (!(info & (1U << 27)) || (info >> 28) == MACHO_ARM64_RELOC_ADDEND) return 0;
+            const unsigned char *r = obj->file + sec->reloff + j * MACHO_RELOC_SIZE;
+            uint32_t info = read_u32(r + 4);
+            if ((info >> 28) == MACHO_ARM64_RELOC_ADDEND) {
+                if (j + 1 >= sec->nreloc || read_u32(r) != read_u32(r + MACHO_RELOC_SIZE)) return 0;
+                uint32_t pair = read_u32(r + MACHO_RELOC_SIZE + 4);
+                uint32_t index = pair & 0xffffffU;
+                if (!(pair & (1U << 27)) || index >= obj->nsyms ||
+                    ((pair >> 28) != MACHO_ARM64_RELOC_PAGE21 && (pair >> 28) != MACHO_ARM64_RELOC_PAGEOFF12)) return 0;
+                const unsigned char *sym = obj->file + obj->symoff + index * MACHO_NLIST64_SIZE;
+                MachoInputSection *target = macho_section_by_ordinal(obj, sym[5]);
+                if (!target || target == obj->text_section) return 0;
+                target->indivisible = 1;
+            } else if (!(info & (1U << 27))) return 0;
         }
     }
     return 1;
@@ -1251,7 +1271,7 @@ static int macho_index_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoD
             set_link_error(error_out, error_size, "invalid Mach-O subsection symbol", obj->path);
             return -1;
         }
-        if (split) ++sec->atom_count;
+        if (split && !sec->indivisible) ++sec->atom_count;
     }
     for (size_t i = 0; i < obj->section_count; ++i) {
         MachoInputSection *sec = &obj->sections[i];
@@ -1267,7 +1287,7 @@ static int macho_index_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoD
             if ((sym[4] & (MACHO_N_STAB | MACHO_N_TYPE_MASK)) != MACHO_N_SECT) continue;
             MachoInputSection *sec = macho_section_by_ordinal(obj, sym[5]);
             uint64_t offset = read_u64(sym + 8) - sec->addr;
-            if (offset && offset < sec->size) sec->atoms[sec->atom_count++].start = offset;
+            if (!sec->indivisible && offset && offset < sec->size) sec->atoms[sec->atom_count++].start = offset;
         }
     }
     for (size_t i = 0; i < obj->section_count; ++i) {
@@ -1280,11 +1300,16 @@ static int macho_index_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoD
             MachoAtom *atom = &sec->atoms[count++];
             atom->start = start;
             atom->section = sec;
+            atom->unique = !split || sec->indivisible || (sec->flags & MACHO_S_ATTR_NO_DEAD_STRIP);
             if (!gc || !split || (sec->flags & MACHO_S_ATTR_NO_DEAD_STRIP)) macho_mark(work, atom);
         }
         sec->atom_count = count;
     }
-    if (obj->entry_found) macho_mark(work, macho_atom_at(obj->text_section, obj->entry_value - obj->text_section->addr));
+    if (obj->entry_found) {
+        MachoAtom *entry = macho_atom_at(obj->text_section, obj->entry_value - obj->text_section->addr);
+        entry->unique = 1;
+        macho_mark(work, entry);
+    }
     for (size_t i = 0; i < obj->nsyms; ++i) {
         const unsigned char *sym = obj->file + obj->symoff + i * MACHO_NLIST64_SIZE;
         if ((sym[4] & (MACHO_N_STAB | MACHO_N_TYPE_MASK)) != MACHO_N_SECT) continue;
@@ -1292,7 +1317,10 @@ static int macho_index_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoD
         MachoAtom *atom = macho_atom_at(sec, read_u64(sym + 8) - sec->addr);
         obj->symbol_atoms[i] = atom;
         ++atom->definitions;
-        if (read_u16(sym + 6) & MACHO_N_NO_DEAD_STRIP) macho_mark(work, atom);
+        if (read_u16(sym + 6) & MACHO_N_NO_DEAD_STRIP) {
+            atom->unique = 1;
+            macho_mark(work, atom);
+        }
         const char *name = (const char *)(obj->file + obj->stroff + read_u32(sym));
         if (sym[4] & MACHO_N_EXT) {
             MachoDefinition *def = macho_definition(defs, name);
@@ -1304,6 +1332,7 @@ static int macho_index_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoD
             ++link->global_count;
             def->name = name;
             def->atom = atom;
+            def->symbol = sym;
         } else if (split && sec == obj->const_section && !rt_strncmp(name, "l_ncc_str", 9) &&
                    macho_section_has_file_bytes(sec)) {
             atom->literal = obj->file + sec->offset + atom->start;
@@ -1326,21 +1355,36 @@ static int macho_mark_edges(MachoLinkImage *link, MachoInputObject *obj, MachoDe
             if (offset >= sec->size) goto invalid;
             MachoAtom *from = macho_atom_at(sec, offset);
             from->literal = 0;
-            if (!(info & (1U << 27)) || (info >> 28) == MACHO_ARM64_RELOC_ADDEND) continue;
+            if (!(info & (1U << 27)) || (info >> 28) == MACHO_ARM64_RELOC_ADDEND) {
+                from->unique = 1;
+                continue;
+            }
             if (index >= obj->nsyms) goto invalid;
             MachoAtom *to = obj->symbol_atoms[index];
+            const unsigned char *sym = obj->file + obj->symoff + index * MACHO_NLIST64_SIZE;
             if (!to) {
-                const unsigned char *sym = obj->file + obj->symoff + index * MACHO_NLIST64_SIZE;
                 const char *name = (const char *)(obj->file + obj->stroff + read_u32(sym));
-                to = macho_definition(defs, name)->atom;
+                MachoDefinition *def = macho_definition(defs, name);
+                to = def->atom;
+                sym = def->symbol;
             }
-            if (!to || to == from) continue;
+            if (!to || to == from) {
+                from->unique = 1;
+                continue;
+            }
+            if (to->section->section_class == MACHO_SECTION_CLASS_TEXT) {
+                if ((info >> 28) == MACHO_ARM64_RELOC_BRANCH26) to->called = 1;
+                else to->unique = 1;
+            }
             MachoEdge *edge = rt_arena_alloc(&link->atom_storage, sizeof(MachoEdge));
             if (!edge) {
                 set_link_error(error_out, error_size, "cannot allocate Mach-O relocation edges", obj->path);
                 return -1;
             }
             edge->target = to;
+            edge->symbol = sym;
+            edge->offset = (uint32_t)(offset - from->start);
+            edge->attributes = info >> 24;
             edge->next = from->edges;
             from->edges = edge;
         }
@@ -1351,21 +1395,48 @@ invalid:
     return -1;
 }
 
-static void macho_pack_atoms(MachoInputObject *obj, MachoAtom **pool) {
+static int macho_same_edges(const MachoEdge *a, const MachoEdge *b) {
+    /* Distinct symbols can share an indivisible atom but name different
+       offsets. Compare resolved definitions, not input symbol numbers. */
+    while (a && b) {
+        if (a->offset != b->offset || a->attributes != b->attributes || a->symbol != b->symbol) return 0;
+        a = a->next;
+        b = b->next;
+    }
+    return !a && !b;
+}
+
+static void macho_pack_atoms(MachoLinkImage *link, MachoInputObject *obj, MachoAtom **pool,
+                             const CompilerLinkerOptions *options) {
     obj->relocation_count = 0;
     for (size_t i = 0; i < obj->section_count; ++i) {
         MachoInputSection *sec = &obj->sections[i];
         uint64_t used = 0;
         for (size_t j = 0; j < sec->atom_count; ++j) {
             MachoAtom *atom = &sec->atoms[j];
-            if (!atom->live) continue;
             uint64_t end = j + 1 < sec->atom_count ? atom[1].start : sec->size;
             size_t length = (size_t)(end - atom->start);
-            if (pool && atom->literal && atom->definitions == 1 && length && !atom->literal[length-1]) {
+            if (!atom->live) {
+                if (sec == obj->text_section) link->discarded_text += length;
+                continue;
+            }
+            int code = options->icf_safe && atom->called && sec == obj->text_section &&
+                       macho_section_has_file_bytes(sec);
+            if (code) atom->literal = obj->file + sec->offset + atom->start;
+            if (pool && atom->literal && !atom->unique && atom->definitions == 1 && length &&
+                (code || (options->merge_constants && !atom->literal[length-1]))) {
                 unsigned slot = macho_hash_bytes(atom->literal, length);
                 for (MachoAtom *other = pool[slot]; other; other = other->next) {
-                    if (length == other->literal_size && !memcmp(atom->literal, other->literal, length)) {
+                    if (length == other->literal_size && sec->section_class == other->section->section_class &&
+                        (!code || (sec->align == other->section->align &&
+                         !((atom->start ^ other->start) & ((1ULL << sec->align) - 1)) &&
+                         macho_same_edges(atom->edges, other->edges))) &&
+                        !memcmp(atom->literal, other->literal, length)) {
                         atom->canonical = other;
+                        if (code) {
+                            ++link->folded_functions;
+                            link->folded_bytes += length;
+                        }
                         break;
                     }
                 }
@@ -1378,6 +1449,7 @@ static void macho_pack_atoms(MachoInputObject *obj, MachoAtom **pool) {
             uint64_t alignment = 1ULL << sec->align;
             while (atom->start & (alignment - 1)) alignment >>= 1;
             atom->placed = macho_align_up(used, alignment);
+            sec->padding += atom->placed - used;
             if (macho_section_has_file_bytes(sec)) {
                 unsigned char *base = obj->file + sec->offset;
                 if (atom->placed > used) memset(base + used, 0, (size_t)(atom->placed - used));
@@ -1391,7 +1463,7 @@ static void macho_pack_atoms(MachoInputObject *obj, MachoAtom **pool) {
             unsigned char *r = obj->file + sec->reloff + j * MACHO_RELOC_SIZE;
             uint32_t offset = read_u32(r);
             MachoAtom *atom = macho_atom_at(sec, offset);
-            if (!atom->live) continue;
+            if (!atom->live || atom->canonical) continue;
             unsigned char *dst = obj->file + sec->reloff + kept++ * MACHO_RELOC_SIZE;
             write_u32(dst, (uint32_t)(atom->placed + offset - atom->start));
             write_u32(dst + 4, read_u32(r + 4));
@@ -1408,10 +1480,10 @@ static void macho_pack_atoms(MachoInputObject *obj, MachoAtom **pool) {
         MachoAtom *atom = obj->symbol_atoms[i];
         if (!atom) continue;
         unsigned char *sym = obj->file + obj->symoff + i * MACHO_NLIST64_SIZE;
-        if (!atom->live || atom->canonical) {
+        if (!atom->live || (atom->canonical && !(sym[4] & MACHO_N_EXT))) {
             sym[4] = 0;
             sym[5] = 0;
-        } else write_u64(sym + 8, read_u64(sym + 8) - atom->start + atom->placed);
+        } else if (!atom->canonical) write_u64(sym + 8, read_u64(sym + 8) - atom->start + atom->placed);
     }
 }
 
@@ -1420,9 +1492,9 @@ static int macho_reduce_sections(MachoLinkImage *link, const CompilerLinkerOptio
     MachoDefinition *defs = rt_arena_alloc_array(&link->atom_storage, LINKER_SYMBOL_BUCKETS, sizeof(MachoDefinition));
     MachoAtom **pool = 0;
     MachoAtom *work = 0;
-    if (options->merge_constants)
+    if (options->merge_constants || options->icf_safe)
         pool = rt_arena_alloc_array(&link->atom_storage, LINKER_SYMBOL_BUCKETS, sizeof(MachoAtom *));
-    if (!defs || (options->merge_constants && !pool)) {
+    if (!defs || ((options->merge_constants || options->icf_safe) && !pool)) {
         set_link_error(error_out, error_size, "cannot allocate Mach-O subsection indexes", "");
         return -1;
     }
@@ -1437,7 +1509,7 @@ static int macho_reduce_sections(MachoLinkImage *link, const CompilerLinkerOptio
         work = atom->next;
         for (MachoEdge *edge = atom->edges; edge; edge = edge->next) macho_mark(&work, edge->target);
     }
-    for (size_t i = 0; i < link->object_count; ++i) macho_pack_atoms(&link->objects[i], pool);
+    for (size_t i = 0; i < link->object_count; ++i) macho_pack_atoms(link, &link->objects[i], pool, options);
     return 0;
 }
 
@@ -1477,6 +1549,8 @@ static int macho_write_stats(const MachoLinkImage *link,
                              int compact) {
     if (rt_write_cstr(1, "Mach-O linker stats\nobjects: ") != 0) return -1;
     if (rt_write_uint(1, (unsigned long long)link->object_count) != 0) return -1;
+    if (rt_write_cstr(1, "\nfolded functions/bytes: ") || rt_write_uint(1, link->folded_functions) ||
+        rt_write_char(1, '/') || rt_write_uint(1, link->folded_bytes)) return -1;
     if (rt_write_cstr(1, "\nsections: ") != 0) return -1;
     if (rt_write_uint(1, macho_count_input_sections(link)) != 0) return -1;
     if (rt_write_cstr(1, "\ntext/const/cstring/data/bss payload: ") != 0) return -1;
@@ -1514,7 +1588,8 @@ static uint64_t macho_symbol_approx_size(const MachoInputObject *object, uint32_
         unsigned char type;
         unsigned char sect;
         uint64_t candidate_value;
-        if (i == symbol_index) {
+        if (i == symbol_index || (object->symbol_atoms && object->symbol_atoms[i] &&
+                                  object->symbol_atoms[i]->canonical)) {
             continue;
         }
         candidate = object->file + object->symoff + (uint64_t)i * MACHO_NLIST64_SIZE;
@@ -1557,6 +1632,9 @@ static int macho_write_map(const char *path,
                            size_t error_size) {
     int fd = platform_open_write(path, 0644U);
     size_t object_index;
+    uint64_t relocations = 0;
+    for (object_index = 0; object_index < link->object_count; ++object_index)
+        relocations += link->objects[object_index].relocation_count;
 
     if (fd < 0) {
         set_link_error(error_out, error_size, "failed to open Mach-O map file", path);
@@ -1567,6 +1645,10 @@ static int macho_write_map(const char *path,
         macho_write_hex64(fd, MACHO_BASE_ADDRESS + link->entryoff) != 0 ||
         rt_write_cstr(fd, "\npolicy: ") != 0 || rt_write_cstr(fd, compact ? "compact" : "page-aligned") != 0 ||
         rt_write_cstr(fd, gc_sections ? " gc-sections\n" : " object-gc\n") != 0 ||
+        rt_write_cstr(fd, "folded functions/bytes: ") || rt_write_uint(fd, link->folded_functions) ||
+        rt_write_char(fd, '/') || rt_write_uint(fd, link->folded_bytes) || rt_write_char(fd, '\n') ||
+        rt_write_cstr(fd, "discarded text: ") || rt_write_uint(fd, link->discarded_text) || rt_write_char(fd, '\n') ||
+        rt_write_cstr(fd, "relocations: ") || rt_write_uint(fd, relocations) || rt_write_char(fd, '\n') ||
         rt_write_cstr(fd, "text/const/cstring/data/bss/file: ") != 0 || rt_write_uint(fd, link->text.size) != 0 ||
         rt_write_cstr(fd, "/") != 0 || rt_write_uint(fd, link->constant.size) != 0 ||
         rt_write_cstr(fd, "/") != 0 || rt_write_uint(fd, link->cstring.size) != 0 ||
@@ -1605,6 +1687,13 @@ static int macho_write_map(const char *path,
                 set_link_error(error_out, error_size, "failed to write Mach-O map file", path);
                 return -1;
             }
+            if (section->padding && section->section_class != MACHO_SECTION_CLASS_BSS &&
+                (rt_write_cstr(fd, "input-padding ") || rt_write_uint(fd, section->padding) ||
+                 rt_write_char(fd, ' ') || rt_write_line(fd, object->path))) {
+                (void)platform_close(fd);
+                set_link_error(error_out, error_size, "failed to write Mach-O map file", path);
+                return -1;
+            }
         }
     }
     if (rt_write_cstr(fd, "\nSymbols:\n") != 0) {
@@ -1625,6 +1714,8 @@ static int macho_write_map(const char *path,
             uint64_t runtime_value;
             uint64_t approx_size;
             const char *name;
+            if (object->symbol_atoms && object->symbol_atoms[symbol_index] &&
+                object->symbol_atoms[symbol_index]->canonical) continue;
             if (strx >= object->strsize || (type & MACHO_N_STAB) != 0U || (type & MACHO_N_TYPE_MASK) != MACHO_N_SECT || section == 0 || section->section_class == MACHO_SECTION_CLASS_NONE || value < section->addr || value >= section->addr + section->size) {
                 continue;
             }
@@ -2302,7 +2393,7 @@ int compiler_link_macho64_aarch64_static_options(const char *const *object_paths
     }
     rt_arena_init(&link.atom_storage, 16384);
     result = 0;
-    if (options && (options->gc_sections || options->merge_constants))
+    if (options && (options->gc_sections || options->merge_constants || options->icf_safe))
         result = macho_reduce_sections(&link, options, error_out, error_size);
     if (!result) result = macho_write_executable(&link, entry_symbol, output_path, options, error_out, error_size);
     rt_arena_destroy(&link.atom_storage);

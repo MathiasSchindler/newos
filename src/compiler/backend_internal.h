@@ -38,6 +38,7 @@ typedef struct {
     int needs_callret;
     int callret_bytes;
     int has_call;
+    int return_count;
     int arm_scalar_leaf;
     int has_loop;
     int arm_reg_count;
@@ -138,7 +139,7 @@ typedef struct {
     int gpr_param_count;
     int xmm_param_count;
     int stack_arg_bytes;
-    int saw_return_in_function;
+    int shared_epilogue;
     int frameless_function;
     int arm_scalar_leaf;
     int stack_size;

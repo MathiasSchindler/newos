@@ -455,6 +455,10 @@ endif
 endif
 
 ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+.PHONY: benchmark-compiler-size
+benchmark-compiler-size: SELFHOST_SIZE_REPORT := --size-report
+benchmark-compiler-size: selfhost
+
 MACOS_BOOTSTRAP_ADAPTERS := freestanding newlinker_runtime iokit
 MACOS_SELFHOST_GROUPS := HASH GIT TLS AWK ARCHIVE IMAGE PGP PGPQUERY PDF XML SSH SSHD HTTPD SHELL MAIL MAKE SERVICE USB
 $(SELFHOST_BUILD_DIR)/bootstrap/%.o: src/platform/macos/%.c $(wildcard src/platform/macos/*.h src/arch/aarch64/macos/*.h) $(SHARED_DEPS)
@@ -463,6 +467,7 @@ $(SELFHOST_BUILD_DIR)/bootstrap/%.o: src/platform/macos/%.c $(wildcard src/platf
 
 selfhost: $(MACOS_BUILD_DIR)/ncc $(addprefix $(SELFHOST_BUILD_DIR)/bootstrap/,$(addsuffix .o,$(MACOS_BOOTSTRAP_ADAPTERS)))
 	@python3 scripts/selfhost-macos.py "$<" "$(SELFHOST_BUILD_DIR)" \
+		$(SELFHOST_SIZE_REPORT) \
 		--adapters $(filter %.o,$^) \
 		--compiler "$(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) src/shared/compression/lzss.c" \
 		--runtime "$(MACOS_PLATFORM_SOURCES)" --tools "$(MACOS_FREESTANDING_TOOLS)" \

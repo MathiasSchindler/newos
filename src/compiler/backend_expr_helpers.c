@@ -695,8 +695,7 @@ int emit_scale_top_of_stack(BackendState *state, int scale) {
                    arm_regs(state, A64_MUL, 1, 9, 9, 10, 0)) {
             return -1;
         }
-        if (arm_immediate(state, A64_SUB, 1, ARM_SP, ARM_SP, 16) ||
-            arm_memory(state, 1, 8, 9, ARM_SP, ARM_NO_REG, 0)) {
+        if (arm_stack_transfer(state, 1, 9)) {
             return -1;
         }
         return 0;

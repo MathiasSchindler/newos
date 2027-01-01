@@ -452,6 +452,23 @@ EOF
 "$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/bulk.s" -o "$WORK_DIR/bulk_asm.o"
 assert_files_equal "$WORK_DIR/bulk.o" "$WORK_DIR/bulk_asm.o" "bulk transfer assembler and direct encodings disagree"
 
+cat > "$WORK_DIR/compact_frame.c" <<'EOF'
+extern long next(long);
+long choose(long n) {
+    volatile long v = n;
+    if (v) return next(v);
+    return -1;
+}
+unsigned long high(void) { return 0x123400000000UL; }
+EOF
+"$TEST_BIN_DIR/ncc" --target macos-aarch64 -S "$WORK_DIR/compact_frame.c" -o "$WORK_DIR/compact_frame.s"
+assert_file_contains "$WORK_DIR/compact_frame.s" 'ldur x[0-9]*, \[x29, #-' "frame load did not use an unscaled offset"
+assert_file_contains "$WORK_DIR/compact_frame.s" 'movz x0, #4660, lsl #32' "high immediate needs only one instruction"
+assert_file_contains "$WORK_DIR/compact_frame.s" 'b Lchoose_\.epilogue' "framed returns did not share an epilogue"
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/compact_frame.s" -o "$WORK_DIR/compact_frame_asm.o"
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/compact_frame.c" -o "$WORK_DIR/compact_frame.o"
+assert_files_equal "$WORK_DIR/compact_frame.o" "$WORK_DIR/compact_frame_asm.o" "compact sequence and integrated assembly disagree"
+
 cat > "$WORK_DIR/call_index_expr.c" <<'EOF'
 const char *pick(void) {
     return "ok";

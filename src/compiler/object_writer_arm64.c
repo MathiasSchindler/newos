@@ -269,12 +269,7 @@ static int memory_op(ArmObject *obj, const char *op, unsigned int rt, unsigned i
     else if (eq(op, "ldrsb")) access = -1;
     else if (eq(op, "ldrh") || eq(op, "strh")) access = 2;
     else if (eq(op, "ldrsh")) access = -2;
-    else if (eq(op, "stur") || eq(op, "ldur")) {
-        uint64_t imm;
-        if (number(offset, &imm) || imm + 256 > 511) return -1;
-        unsigned opcode = (wide ? 0xf8000000U : 0xb8000000U) | (op[0] == 'l' ? 1U << 22 : 0);
-        return word(obj->a, opcode | ((unsigned int)imm & 511) << 12 | rn << 5 | rt);
-    } else return -1;
+    else return -1;
     unsigned opcode = arm_memory_opcode(op[0] == 's', access);
     unsigned scale = opcode >> 30;
     uint64_t imm = 0;
@@ -420,11 +415,11 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
             unsigned code = arm_encode_immediate(A64_CMP, wide, d, 0, imm);
             return code ? word(a, code) : -1;
         }
-        if (!eq(op, "mov") && !eq(op, "movz") && !eq(op, "movk")) return -1;
+        if (!eq(op, "mov") && !eq(op, "movz") && !eq(op, "movk") && !eq(op, "movn")) return -1;
         uint64_t shift = 0;
         if (count > 3 && (!eq(v[3], "lsl") || number(v[4], &shift))) return -1;
         if (imm > 65535 || shift % 16 || shift >= (wide ? 64U : 32U)) return -1;
-        return word(a, sf | (eq(op, "movk") ? 0x72800000U : 0x52800000U) |
+        return word(a, sf | (eq(op, "movk") ? 0x72800000U : eq(op, "movn") ? 0x12800000U : 0x52800000U) |
                        (unsigned int)(shift / 16) << 21 | (unsigned int)imm << 5 | d);
     }
     if (rn < 0) return -1;
@@ -468,6 +463,17 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         unsigned int code = size << 30 | (exclusive ? 0x0800fc00U : 0x0880fc00U);
         if (exclusive && store) return rm < 0 ? -1 : word(a, code | d << 16 | (unsigned int)rm << 5 | n);
         return word(a, code | (store ? 0x1f0000U : 0x5f0000U) | dn);
+    }
+    if (!rt_strncmp(op, "ldur", 4) || !rt_strncmp(op, "stur", 4) ||
+        ((pre || post) && (eq(op, "str") || eq(op, "ldr")))) {
+        int access = eq(op, "ldursw") ? -4 : eq(op, "ldursh") ? -2 : eq(op, "ldursb") ? -1 :
+                     eq(op, "ldurh") || eq(op, "sturh") ? 2 : eq(op, "ldurb") || eq(op, "sturb") ? 1 :
+                     eq(op, "ldur") || eq(op, "stur") || eq(op, "str") || eq(op, "ldr") ? (wide ? 8 : 4) : 0;
+        if (!access || count != 4 || number(v[3], &imm) || imm + 256 > 511 ||
+            (access < 0 && !wide) || (access > 0 && access < 4 && wide) ||
+            ((pre || post) && (op[2] == 'u' || (d == n && n != ARM_SP)))) return -1;
+        ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
+        return word(a, arm_encode_unscaled(op[0] == 's', access, d, n, (int)imm, mode));
     }
     if ((op[0] == 'l' && op[1] == 'd') || (op[0] == 's' && op[1] == 't'))
         return memory_op(obj, op, d, n, wide, v[3], v[4], v[5]);

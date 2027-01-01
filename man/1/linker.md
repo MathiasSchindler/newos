@@ -86,7 +86,9 @@ aliases.
   `-ffunction-sections -fdata-sections`. On Mach-O arm64, the native linker
   follows symbol relocations from the entry point and no-dead-strip roots,
   including function pointers and data initializers. It keeps unsplit inputs,
-  alternate-entry objects and inputs with section-relative relocations intact.
+  alternate-entry objects and inputs with unsupported section-relative
+  references intact. A paired ARM64 page addend into a local data section
+  keeps that section together, not the entire object.
   This option also asks the Clang/ld64 LTO prelink step to use `-dead_strip`. The macOS
   project runtime depends on narrow `used` annotations for the Darwin/libc-shaped
   wrappers ld64 must materialize; broad annotations defeat this dead-strip pass
@@ -108,12 +110,16 @@ aliases.
 - `--icf=safe`, `--icf` - fold identical live read-only sections that have no
   relocation records, and exact-size sections whose relocation records refer to
   equivalent targets. Conservative suffix folding is still limited to
-  relocation-free read-only data.
-- `--icf=all` - additionally use iterative equivalence-class refinement for
+  relocation-free read-only data. On Mach-O arm64, fold only live functions
+  referenced by direct branches, with matching bytes, alignment, relocation
+  sites, kinds and resolved symbol definitions. The entry, address-taken
+  functions, retained symbols and ambiguous subsections remain distinct.
+  The `ncc` native macOS driver enables this policy by default.
+- `--icf=all` - on ELF, additionally use iterative equivalence-class refinement for
   executable sections. Relocation targets are compared by their current class,
   allowing structurally identical mutually recursive local function groups to
   fold. This mode may make distinct function addresses equal and is therefore
-  explicit rather than part of `--icf=safe`.
+  explicit rather than part of `--icf=safe`. Mach-O keeps the safe policy.
 - `--call-graph-order` - order live executable sections from the entry section
   through relocation edges before applying the deterministic alignment/size
   fallback. Edges to folded functions follow their canonical ICF master. This
@@ -285,7 +291,8 @@ file sizes can move in coarse 16 KiB-ish steps after page, segment, and
 signature layout effects are applied.
 
 The Mach-O backend also honors `--map FILE`. Its map records final sections,
-input sections, and symbol-size attribution seen during linking; the final
+input sections, inserted padding, discarded text, folded function counts and
+bytes, remaining relocation records, and approximate symbol sizes. The final
 executables still omit `LC_SYMTAB`. For Makefile builds, create a directory and
 pass `MACOS_NEWLINKER_MAP_DIR=DIR` to write `DIR/TOOL.map` files. Pass
 `--maps DIR` to `scripts/report-macos-freestanding-size.sh`, and the report appends top

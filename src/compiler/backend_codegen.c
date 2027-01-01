@@ -415,10 +415,12 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 /* x12-x15 are also aggregate-copy scratch. Only scalar leaves
                    without any possible direct or indirect call may retain them. */
                 fn->arm_scalar_leaf = !fn->returns_object;
+                fn->return_count = 0;
                 rt_memset(&ranges, 0, sizeof(ranges));
                 ranges.first_label = ir->count;
                 for (size_t j = i + 1; j < ir->count && !starts_with(ir->lines[j], "endfunc "); ++j) {
                     const char *body = ir->lines[j];
+                    if (ir->instructions[j].op == IR_RETURN) ++fn->return_count;
                     if (starts_with(body, "label ") && ranges.first_label == ir->count) ranges.first_label = j;
                     if (starts_with(body, "jump ") || starts_with(body, "brfalse ")) ranges.last_branch = j;
                     if (starts_with(body, "eval ") && is_void_discard_identifier_expr(body + 5)) continue;
@@ -597,13 +599,23 @@ static int cached_register_save_offset(int index) {
     return (index + 1) * 8;
 }
 
+static int arm_save_only_frame(const BackendState *state) {
+    return state->reserved_stack_size == ((state->saved_register_count * 8 + 15) & ~15);
+}
+
 static int emit_cached_register_save_restore(BackendState *state, int restore) {
     int index;
 
     if (backend_is_aarch64(state)) {
-        for (index = 0; index < state->saved_register_count; index += 2) {
+        int count = (state->saved_register_count + 1) & ~1;
+        int folded = count && arm_save_only_frame(state);
+        if (folded && !restore && arm_pair(state, 1, 17 + count, 18 + count, ARM_SP,
+                                          -state->reserved_stack_size, A64_PRE_INDEX)) return -1;
+        for (index = 0; index < count - (folded ? 2 : 0); index += 2) {
             if (arm_pair(state, !restore, 19 + index, 20 + index, 29, -(index + 2) * 8, A64_OFFSET)) return -1;
         }
+        if (folded && restore) return arm_pair(state, 0, 17 + count, 18 + count, ARM_SP,
+                                               state->reserved_stack_size, A64_POST_INDEX);
         return 0;
     }
     for (index = 0; index < state->saved_register_count; ++index) {
@@ -653,7 +665,7 @@ static int begin_function(BackendState *state, const char *name) {
     state->gpr_param_count = returns_object && !backend_is_aarch64(state) ? 1 : 0;
     state->xmm_param_count = 0;
     state->stack_arg_bytes = 0;
-    state->saw_return_in_function = 0;
+    state->shared_epilogue = 0;
     state->frameless_function = 0;
     state->stack_size = 0;
     state->arm_scalar_leaf = backend_is_aarch64(state) && function_info && function_info->arm_scalar_leaf;
@@ -717,7 +729,7 @@ static int begin_function(BackendState *state, const char *name) {
             backend_set_error(state->backend, "failed to emit AArch64 function prologue");
             return -1;
         }
-        if (state->reserved_stack_size > 0) {
+        if (!arm_save_only_frame(state)) {
             if (state->reserved_stack_size <= 4095) {
                 if (arm_immediate(state, A64_SUB, 1, ARM_SP, ARM_SP, state->reserved_stack_size)) return -1;
             } else {
@@ -803,7 +815,7 @@ static int end_function(BackendState *state) {
     state->param_count = 0;
     state->gpr_param_count = 0;
     state->xmm_param_count = 0;
-    state->saw_return_in_function = 0;
+    state->shared_epilogue = 0;
     state->frameless_function = 0;
     state->stack_size = 0;
     state->reserved_stack_size = 0;
@@ -839,10 +851,20 @@ static void exit_local_scope(BackendState *state) {
     backend_invalidate_block_cache(state);
 }
 
+static int emit_label(BackendState *state, const char *name);
+
 static int emit_function_return(BackendState *state) {
     if (backend_is_aarch64(state)) {
+        if (!state->frameless_function) {
+            if (state->shared_epilogue) return arm_branch(state, A64_ALWAYS, ".epilogue");
+            const BackendFunctionName *fn = lookup_function_info(state, state->current_function);
+            if (fn && fn->return_count > 1) {
+                if (emit_label(state, ".epilogue")) return -1;
+                state->shared_epilogue = 1;
+            }
+        }
         if (!state->frameless_function && (emit_cached_register_save_restore(state, 1) ||
-            arm_regs(state, A64_MOV, 1, ARM_SP, 29, 0, 0) ||
+            (!arm_save_only_frame(state) && arm_regs(state, A64_MOV, 1, ARM_SP, 29, 0, 0)) ||
             arm_pair(state, 0, 29, 30, ARM_SP, 16, A64_POST_INDEX))) return -1;
         return arm_fixed(state, 0xd65f03c0U, "ret");
     }
@@ -1110,8 +1132,7 @@ static int emit_decl_instruction(BackendState *state, const IrInstruction *op) {
             if (stack_offset) {
                 if (arm_memory(state, 0, stack_width, 11, 29, ARM_NO_REG, stack_offset)) return -1;
             } else if (arm_float(state, A64_FROM_DOUBLE, 11, state->xmm_param_count, 0)) return -1;
-            if (emit_local_address(state, state->locals[find_local(state, name)].offset, "x10") ||
-                arm_memory(state, 1, 8, 11, 10, ARM_NO_REG, 0)) return -1;
+            if (arm_frame_store(state, 11, state->locals[find_local(state, name)].offset)) return -1;
             if (double_param) ++state->xmm_param_count;
             else ++state->gpr_param_count;
             ++state->param_count;
@@ -1190,12 +1211,11 @@ static int emit_decl_instruction(BackendState *state, const IrInstruction *op) {
             }
             local_index = find_local(state, name);
             if (backend_is_aarch64(state)) {
-                if (index < max_register_params) {
-                    if (index && arm_regs(state, A64_MOV, 1, 0, index, 0, 0)) return -1;
-                } else if (arm_memory(state, 0, 8, 0, 29, ARM_NO_REG, stack_offset)) return -1;
+                if (index >= max_register_params &&
+                    arm_memory(state, 0, 8, 0, 29, ARM_NO_REG, stack_offset)) return -1;
                 ++state->param_count;
                 ++state->gpr_param_count;
-                return arm_frame_store(state, 0, state->locals[local_index].offset);
+                return arm_frame_store(state, index < max_register_params ? index : 0, state->locals[local_index].offset);
             }
             rt_unsigned_to_string((unsigned long long)state->locals[local_index].offset, offset_text, sizeof(offset_text));
             {
@@ -1650,7 +1670,6 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 if (handled < 0 || (!handled && emit_converted_expression(&state, expr, type))) return -1;
                 normalized = handled == 2;
             }
-            state.saw_return_in_function = 1;
             backend_invalidate_block_cache(&state);
             if (!normalized && !function_returns_object(&state, state.current_function) &&
                 emit_normalize_integer_return(&state) != 0) {

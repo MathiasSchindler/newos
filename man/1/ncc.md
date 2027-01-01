@@ -104,6 +104,12 @@ an individual pass and compare `--dump-ir` or the executable's result.
   native macOS links. Keep reachable subsections and pool identical
   private literals and initializer templates. Disable independently with
   `-Wl,--no-gc-sections` and `-Wl,--no-merge-constants`
+- `-Wl,--icf=safe` — enabled by default for native macOS links. Fold
+  identical call-only functions with matching relocation targets. Use
+  `-Wl,--icf=none` to disable folding for comparison
+- `-Wl,--map=FILE` — request a native linker map as a separate `-Wl`
+  argument. The Mach-O map includes per-object contributions, relocation
+  count, discarded code and folding savings
 - `-nostdlib -static -Wl,--static-pie` — request a relocation-free static PIE
   from the native Linux ELF linker; supply a suitable `_start` object
 - `-flto`, `--lto` — during executable linking, compile multiple C inputs as a

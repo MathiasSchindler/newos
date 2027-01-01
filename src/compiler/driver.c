@@ -307,12 +307,17 @@ static void configure_native_linker_options(const CompilerOptions *options,
     if (options->target == COMPILER_TARGET_MACOS_AARCH64) {
         link_options->gc_sections = 1;
         link_options->merge_constants = 1;
+        link_options->icf_safe = 1;
     }
     link_options->target = options->target == COMPILER_TARGET_LINUX_AARCH64 ? COMPILER_LINKER_TARGET_ELF64_AARCH64 :
                            options->target == COMPILER_TARGET_MACOS_AARCH64 ? COMPILER_LINKER_TARGET_MACHO64_AARCH64 :
                            COMPILER_LINKER_TARGET_ELF64_X86_64;
 
     for (i = 0; i < options->extra_link_arg_count; ++i) {
+        if (starts_with(options->extra_link_args[i], "-Wl,--map=")) {
+            link_options->map_path = options->extra_link_args[i] + 10;
+            continue;
+        }
         apply_native_wl_arg(link_options, entry_buffer, entry_buffer_size, lto_cc_buffer, lto_cc_buffer_size,
                     symbol_order_buffer, symbol_order_buffer_size,
                     call_graph_profile_buffer, call_graph_profile_buffer_size, options->extra_link_args[i]);
@@ -1335,6 +1340,10 @@ static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *
                                     native_lto_cc, sizeof(native_lto_cc),
                                     native_symbol_order, sizeof(native_symbol_order),
                                     native_call_graph_profile, sizeof(native_call_graph_profile));
+    if (link_options.map_path && (!*link_options.map_path || text_equals(link_options.map_path, output_path))) {
+        tool_write_error(options->program_name, "invalid linker map output: ", link_options.map_path);
+        return 1;
+    }
     if (options->strict_integrated && link_options.lto_cc) {
         tool_write_error(options->program_name, "--strict-integrated forbids external LTO prelinking", "");
         return 1;

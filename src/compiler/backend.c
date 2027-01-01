@@ -342,8 +342,7 @@ int write_label_name(const BackendState *state, char *buffer, size_t buffer_size
 int emit_pop_to_register(BackendState *state, const char *reg) {
     char line[64];
     if (backend_is_aarch64(state)) {
-        if (arm_memory(state, 0, 8, arm_register(reg), ARM_SP, ARM_NO_REG, 0)) return -1;
-        return arm_immediate(state, A64_ADD, 1, ARM_SP, ARM_SP, 16);
+        return arm_stack_transfer(state, 0, arm_register(reg));
     }
     rt_copy_string(line, sizeof(line), "popq ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
@@ -996,6 +995,8 @@ int emit_load_name_into_register(BackendState *state, const char *name, const ch
                     return cached_load < 0 ? -1 : 0;
                 }
             }
+            if (backend_is_aarch64(state))
+                return arm_frame_access(state, 0, access_size, arm_register(dst_reg), state->locals[local_index].offset);
             return emit_local_address(state, state->locals[local_index].offset, address_reg) == 0 &&
                    emit_load_from_address_into_register(state, address_reg, dst_reg, access_size) == 0 ? 0 : -1;
         }
@@ -1121,8 +1122,10 @@ int emit_load_name(BackendState *state, const char *name) {
                     return cached_load < 0 ? -1 : 0;
                 }
             }
-            return emit_local_address(state, state->locals[local_index].offset, backend_is_aarch64(state) ? "x9" : "%rax") == 0 &&
-                   emit_load_from_address_register(state, backend_is_aarch64(state) ? "x9" : "%rax", access_size) == 0 ? 0 : -1;
+            if (backend_is_aarch64(state))
+                return arm_frame_access(state, 0, access_size, 0, state->locals[local_index].offset);
+            return emit_local_address(state, state->locals[local_index].offset, "%rax") == 0 &&
+                   emit_load_from_address_register(state, "%rax", access_size) == 0 ? 0 : -1;
         }
     }
 
@@ -1242,8 +1245,10 @@ int emit_store_name(BackendState *state, const char *name) {
             rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rip)");
             return emit_instruction(state, line);
         }
-        if (emit_local_address(state, state->locals[local_index].offset, backend_is_aarch64(state) ? "x9" : "%rcx") != 0 ||
-            emit_store_to_address_register(state, backend_is_aarch64(state) ? "x9" : "%rcx", access_size) != 0) {
+        if (backend_is_aarch64(state))
+            return arm_frame_access(state, 1, access_size, 0, state->locals[local_index].offset);
+        if (emit_local_address(state, state->locals[local_index].offset, "%rcx") != 0 ||
+            emit_store_to_address_register(state, "%rcx", access_size) != 0) {
             return -1;
         }
         return backend_seed_block_cache_from_register(state, local_index, "%rax") < 0 ? -1 : 0;
@@ -1564,8 +1569,7 @@ int emit_load_immediate(BackendState *state, long long value) {
 
 int emit_push_value(BackendState *state) {
     if (backend_is_aarch64(state)) {
-        if (arm_immediate(state, A64_SUB, 1, ARM_SP, ARM_SP, 16)) return -1;
-        return arm_memory(state, 1, 8, 0, ARM_SP, ARM_NO_REG, 0);
+        return arm_stack_transfer(state, 1, 0);
     }
     return emit_instruction(state, "pushq %rax");
 }
