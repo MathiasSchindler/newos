@@ -7,7 +7,8 @@ ncc - self-hosting C compiler for the project toolchain
 ## SYNOPSIS
 
 ```
-ncc [OPTIONS] FILE
+ncc [OPTIONS] FILE...
+ncc [OPTIONS] [-c|-S|-fsyntax-only] --compile-manifest FILE
 ```
 
 ## DESCRIPTION
@@ -71,6 +72,15 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output
 - `-S`, `--emit-asm` — compile to assembly output
 - `-c` — compile to object file without linking
+- `--compile-manifest FILE` — compile a stream of translation units; `-`
+  reads the manifest from standard input. Object mode is the default.
+  For `-c` and `-S`, give an input path and output path per line, separated
+  by a tab or spaces. With `-fsyntax-only`, give just an input path per line.
+  Blank lines and lines beginning with `#` are ignored. Do not combine a
+  manifest with positional inputs, `-o`, preprocessing or dump modes.
+  Processing stops at the first error; earlier outputs are retained.
+- `--time`, `-ftime-report` — report preprocessing, parsing, optimization,
+  output and total compiler time in microseconds on stderr for each C input
 - `-o FILE` — write output to FILE
 - `-I DIR` — add an include search directory
 - `-DNAME[=VALUE]` — define a preprocessor macro

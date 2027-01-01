@@ -1,4 +1,5 @@
 #include "backend_internal.h"
+#include "backend_arm64.h"
 
 void backend_set_error(CompilerBackend *backend, const char *message) {
     rt_copy_string(backend->error_message, sizeof(backend->error_message), message != 0 ? message : "backend error");
@@ -335,11 +336,8 @@ int write_label_name(const BackendState *state, char *buffer, size_t buffer_size
 int emit_pop_to_register(BackendState *state, const char *reg) {
     char line[64];
     if (backend_is_aarch64(state)) {
-        rt_copy_string(line, sizeof(line), "ldr ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", [sp]");
-        return emit_instruction(state, line) == 0 &&
-               emit_instruction(state, "add sp, sp, #16") == 0 ? 0 : -1;
+        if (arm_memory(state, 0, 8, arm_register(reg), ARM_SP, ARM_NO_REG, 0)) return -1;
+        return arm_immediate(state, A64_ADD, 1, ARM_SP, ARM_SP, 16);
     }
     rt_copy_string(line, sizeof(line), "popq ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
@@ -350,25 +348,15 @@ int emit_local_address(BackendState *state, int offset, const char *reg) {
     char line[128];
     char offset_text[32];
 
-    rt_unsigned_to_string((unsigned long long)offset, offset_text, sizeof(offset_text));
     if (backend_is_aarch64(state)) {
-        if (offset <= 4095) {
-            rt_copy_string(line, sizeof(line), "sub ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", x29, #");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
-            return emit_instruction(state, line);
-        }
-        if (emit_load_immediate_register(state, names_equal(reg, "x9") ? "x10" : "x9", offset) != 0) {
-            return -1;
-        }
-        rt_copy_string(line, sizeof(line), "sub ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", x29, ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), names_equal(reg, "x9") ? "x10" : "x9");
-        return emit_instruction(state, line);
+        int d = arm_register(reg);
+        if (offset <= 4095) return arm_immediate(state, A64_SUB, 1, d, 29, offset);
+        int scratch = d == 9 ? 10 : 9;
+        if (arm_constant(state, scratch, offset)) return -1;
+        return arm_regs(state, A64_SUB, 1, d, 29, scratch, 0);
     }
 
+    rt_unsigned_to_string((unsigned long long)offset, offset_text, sizeof(offset_text));
     rt_copy_string(line, sizeof(line), "leaq -");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rbp), ");
@@ -381,46 +369,13 @@ int emit_aarch64_offset_address(BackendState *state,
                                        const char *base_reg,
                                        int offset,
                                        const char *scratch_reg) {
-    char line[128];
-    char offset_text[32];
-
-    if (!backend_is_aarch64(state)) {
-        return 0;
-    }
-    if (offset == 0) {
-        if (names_equal(dst_reg, base_reg)) {
-            return 0;
-        }
-        rt_copy_string(line, sizeof(line), "mov ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), base_reg);
-        return emit_instruction(state, line);
-    }
-
-    rt_unsigned_to_string((unsigned long long)offset, offset_text, sizeof(offset_text));
-    if (offset <= 4095) {
-        rt_copy_string(line, sizeof(line), "add ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), base_reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", #");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), offset_text);
-        return emit_instruction(state, line);
-    }
-
-    if (emit_load_immediate_register(state, scratch_reg != 0 ? scratch_reg : "x13", offset) != 0) {
-        return -1;
-    }
-    rt_copy_string(line, sizeof(line), "add ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), base_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-    rt_copy_string(line + rt_strlen(line),
-                   sizeof(line) - rt_strlen(line),
-                   scratch_reg != 0 ? scratch_reg : "x13");
-    return emit_instruction(state, line);
+    if (!backend_is_aarch64(state)) return 0;
+    int d = arm_register(dst_reg), base = arm_register(base_reg);
+    if (!offset) return d == base ? 0 : arm_regs(state, A64_MOV, 1, d, base, 0, 0);
+    if (offset <= 4095) return arm_immediate(state, A64_ADD, 1, d, base, offset);
+    int scratch = scratch_reg ? arm_register(scratch_reg) : 13;
+    if (arm_constant(state, scratch, offset)) return -1;
+    return arm_regs(state, A64_ADD, 1, d, base, scratch, 0);
 }
 
 static int object_copy_chunk_size(int remaining) {
@@ -431,35 +386,11 @@ static int object_copy_chunk_size(int remaining) {
 }
 
 static int emit_aarch64_load_copy_chunk(BackendState *state, int chunk_size) {
-    const char *load_op;
-
-    if (chunk_size == 8) {
-        load_op = "ldr x11, [x14]";
-    } else if (chunk_size == 4) {
-        load_op = "ldr w11, [x14]";
-    } else if (chunk_size == 2) {
-        load_op = "ldrh w11, [x14]";
-    } else {
-        load_op = "ldrb w11, [x14]";
-    }
-
-    return emit_instruction(state, load_op);
+    return arm_memory(state, 0, chunk_size, 11, 14, ARM_NO_REG, 0);
 }
 
 static int emit_aarch64_store_copy_chunk(BackendState *state, int chunk_size) {
-    const char *store_op;
-
-    if (chunk_size == 8) {
-        store_op = "str x11, [x14]";
-    } else if (chunk_size == 4) {
-        store_op = "str w11, [x14]";
-    } else if (chunk_size == 2) {
-        store_op = "strh w11, [x14]";
-    } else {
-        store_op = "strb w11, [x14]";
-    }
-
-    return emit_instruction(state, store_op);
+    return arm_memory(state, 1, chunk_size, 11, 14, ARM_NO_REG, 0);
 }
 
 static int emit_x86_copy_chunk(BackendState *state, const char *src_reg, const char *dst_reg, int offset, int chunk_size) {
@@ -604,40 +535,14 @@ int emit_load_from_address_into_register(BackendState *state, const char *addres
     int access_size = byte_value;
     int sign_extend = 0;
 
+    if (backend_is_aarch64(state))
+        return arm_memory(state, 0, byte_value, arm_register(dst_reg), arm_register(address_reg), ARM_NO_REG, 0);
+
     if (access_size == 0) {
         access_size = backend_stack_slot_size(state);
     } else if (access_size < 0) {
         sign_extend = 1;
         access_size = -access_size;
-    }
-
-    if (backend_is_aarch64(state)) {
-        if (access_size == 1 && sign_extend) {
-            rt_copy_string(line, sizeof(line), "ldrsb ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        } else if (access_size == 1) {
-            rt_copy_string(line, sizeof(line), "ldrb w");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg + 1);
-        } else if (access_size == 2 && sign_extend) {
-            rt_copy_string(line, sizeof(line), "ldrsh ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        } else if (access_size == 2) {
-            rt_copy_string(line, sizeof(line), "ldrh w");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg + 1);
-        } else if (access_size == 4 && sign_extend) {
-            rt_copy_string(line, sizeof(line), "ldrsw ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        } else if (access_size == 4) {
-            rt_copy_string(line, sizeof(line), "ldr w");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg + 1);
-        } else {
-            rt_copy_string(line, sizeof(line), "ldr x");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg + 1);
-        }
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", [");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), address_reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "]");
-        return emit_instruction(state, line);
     }
 
     if (access_size == 1 && sign_extend) {
@@ -672,9 +577,12 @@ static int field_immediate(BackendState *state, const char *prefix, unsigned int
 }
 
 static int extend_signed_field(BackendState *state, unsigned int width) {
-    int arm = backend_is_aarch64(state);
-    if (field_immediate(state, arm ? "lsl x0, x0, #" : "shlq $", 64 - width, arm ? "" : ", %rax")) return -1;
-    return field_immediate(state, arm ? "asr x0, x0, #" : "sarq $", 64 - width, arm ? "" : ", %rax");
+    if (backend_is_aarch64(state)) {
+        if (arm_immediate(state, A64_LSL, 1, 0, 0, 64 - width)) return -1;
+        return arm_immediate(state, A64_ASR, 1, 0, 0, 64 - width);
+    }
+    if (field_immediate(state, "shlq $", 64 - width, ", %rax")) return -1;
+    return field_immediate(state, "sarq $", 64 - width, ", %rax");
 }
 
 int emit_load_from_address_register(BackendState *state, const char *reg, int byte_value) {
@@ -683,10 +591,12 @@ int emit_load_from_address_register(BackendState *state, const char *reg, int by
         unsigned int offset = BACKEND_BIT_OFFSET(byte_value);
         unsigned int width = BACKEND_BIT_WIDTH(byte_value);
         if (emit_load_from_address_into_register(state, reg, arm ? "x0" : "%rax", 4)) return -1;
-        if (offset && field_immediate(state, arm ? "lsr w0, w0, #" : "shrl $", offset, arm ? "" : ", %eax")) return -1;
+        if (offset && (arm ? arm_immediate(state, A64_LSR, 0, 0, 0, offset) :
+                       field_immediate(state, "shrl $", offset, ", %eax"))) return -1;
         if (byte_value & BACKEND_BIT_SIGNED) return extend_signed_field(state, width);
         if (width == 32) return 0;
-        return field_immediate(state, arm ? "and w0, w0, #" : "andl $", (1U << width) - 1, arm ? "" : ", %eax");
+        if (arm) return arm_immediate(state, A64_AND, 0, 0, 0, (1U << width) - 1);
+        return field_immediate(state, "andl $", (1U << width) - 1, ", %eax");
     }
     return emit_load_from_address_into_register(state, reg, backend_is_aarch64(state) ? "x0" : "%rax", byte_value);
 }
@@ -694,15 +604,7 @@ int emit_load_from_address_register(BackendState *state, const char *reg, int by
 int emit_move_value_register(BackendState *state, const char *dst_reg) {
     char line[64];
 
-    if (backend_is_aarch64(state)) {
-        if (names_equal(dst_reg, "x0")) {
-            return 0;
-        }
-        rt_copy_string(line, sizeof(line), "mov ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", x0");
-        return emit_instruction(state, line);
-    }
+    if (backend_is_aarch64(state)) return arm_copy_scalar(state, dst_reg, "x0", 0);
 
     if (names_equal(dst_reg, "%rax")) {
         return 0;
@@ -840,26 +742,14 @@ int emit_store_to_address_register(BackendState *state, const char *reg, int byt
     char line[64];
     int access_size = byte_value;
 
+    if (backend_is_aarch64(state))
+        return arm_memory(state, 1, byte_value, 0, arm_register(reg), ARM_NO_REG, 0);
+
     if (access_size == 0) {
         access_size = backend_stack_slot_size(state);
     } else if (access_size < 0) {
         access_size = -access_size;
     }
-    if (backend_is_aarch64(state)) {
-        if (access_size == 1) {
-            rt_copy_string(line, sizeof(line), "strb w0, [");
-        } else if (access_size == 2) {
-            rt_copy_string(line, sizeof(line), "strh w0, [");
-        } else if (access_size == 4) {
-            rt_copy_string(line, sizeof(line), "str w0, [");
-        } else {
-            rt_copy_string(line, sizeof(line), "str x0, [");
-        }
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "]");
-        return emit_instruction(state, line);
-    }
-
     if (access_size == 1) {
         rt_copy_string(line, sizeof(line), "movb %al, (");
     } else if (access_size == 2) {
@@ -883,12 +773,13 @@ int emit_pop_address_and_store(BackendState *state, int byte_value) {
         if (backend_is_aarch64(state)) {
             if (emit_pop_to_register(state, "x1")) return -1;
             if (width == 32) {
-                if (emit_instruction(state, "uxtw x0, w0") || emit_instruction(state, "str w0, [x1]")) return -1;
-            } else if (field_immediate(state, "and w0, w0, #", mask, "") ||
-                emit_instruction(state, "ldr w2, [x1]") ||
-                field_immediate(state, "and w2, w2, #", ~(mask << offset), "") ||
-                field_immediate(state, "orr w2, w2, w0, lsl #", offset, "") ||
-                emit_instruction(state, "str w2, [x1]")) return -1;
+                if (arm_regs(state, A64_UXTW, 1, 0, 0, 0, 0) ||
+                    arm_memory(state, 1, 4, 0, 1, ARM_NO_REG, 0)) return -1;
+            } else if (arm_immediate(state, A64_AND, 0, 0, 0, mask) ||
+                arm_memory(state, 0, 4, 2, 1, ARM_NO_REG, 0) ||
+                arm_immediate(state, A64_AND, 0, 2, 2, ~(mask << offset)) ||
+                arm_regs(state, A64_ORR, 0, 2, 2, 0, offset) ||
+                arm_memory(state, 1, 4, 2, 1, ARM_NO_REG, 0)) return -1;
         } else if (emit_pop_to_register(state, "%rcx") ||
             field_immediate(state, "andl $", mask, ", %eax") ||
             emit_instruction(state, "movl %eax, %edx") ||
@@ -904,28 +795,6 @@ int emit_pop_address_and_store(BackendState *state, int byte_value) {
            emit_store_to_address_register(state, backend_is_aarch64(state) ? "x1" : "%rcx", byte_value) == 0 ? 0 : -1;
 }
 
-
-static int emit_darwin_global_address(BackendState *state, const char *symbol, const char *dst_reg, int indirect) {
-    char line[128];
-
-    rt_copy_string(line, sizeof(line), "adrp ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? "@GOTPAGE" : "@PAGE");
-    if (emit_instruction(state, line) != 0) {
-        return -1;
-    }
-
-    rt_copy_string(line, sizeof(line), indirect ? "ldr " : "add ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? ", [" : ", ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? "@GOTPAGEOFF]" : "@PAGEOFF");
-    return emit_instruction(state, line);
-}
 
 int emit_address_of_name(BackendState *state, const char *name) {
     char line[128];
@@ -991,19 +860,7 @@ int emit_address_of_name(BackendState *state, const char *name) {
                                      ? state->locals[local_index].symbol_name
                                      : state->locals[local_index].name;
             format_symbol_name(state, symbol, formatted_symbol, sizeof(formatted_symbol));
-            if (backend_is_aarch64(state)) {
-                if (backend_is_darwin(state)) {
-                    return emit_darwin_global_address(state, formatted_symbol, "x0", 0);
-                }
-                rt_copy_string(line, sizeof(line), "adrp x0, ");
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), formatted_symbol);
-                if (emit_instruction(state, line) != 0) {
-                    return -1;
-                }
-                rt_copy_string(line, sizeof(line), "add x0, x0, :lo12:");
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), formatted_symbol);
-                return emit_instruction(state, line);
-            }
+            if (backend_is_aarch64(state)) return arm_global_address(state, 0, formatted_symbol, 0);
             rt_copy_string(line, sizeof(line), "leaq ");
             rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), formatted_symbol);
             rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rip), %rax");
@@ -1017,56 +874,12 @@ int emit_address_of_name(BackendState *state, const char *name) {
         return emit_local_address(state, state->locals[local_index].offset, backend_is_aarch64(state) ? "x0" : "%rax");
     }
 
-    if (global_index >= 0) {
+    if (global_index >= 0 || is_function_name(state, name)) {
         char symbol[COMPILER_IR_NAME_CAPACITY];
         format_symbol_name(state, name, symbol, sizeof(symbol));
         if (backend_is_aarch64(state)) {
-            if (backend_is_darwin(state)) {
-                return emit_darwin_global_address(state, symbol, "x0", !state->globals[global_index].has_storage);
-            }
-            rt_copy_string(line, sizeof(line), "adrp x0, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line),
-                           backend_is_darwin(state) ? "@PAGE" : "");
-            if (emit_instruction(state, line) != 0) {
-                return -1;
-            }
-            rt_copy_string(line, sizeof(line), "add x0, x0, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line),
-                           backend_is_darwin(state) ? symbol : ":lo12:");
-            if (!backend_is_darwin(state)) {
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-            } else {
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "@PAGEOFF");
-            }
-            return emit_instruction(state, line);
-        }
-        rt_copy_string(line, sizeof(line), "leaq ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rip), %rax");
-        return emit_instruction(state, line);
-    }
-
-    if (is_function_name(state, name)) {
-        char symbol[COMPILER_IR_NAME_CAPACITY];
-        format_symbol_name(state, name, symbol, sizeof(symbol));
-        if (backend_is_aarch64(state)) {
-            rt_copy_string(line, sizeof(line), "adrp x0, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line),
-                           backend_is_darwin(state) ? "@PAGE" : "");
-            if (emit_instruction(state, line) != 0) {
-                return -1;
-            }
-            rt_copy_string(line, sizeof(line), "add x0, x0, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line),
-                           backend_is_darwin(state) ? symbol : ":lo12:");
-            if (!backend_is_darwin(state)) {
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-            } else {
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "@PAGEOFF");
-            }
-            return emit_instruction(state, line);
+            int indirect = backend_is_darwin(state) && global_index >= 0 && !state->globals[global_index].has_storage;
+            return arm_global_address(state, 0, symbol, indirect);
         }
         rt_copy_string(line, sizeof(line), "leaq ");
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
@@ -1092,25 +905,9 @@ int emit_load_string_literal_bytes(BackendState *state, const char *text, size_t
     }
     label = state->strings[index].label;
     if (backend_is_aarch64(state)) {
-        rt_copy_string(line, sizeof(line), "adrp x0, ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), backend_private_label_prefix(state));
+        rt_copy_string(line, sizeof(line), backend_private_label_prefix(state));
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line),
-                       backend_is_darwin(state) ? "@PAGE" : "");
-        if (emit_instruction(state, line) != 0) {
-            return -1;
-        }
-        rt_copy_string(line, sizeof(line), "add x0, x0, ");
-        if (backend_is_darwin(state)) {
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), backend_private_label_prefix(state));
-        } else {
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ":lo12:.L");
-        }
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
-        if (backend_is_darwin(state)) {
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "@PAGEOFF");
-        }
-        return emit_instruction(state, line);
+        return arm_global_address(state, 0, line, 0);
     }
     rt_copy_string(line, sizeof(line), "leaq .L");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
@@ -1359,6 +1156,7 @@ int emit_load_name(BackendState *state, const char *name) {
     }
 
     if (names_equal(name, "NULL") || names_equal(name, "errno") || name_looks_like_macro_constant(name)) {
+        if (state->backend->arm_word) return arm_constant(state, 0, 0);
         return backend_is_aarch64(state) ? emit_instruction(state, "mov x0, #0") :
                                            emit_instruction(state, "movq $0, %rax");
     }
@@ -1407,7 +1205,7 @@ int emit_store_name(BackendState *state, const char *name) {
             }
             if (backend_is_aarch64(state)) {
                 if (backend_is_darwin(state)) {
-                    return emit_darwin_global_address(state, symbol, "x9", 0) == 0 &&
+                    return arm_global_address(state, 9, symbol, 0) == 0 &&
                            emit_store_to_address_register(state, "x9", access_size) == 0 ? 0 : -1;
                 }
                 rt_copy_string(line, sizeof(line), "adrp x9, ");
@@ -1464,7 +1262,7 @@ int emit_store_name(BackendState *state, const char *name) {
         }
         if (backend_is_aarch64(state)) {
             if (backend_is_darwin(state)) {
-                return emit_darwin_global_address(state, symbol, "x9", !state->globals[global_index].has_storage) == 0 &&
+                return arm_global_address(state, 9, symbol, !state->globals[global_index].has_storage) == 0 &&
                        emit_store_to_address_register(state, "x9", access_size) == 0 ? 0 : -1;
             }
             rt_copy_string(line, sizeof(line), "adrp x9, ");
@@ -1525,27 +1323,10 @@ static int emit_copy_memory_call(BackendState *state, int bytes, const char *dst
 
     format_symbol_name(state, "memcpy", symbol, sizeof(symbol));
     if (backend_is_aarch64(state)) {
-        if (!names_equal(dst_reg, "x0")) {
-            rt_copy_string(line, sizeof(line), "mov x0, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-            if (emit_instruction(state, line) != 0) {
-                return -1;
-            }
-        }
-        if (!names_equal(src_reg, "x1")) {
-            rt_copy_string(line, sizeof(line), "mov x1, ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), src_reg);
-            if (emit_instruction(state, line) != 0) {
-                return -1;
-            }
-        }
-        if (emit_load_immediate_register(state, "x2", bytes) != 0) {
-            return -1;
-        }
+        if (arm_copy_scalar(state, "x0", dst_reg, 0) || arm_copy_scalar(state, "x1", src_reg, 0) ||
+            arm_constant(state, 2, bytes)) return -1;
         backend_invalidate_block_cache(state);
-        rt_copy_string(line, sizeof(line), "bl ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-        return emit_instruction(state, line);
+        return arm_call(state, symbol);
     }
 
     if (!names_equal(dst_reg, "%rdi")) {
@@ -1594,12 +1375,12 @@ int emit_copy_object_to_name(BackendState *state, const char *name) {
     }
 
     if (backend_is_aarch64(state)) {
-        if (emit_instruction(state, "mov x12, x0") != 0 ||
+        if (arm_regs(state, A64_MOV, 1, 12, 0, 0, 0) != 0 ||
             ((local_index >= 0 && !state->locals[local_index].static_storage) ? emit_local_address(state, offset, "x13")
                                                                               : emit_address_of_name(state, name)) != 0) {
             return -1;
         }
-        if ((local_index < 0 || state->locals[local_index].static_storage) && emit_instruction(state, "mov x13, x0") != 0) {
+        if ((local_index < 0 || state->locals[local_index].static_storage) && arm_regs(state, A64_MOV, 1, 13, 0, 0, 0)) {
             return -1;
         }
         if (bytes > 128) {
@@ -1614,7 +1395,7 @@ int emit_copy_object_to_name(BackendState *state, const char *name) {
                 return -1;
             }
         }
-        return emit_instruction(state, "mov x0, x13");
+        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
     }
 
     if (emit_instruction(state, "movq %rax, %rdx") != 0 ||
@@ -1662,7 +1443,7 @@ int emit_copy_name_to_pointer_name(BackendState *state, const char *src_name, co
                                                        : emit_local_address(state, offset, "x12")) != 0) {
             return -1;
         }
-        if (state->locals[local_index].static_storage && emit_instruction(state, "mov x12, x0") != 0) {
+        if (state->locals[local_index].static_storage && arm_regs(state, A64_MOV, 1, 12, 0, 0, 0)) {
             return -1;
         }
         if (bytes > 128) {
@@ -1677,7 +1458,7 @@ int emit_copy_name_to_pointer_name(BackendState *state, const char *src_name, co
                 return -1;
             }
         }
-        return emit_instruction(state, "mov x0, x13");
+        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
     }
 
     if (emit_load_name_into_register(state, dst_pointer_name, "%rcx") != 0 ||
@@ -1709,9 +1490,7 @@ int emit_copy_object_to_pushed_address(BackendState *state, int bytes) {
     }
 
     if (backend_is_aarch64(state)) {
-        if (emit_instruction(state, "mov x12, x0") != 0 ||
-            emit_instruction(state, "ldr x13, [sp]") != 0 ||
-            emit_instruction(state, "add sp, sp, #16") != 0) {
+        if (arm_regs(state, A64_MOV, 1, 12, 0, 0, 0) || emit_pop_to_register(state, "x13")) {
             return -1;
         }
         if (bytes > 128) {
@@ -1726,7 +1505,7 @@ int emit_copy_object_to_pushed_address(BackendState *state, int bytes) {
                 return -1;
             }
         }
-        return emit_instruction(state, "mov x0, x13");
+        return arm_regs(state, A64_MOV, 1, 0, 13, 0, 0);
     }
 
     if (emit_instruction(state, "movq %rax, %rdx") != 0 ||
@@ -1818,49 +1597,7 @@ int emit_load_immediate_register(BackendState *state, const char *reg, long long
         return emit_instruction(state, line);
     }
 
-    {
-        unsigned long long bits = (unsigned long long)value;
-        unsigned int shifts[] = {0U, 16U, 32U, 48U};
-        int emitted = 0;
-        size_t i;
-
-        for (i = 0; i < sizeof(shifts) / sizeof(shifts[0]); ++i) {
-            unsigned long long part = (bits >> shifts[i]) & 0xffffULL;
-            char part_text[32];
-
-            if (part == 0ULL && emitted) {
-                continue;
-            }
-            rt_unsigned_to_string(part, part_text, sizeof(part_text));
-            if (!emitted) {
-                rt_copy_string(line, sizeof(line), "movz ");
-            } else {
-                rt_copy_string(line, sizeof(line), "movk ");
-            }
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", #");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), part_text);
-            if (shifts[i] != 0U) {
-                char shift_text[32];
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", lsl #");
-                rt_unsigned_to_string((unsigned long long)shifts[i], shift_text, sizeof(shift_text));
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), shift_text);
-            }
-            if (emit_instruction(state, line) != 0) {
-                return -1;
-            }
-            emitted = 1;
-        }
-
-        if (!emitted) {
-            rt_copy_string(line, sizeof(line), "mov ");
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
-            rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", #0");
-            return emit_instruction(state, line);
-        }
-    }
-
-    return 0;
+    return arm_constant(state, arm_register(reg), (unsigned long long)value);
 }
 
 int emit_load_immediate(BackendState *state, long long value) {
@@ -1869,23 +1606,25 @@ int emit_load_immediate(BackendState *state, long long value) {
 
 int emit_push_value(BackendState *state) {
     if (backend_is_aarch64(state)) {
-        return emit_instruction(state, "sub sp, sp, #16") == 0 &&
-               emit_instruction(state, "str x0, [sp]") == 0 ? 0 : -1;
+        if (arm_immediate(state, A64_SUB, 1, ARM_SP, ARM_SP, 16)) return -1;
+        return arm_memory(state, 1, 8, 0, ARM_SP, ARM_NO_REG, 0);
     }
     return emit_instruction(state, "pushq %rax");
 }
 
 int emit_cmp_zero(BackendState *state) {
-    return backend_is_aarch64(state) ? emit_instruction(state, "cmp x0, #0") :
+    return backend_is_aarch64(state) ? arm_immediate(state, A64_CMP, 1, 0, 0, 0) :
                                        emit_instruction(state, "testq %rax, %rax");
 }
 
 int emit_set_condition(BackendState *state, const char *condition) {
     if (backend_is_aarch64(state)) {
-        char line[32];
-        rt_copy_string(line, sizeof(line), "cset x0, ");
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), condition);
-        return emit_instruction(state, line);
+        int cond = arm_condition(condition);
+        if (cond < 0) {
+            backend_set_error(state->backend, "invalid AArch64 condition");
+            return -1;
+        }
+        return arm_regs(state, A64_CSET, 1, 0, 0, 0, cond);
     }
 
     {
@@ -1906,15 +1645,16 @@ int emit_jump_to_label(BackendState *state, const char *mnemonic, const char *la
     char asm_label[160];
     char scoped_label[128];
 
-    write_label_name(state, scoped_label, sizeof(scoped_label), label);
-
-    if (backend_is_aarch64(state)) {
-        rt_copy_string(asm_label, sizeof(asm_label), mnemonic);
-        rt_copy_string(asm_label + rt_strlen(asm_label), sizeof(asm_label) - rt_strlen(asm_label), " ");
-    } else {
-        rt_copy_string(asm_label, sizeof(asm_label), mnemonic);
-        rt_copy_string(asm_label + rt_strlen(asm_label), sizeof(asm_label) - rt_strlen(asm_label), " ");
+    if (state->backend->arm_word && mnemonic[0] == 'b') {
+        if (!mnemonic[1]) return arm_branch(state, A64_ALWAYS, label);
+        if (mnemonic[1] == '.') {
+            int cond = arm_condition(mnemonic + 2);
+            if (cond >= 0) return arm_branch(state, cond, label);
+        }
     }
+    write_label_name(state, scoped_label, sizeof(scoped_label), label);
+    rt_copy_string(asm_label, sizeof(asm_label), mnemonic);
+    rt_copy_string(asm_label + rt_strlen(asm_label), sizeof(asm_label) - rt_strlen(asm_label), " ");
     rt_copy_string(asm_label + rt_strlen(asm_label), sizeof(asm_label) - rt_strlen(asm_label), scoped_label);
     return emit_instruction(state, asm_label);
 }

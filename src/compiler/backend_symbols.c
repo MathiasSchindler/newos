@@ -24,7 +24,7 @@ static size_t backend_index_bucket(unsigned int hash, size_t capacity) {
     return (size_t)(hash & (unsigned int)(capacity - 1U));
 }
 
-static int find_function_indexed(const BackendState *state, const char *name) {
+int find_function_index(const BackendState *state, const char *name) {
     size_t bucket = backend_index_bucket(backend_hash_text(name), COMPILER_BACKEND_FUNCTION_INDEX_CAPACITY);
     size_t probe;
 
@@ -60,7 +60,7 @@ static void remember_function_index(BackendState *state, const char *name, unsig
     }
 }
 
-static int find_global_indexed(const BackendState *state, const char *name) {
+int find_global(const BackendState *state, const char *name) {
     size_t bucket = backend_index_bucket(backend_hash_text(name), COMPILER_BACKEND_GLOBAL_INDEX_CAPACITY);
     size_t probe;
 
@@ -96,7 +96,7 @@ static void remember_global_index(BackendState *state, const char *name, unsigne
     }
 }
 
-static int find_constant_indexed(const BackendState *state, const char *name) {
+int find_constant(const BackendState *state, const char *name) {
     size_t bucket = backend_index_bucket(backend_hash_text(name), COMPILER_BACKEND_CONSTANT_INDEX_CAPACITY);
     size_t probe;
 
@@ -132,7 +132,7 @@ static void remember_constant_index(BackendState *state, const char *name, unsig
     }
 }
 
-static int find_aggregate_indexed(const BackendState *state, const char *name) {
+static int find_aggregate_index(const BackendState *state, const char *name) {
     size_t bucket = backend_index_bucket(backend_hash_text(name), COMPILER_BACKEND_AGGREGATE_INDEX_CAPACITY);
     size_t probe;
 
@@ -168,7 +168,7 @@ static void remember_aggregate_index(BackendState *state, const char *name, unsi
     }
 }
 
-static int find_local_indexed(const BackendState *state, const char *name) {
+int find_local(const BackendState *state, const char *name) {
     size_t bucket = backend_index_bucket(backend_hash_text(name), COMPILER_BACKEND_LOCAL_INDEX_CAPACITY);
     size_t probe;
 
@@ -281,22 +281,6 @@ static void remember_aggregate_member_index(BackendState *state, const char *agg
     }
 }
 
-static int find_function_index(const BackendState *state, const char *name) {
-    int indexed = find_function_indexed(state, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    for (i = 0; i < state->function_count; ++i) {
-        if (names_equal(state->functions[i].name, name)) {
-            return (int)i;
-        }
-    }
-
-    return -1;
-}
-
 static int function_type_returns_object(const char *type_text) {
     const char *type = skip_spaces(type_text != 0 ? type_text : "");
 
@@ -326,21 +310,6 @@ static int copy_aggregate_name_from_type(const char *type_text, char *buffer, si
     }
     buffer[out] = '\0';
     return out > 0 ? 0 : -1;
-}
-
-static int find_aggregate_index(const BackendState *state, const char *name) {
-    int indexed = find_aggregate_indexed(state, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    for (i = 0; i < state->aggregate_count; ++i) {
-        if (names_equal(state->aggregates[i].name, name)) {
-            return (int)i;
-        }
-    }
-    return -1;
 }
 
 int add_function_name(BackendState *state, const char *name, int global, const char *return_type) {
@@ -427,36 +396,6 @@ const char *function_signature(const BackendState *state, const char *name) {
 const char *function_return_type(const BackendState *state, const char *name) {
     int index = find_function_index(state, name);
     return index >= 0 ? state->functions[index].return_type : "";
-}
-
-int find_global(const BackendState *state, const char *name) {
-    int indexed = find_global_indexed(state, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    for (i = 0; i < state->global_count; ++i) {
-        if (names_equal(state->globals[i].name, name)) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-int find_constant(const BackendState *state, const char *name) {
-    int indexed = find_constant_indexed(state, name);
-    size_t i;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    for (i = 0; i < state->constant_count; ++i) {
-        if (names_equal(state->constants[i].name, name)) {
-            return (int)i;
-        }
-    }
-    return -1;
 }
 
 int add_constant(BackendState *state, const char *name, long long value) {
@@ -588,7 +527,6 @@ int lookup_aggregate_member(const BackendState *state,
                             const char **type_text_out) {
     char aggregate_name[COMPILER_IR_NAME_CAPACITY];
     int indexed;
-    size_t i;
 
     if (copy_aggregate_name_from_type(base_type, aggregate_name, sizeof(aggregate_name)) != 0) {
         return -1;
@@ -603,19 +541,6 @@ int lookup_aggregate_member(const BackendState *state,
             *type_text_out = state->aggregate_members[indexed].type_text;
         }
         return 0;
-    }
-
-    for (i = 0; i < state->aggregate_member_count; ++i) {
-        if (names_equal(state->aggregate_members[i].aggregate_name, aggregate_name) &&
-            names_equal(state->aggregate_members[i].name, member_name)) {
-            if (offset_out != 0) {
-                *offset_out = state->aggregate_members[i].offset_bytes;
-            }
-            if (type_text_out != 0) {
-                *type_text_out = state->aggregate_members[i].type_text;
-            }
-            return 0;
-        }
     }
 
     return -1;
@@ -670,22 +595,6 @@ int add_global(
     remember_global_index(state, name, (unsigned int)state->global_count);
     state->global_count += 1U;
     return (int)(state->global_count - 1U);
-}
-
-int find_local(const BackendState *state, const char *name) {
-    int indexed = find_local_indexed(state, name);
-    size_t i = state->local_count;
-
-    if (indexed >= 0) {
-        return indexed;
-    }
-    while (i > 0) {
-        i -= 1U;
-        if (names_equal(state->locals[i].name, name)) {
-            return (int)i;
-        }
-    }
-    return -1;
 }
 
 void reset_local_index(BackendState *state) {

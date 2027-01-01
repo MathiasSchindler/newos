@@ -558,7 +558,7 @@ compound_exit:
     return status;
 }
 
-void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, int dump_ast, int dump_ir, int output_fd) {
+void compiler_parser_reset(CompilerParser *parser, const CompilerSource *source, int dump_ast, int dump_ir, int output_fd) {
     static const char builtin_types[][16] = {
         "_Bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t",
         "pid_t", "uid_t", "gid_t", "mode_t", "off_t", "time_t",
@@ -577,13 +577,14 @@ void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, 
     parser->pending_parameter_count = 0;
     parser->pending_function_name[0] = '\0';
     parser->loop_depth = parser->initializer_depth = 0;
+    parser->expression_lvalue = 0;
     parser->aggregate_layout_count = parser->aggregate_field_count = 0;
     parser->source = source;
     parser->dump_ast = dump_ast;
     parser->dump_ir = dump_ir;
     parser->output_fd = output_fd;
     compiler_lexer_init(&parser->lexer, source);
-    compiler_ir_init(&parser->ir);
+    compiler_ir_reset(&parser->ir);
     compiler_semantic_init(&parser->semantic);
 
     for (i = 0; i < sizeof(builtin_types) / sizeof(builtin_types[0]); ++i) {

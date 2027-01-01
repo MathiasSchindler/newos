@@ -1,46 +1,8 @@
 /* IR prescan and assembly dispatch helpers. */
 
-#include "backend_internal.h"
+#include "backend_arm64.h"
 
 #include <limits.h>
-
-static int parse_decl_line(const char *line,
-                           char *storage,
-                           size_t storage_size,
-                           char *kind,
-                           size_t kind_size,
-                           char *type_text,
-                           size_t type_size,
-                           char *name,
-                           size_t name_size) {
-    const char *cursor;
-    const char *scan;
-    const char *last = 0;
-    size_t type_length = 0;
-
-    cursor = skip_spaces(line + 5);
-    cursor = copy_next_word(cursor, storage, storage_size);
-    cursor = copy_next_word(cursor, kind, kind_size);
-
-    copy_last_word(cursor, name, name_size);
-    scan = cursor;
-    while (*scan != '\0') {
-        if (*scan == ' ') {
-            last = scan;
-        }
-        scan += 1;
-    }
-    if (last != 0) {
-        while (cursor < last && type_length + 1 < type_size) {
-            type_text[type_length++] = *cursor++;
-        }
-        while (type_length > 0 && type_text[type_length - 1] == ' ') {
-            type_length -= 1U;
-        }
-    }
-    type_text[type_length] = '\0';
-    return 0;
-}
 
 static int parse_const_line(const char *line, char *name, size_t name_size, long long *value_out) {
     const char *cursor = skip_spaces(line + 6);
@@ -133,32 +95,9 @@ static int aligned_function_stack_bytes(int stack_bytes) {
     return (stack_bytes + 15) & ~15;
 }
 
-static int lookup_function_stack_bytes(const BackendState *state, const char *name) {
-    size_t i;
-
-    for (i = 0; i < state->function_count; ++i) {
-        if (names_equal(state->functions[i].name, name)) {
-            return aligned_function_stack_bytes(state->functions[i].stack_bytes);
-        }
-    }
-
-    return 0;
-}
-
-static int local_name_declared_count_in_function(const CompilerIr *ir, size_t decl_index, const char *name);
-
 static BackendFunctionName *lookup_function_info(BackendState *state, const char *name) {
-    size_t i;
-
-    if (state == 0 || name == 0 || name[0] == '\0') {
-        return 0;
-    }
-    for (i = 0; i < state->function_count; ++i) {
-        if (names_equal(state->functions[i].name, name)) {
-            return &state->functions[i];
-        }
-    }
-    return 0;
+    int index = find_function_index(state, name);
+    return index < 0 ? 0 : &state->functions[index];
 }
 
 static int is_identifier_char(char ch) {
@@ -205,58 +144,6 @@ int line_references_identifier(const char *line, const char *name) {
     return 0;
 }
 
-static int line_has_function_call(const char *line, const char *name) {
-    size_t name_length;
-    size_t i = 0;
-    int in_string = 0;
-    int in_char = 0;
-
-    if (line == 0 || name == 0 || name[0] == '\0') {
-        return 0;
-    }
-    name_length = rt_strlen(name);
-    while (line[i] != '\0') {
-        if ((in_string || in_char) && line[i] == '\\' && line[i + 1U] != '\0') {
-            i += 2U;
-            continue;
-        }
-        if (!in_char && line[i] == '"') {
-            in_string = !in_string;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && line[i] == '\'') {
-            in_char = !in_char;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && !in_char &&
-            (i == 0U || !is_identifier_char(line[i - 1U])) &&
-            rt_strncmp(line + i, name, name_length) == 0 &&
-            !is_identifier_char(line[i + name_length])) {
-            const char *cursor = skip_spaces(line + i + name_length);
-            if (*cursor == '(') {
-                return 1;
-            }
-        }
-        i += 1U;
-    }
-    return 0;
-}
-
-static int is_void_identifier_eval_line(const char *line, const char *name) {
-    const char *cursor = skip_spaces(line != 0 && starts_with(line, "eval ") ? line + 5 : line);
-    size_t name_length;
-
-    if (cursor == 0 || name == 0 || name[0] == '\0' || !starts_with(cursor, "(void)")) {
-        return 0;
-    }
-    cursor = skip_spaces(cursor + 6);
-    name_length = rt_strlen(name);
-    return rt_strncmp(cursor, name, name_length) == 0 && !is_identifier_char(cursor[name_length]) &&
-           *skip_spaces(cursor + name_length) == '\0';
-}
-
 static int is_void_discard_identifier_expr(const char *expr) {
     const char *cursor = skip_spaces(expr);
 
@@ -274,332 +161,6 @@ static int is_void_discard_identifier_expr(const char *expr) {
     return *skip_spaces(cursor) == '\0';
 }
 
-static int parameter_is_used_after_decl(const CompilerIr *ir, size_t decl_index, const char *name) {
-    size_t i;
-
-    for (i = decl_index + 1U; i < ir->count; ++i) {
-        const char *line = ir->lines[i];
-        if (starts_with(line, "endfunc ")) {
-            break;
-        }
-        if (is_void_identifier_eval_line(line, name) && !compiler_ir_mentions_volatile(ir, name)) {
-            continue;
-        }
-        if (line_references_identifier(line, name)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int text_has_identifier_at(const char *text, const char *name) {
-    size_t name_length;
-
-    if (text == 0 || name == 0 || name[0] == '\0') {
-        return 0;
-    }
-    name_length = rt_strlen(name);
-    return rt_strncmp(text, name, name_length) == 0 && !is_identifier_char(text[name_length]);
-}
-
-static int line_takes_identifier_address(const char *line, const char *name) {
-    size_t i = 0;
-    int in_string = 0;
-    int in_char = 0;
-
-    if (!line) return 0;
-    if (starts_with(line, "eval ")) line += 5;
-    else if (starts_with(line, "ret ")) line += 4;
-    else if (starts_with(line, "brfalse ")) line += 8;
-    else if (starts_with(line, "switch ")) line += 7;
-    while (line[i] != '\0') {
-        if ((in_string || in_char) && line[i] == '\\' && line[i + 1U] != '\0') {
-            i += 2U;
-            continue;
-        }
-        if (!in_char && line[i] == '"') {
-            in_string = !in_string;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && line[i] == '\'') {
-            in_char = !in_char;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && !in_char && line[i] == '&' && line[i + 1U] != '&' && (i == 0U || line[i - 1U] != '&')) {
-            size_t previous = i;
-            while (previous > 0U && (line[previous - 1U] == ' ' || line[previous - 1U] == '\t')) {
-                previous -= 1U;
-            }
-            if (previous > 0U &&
-                (is_identifier_char(line[previous - 1U]) ||
-                 line[previous - 1U] == ')' ||
-                 line[previous - 1U] == ']')) {
-                if (line[previous - 1U] == ')' &&
-                    text_has_identifier_at(skip_spaces(line + i + 1U), name)) {
-                    return 1;
-                }
-                i += 1U;
-                continue;
-            }
-            const char *cursor = skip_spaces(line + i + 1U);
-            while (*cursor == '(') {
-                cursor = skip_spaces(cursor + 1);
-            }
-            if (*cursor == '&') {
-                cursor = skip_spaces(cursor + 1);
-            }
-            if (text_has_identifier_at(cursor, name)) {
-                return 1;
-            }
-        }
-        i += 1U;
-    }
-    return 0;
-}
-
-static int is_assignment_operator_after_identifier(const char *cursor) {
-    cursor = skip_spaces(cursor);
-    while (*cursor == ')') {
-        cursor = skip_spaces(cursor + 1);
-    }
-    if (cursor[0] == '=' && cursor[1] != '=') {
-        return 1;
-    }
-    if ((cursor[0] == '+' || cursor[0] == '-' || cursor[0] == '*' || cursor[0] == '/' ||
-         cursor[0] == '%' || cursor[0] == '&' || cursor[0] == '|' || cursor[0] == '^') &&
-        cursor[1] == '=') {
-        return 1;
-    }
-    if ((cursor[0] == '<' || cursor[0] == '>') && cursor[1] == cursor[0] && cursor[2] == '=') {
-        return 1;
-    }
-    return (cursor[0] == '+' && cursor[1] == '+') || (cursor[0] == '-' && cursor[1] == '-');
-}
-
-static int identifier_has_prefix_incdec(const char *line, size_t offset) {
-    size_t cursor = offset;
-
-    while (cursor > 0U && line[cursor - 1U] == ' ') {
-        cursor -= 1U;
-    }
-    return cursor >= 2U &&
-           ((line[cursor - 2U] == '+' && line[cursor - 1U] == '+') ||
-            (line[cursor - 2U] == '-' && line[cursor - 1U] == '-'));
-}
-
-static int line_modifies_identifier(const char *line, const char *name) {
-    size_t name_length;
-    size_t i = 0;
-    int in_string = 0;
-    int in_char = 0;
-
-    if (line == 0 || name == 0 || name[0] == '\0') {
-        return 0;
-    }
-    if (starts_with(line, "store ")) {
-        char store_name[COMPILER_IR_NAME_CAPACITY];
-        (void)extract_store_name(line + 6, store_name, sizeof(store_name));
-        if (names_equal(store_name, name)) {
-            return 1;
-        }
-    }
-    name_length = rt_strlen(name);
-    while (line[i] != '\0') {
-        if ((in_string || in_char) && line[i] == '\\' && line[i + 1U] != '\0') {
-            i += 2U;
-            continue;
-        }
-        if (!in_char && line[i] == '"') {
-            in_string = !in_string;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && line[i] == '\'') {
-            in_char = !in_char;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && !in_char &&
-            (i == 0U || !is_identifier_char(line[i - 1U])) &&
-            rt_strncmp(line + i, name, name_length) == 0 &&
-            !is_identifier_char(line[i + name_length])) {
-            if (is_assignment_operator_after_identifier(line + i + name_length) ||
-                identifier_has_prefix_incdec(line, i)) {
-                return 1;
-            }
-        }
-        i += 1U;
-    }
-    return 0;
-}
-
-static int line_is_simple_identifier_incdec(const char *line, const char *name) {
-    const char *cursor = line != 0 && starts_with(line, "eval ") ? skip_spaces(line + 5) : skip_spaces(line);
-    size_t name_length = rt_strlen(name != 0 ? name : "");
-
-    if (name_length == 0U) {
-        return 0;
-    }
-    if ((starts_with(cursor, "++") || starts_with(cursor, "--")) &&
-        text_has_identifier_at(skip_spaces(cursor + 2), name)) {
-        cursor = skip_spaces(cursor + 2);
-        return *skip_spaces(cursor + name_length) == '\0';
-    }
-    if (text_has_identifier_at(cursor, name)) {
-        cursor = skip_spaces(cursor + name_length);
-        return (starts_with(cursor, "++") || starts_with(cursor, "--")) && *skip_spaces(cursor + 2) == '\0';
-    }
-    return 0;
-}
-
-static int line_is_direct_identifier_assignment(const char *line, const char *name) {
-    const char *cursor = line != 0 && starts_with(line, "eval ") ? skip_spaces(line + 5) : skip_spaces(line);
-    size_t name_length = rt_strlen(name != 0 ? name : "");
-    int wrapped = 0;
-
-    if (name_length == 0) {
-        return 0;
-    }
-    if (*cursor == '(') {
-        wrapped = 1;
-        cursor = skip_spaces(cursor + 1);
-    }
-    if (rt_strncmp(cursor, name, name_length) != 0 || is_identifier_char(cursor[name_length])) {
-        return 0;
-    }
-    cursor = skip_spaces(cursor + name_length);
-    if (wrapped) {
-        if (*cursor != ')') {
-            return 0;
-        }
-        cursor = skip_spaces(cursor + 1);
-    }
-    return *cursor == '=' ||
-           ((cursor[0] == '+' || cursor[0] == '-' || cursor[0] == '*' || cursor[0] == '/' ||
-             cursor[0] == '%' || cursor[0] == '&' || cursor[0] == '|' || cursor[0] == '^') &&
-            cursor[1] == '=') ||
-           ((cursor[0] == '<' || cursor[0] == '>') && cursor[1] == cursor[0] && cursor[2] == '=');
-}
-
-static int parameter_can_use_cached_register(const BackendState *state,
-                                             const CompilerIr *ir,
-                                             size_t decl_index,
-                                             const char *function_name,
-                                             const char *name,
-                                             const char *type_text,
-                                             int source_param_index) {
-    size_t i;
-    int abi_param_index = source_param_index + (function_returns_object(state, function_name) ? 1 : 0);
-    int reference_count = 0;
-
-    if (source_param_index < 0 || abi_param_index >= backend_register_arg_limit(state) ||
-        text_contains(type_text, "__int128") || text_contains(type_text, "double") ||
-        (decl_requires_object_storage(type_text) && !text_contains(type_text, "[")) ||
-        local_name_declared_count_in_function(ir, decl_index, name) > 0) {
-        return 0;
-    }
-    for (i = decl_index + 1U; i < ir->count; ++i) {
-        const char *line = ir->lines[i];
-        if (starts_with(line, "endfunc ")) {
-            break;
-        }
-        if (!line_references_identifier(line, name)) {
-            continue;
-        }
-        if (line_takes_identifier_address(line, name) || line_modifies_identifier(line, name)) {
-            return 0;
-        }
-        reference_count += 1;
-    }
-    return text_contains(type_text, "[") ? reference_count >= 2 : reference_count >= 3;
-}
-
-static int local_name_declared_count_in_function(const CompilerIr *ir, size_t decl_index, const char *name) {
-    size_t start = decl_index;
-    size_t i;
-    int count = 0;
-
-    while (start > 0) {
-        if (starts_with(ir->lines[start], "func ")) {
-            break;
-        }
-        start -= 1U;
-    }
-    for (i = start; i < ir->count; ++i) {
-        const char *line = ir->lines[i];
-        char storage[16];
-        char kind[16];
-        char type_text[128];
-        char decl_name[COMPILER_IR_NAME_CAPACITY];
-
-        if (starts_with(line, "endfunc ")) {
-            break;
-        }
-        if (!starts_with(line, "decl ")) {
-            continue;
-        }
-        parse_decl_line(line, storage, sizeof(storage), kind, sizeof(kind), type_text, sizeof(type_text), decl_name, sizeof(decl_name));
-        if (names_equal(storage, "local") && names_equal(decl_name, name)) {
-            count += 1;
-        }
-    }
-
-    return count;
-}
-
-static int local_can_use_cached_register(const CompilerIr *ir,
-                                         size_t decl_index,
-                                         const char *name,
-                                         const char *type_text) {
-    size_t i;
-    int reference_count = 0;
-    int store_count = 0;
-    int saw_store = 0;
-
-    if (text_contains(type_text, "__int128") ||
-        decl_requires_object_storage(type_text) ||
-        local_name_declared_count_in_function(ir, decl_index, name) > 1) {
-        return 0;
-    }
-    for (i = decl_index + 1U; i < ir->count; ++i) {
-        const char *line = ir->lines[i];
-        if (starts_with(line, "endfunc ")) {
-            break;
-        }
-        if (starts_with(line, "store ")) {
-            char store_name[COMPILER_IR_NAME_CAPACITY];
-            (void)extract_store_name(line + 6, store_name, sizeof(store_name));
-            if (names_equal(store_name, name)) {
-                store_count += 1;
-                saw_store = 1;
-                continue;
-            }
-        }
-        if (!line_references_identifier(line, name)) {
-            continue;
-        }
-        if (line_takes_identifier_address(line, name)) {
-            return 0;
-        }
-        if (line_modifies_identifier(line, name)) {
-            if (line_is_simple_identifier_incdec(line, name) ||
-                line_is_direct_identifier_assignment(line, name)) {
-                saw_store = 1;
-                reference_count += 1;
-                continue;
-            }
-            return 0;
-        }
-        if (!saw_store) {
-            return 0;
-        }
-        reference_count += 1;
-    }
-    return store_count >= 1 && reference_count >= 3;
-}
-
 typedef struct {
     size_t end[ARM_SAVED_REGS];
     size_t first_label;
@@ -607,7 +168,8 @@ typedef struct {
 } ArmIntervals;
 
 static int arm_allocate(const CompilerIr *ir, size_t decl, BackendFunctionName *fn,
-                        const char *name, const char *type, int param, ArmIntervals *ranges, int local_index) {
+                        const char *type, int param, ArmIntervals *ranges, int local_index) {
+    const IrUsage *use = ir->instructions[decl].usage;
     int limit = fn->arm_scalar_leaf ? ARM_LEAF_REGS : ARM_SAVED_REGS;
     int slot = 0;
     while (slot < limit && ranges->end[slot] >= decl) ++slot;
@@ -616,21 +178,11 @@ static int arm_allocate(const CompilerIr *ir, size_t decl, BackendFunctionName *
     if (text_contains(type, "[") || text_contains(type, "__int128") ||
         (!pointer && !names_equal(type, "int") && !names_equal(type, "unsigned int") &&
          !names_equal(type, "long") && !names_equal(type, "unsigned long")) ||
-        (param && fn->wide_param_mask) || local_name_declared_count_in_function(ir, decl, name) > (param ? 0 : 1))
+        (param && fn->wide_param_mask) || use->shadowed || use->address_taken ||
+        use->complex_update || (pointer && use->increment))
         return 0;
-    int uses = 0;
-    size_t last = decl;
-    for (size_t i = decl + 1; i < ir->count && !starts_with(ir->lines[i], "endfunc "); ++i) {
-        const char *line = ir->lines[i];
-        if (!line_references_identifier(line, name)) continue;
-        if (line_takes_identifier_address(line, name) || text_contains(line, "&(") || text_contains(line, "& (") ||
-            text_contains(line, "++(") || text_contains(line, "--(") || text_contains(line, "{")) return 0;
-        if (!starts_with(line, "store ") && line_modifies_identifier(line, name) && !line_is_direct_identifier_assignment(line, name) &&
-            (pointer || !line_is_simple_identifier_incdec(line, name))) return 0;
-        ++uses;
-        last = i;
-    }
-    if (uses < (fn->has_loop || fn->arm_scalar_leaf ? 1 : 3)) return 0;
+    size_t last = use->last;
+    if (use->uses < (fn->has_loop || fn->arm_scalar_leaf ? 1U : 3U)) return 0;
     /* Keep values that could be read again through a backedge alive until
        the final branch, including continue targets moved by loop rotation. */
     if (last >= ranges->first_label && last < ranges->last_branch) last = ranges->last_branch;
@@ -638,40 +190,6 @@ static int arm_allocate(const CompilerIr *ir, size_t decl, BackendFunctionName *
     if (slot >= fn->arm_reg_count) fn->arm_reg_count = slot + 1;
     if (!param) fn->arm_local_regs[local_index] = (unsigned char)slot;
     return 1;
-}
-
-static int function_line_has_call(const BackendState *state, const char *line, int object_returns_only) {
-    size_t i;
-
-    for (i = 0; i < state->function_count; ++i) {
-        if (object_returns_only && !state->functions[i].returns_object) {
-            continue;
-        }
-        if (line_has_function_call(line, state->functions[i].name)) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int function_line_object_callret_bytes(const BackendState *state, const char *line) {
-    int max_bytes = 0;
-    size_t i;
-
-    for (i = 0; i < state->function_count; ++i) {
-        int bytes;
-        if (!state->functions[i].returns_object) {
-            continue;
-        }
-        if (!line_has_function_call(line, state->functions[i].name)) {
-            continue;
-        }
-        bytes = decl_slot_size(state, state->functions[i].return_type);
-        if (bytes > max_bytes) {
-            max_bytes = bytes;
-        }
-    }
-    return max_bytes;
 }
 
 static int compound_literal_type_stack_bytes(const BackendState *state, const char *text, size_t start, size_t end) {
@@ -803,59 +321,6 @@ static int compound_literal_stack_bytes(const BackendState *state, const char *t
     return bytes;
 }
 
-static const char *find_ir_separator_outside_quotes(const char *text, const char *separator) {
-    const char *last = 0;
-    int in_string = 0;
-    int in_char = 0;
-    size_t i = 0;
-    size_t separator_length = rt_strlen(separator);
-
-    while (text[i] != '\0') {
-        if ((in_string || in_char) && text[i] == '\\' && text[i + 1] != '\0') {
-            i += 2U;
-            continue;
-        }
-        if (!in_char && text[i] == '"') {
-            in_string = !in_string;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && text[i] == '\'') {
-            in_char = !in_char;
-            i += 1U;
-            continue;
-        }
-        if (!in_string && !in_char) {
-            size_t j = 0;
-            while (j < separator_length && text[i + j] == separator[j]) {
-                j += 1U;
-            }
-            if (j == separator_length) {
-                last = text + i;
-            }
-        }
-        i += 1U;
-    }
-
-    return last;
-}
-
-
-static int arm_may_call(const char *line) {
-    const char *expr = line;
-    if (starts_with(line, "ret ")) expr += 4;
-    else if (starts_with(line, "eval ")) expr += 5;
-    else if (starts_with(line, "brfalse ")) expr += 8;
-    else if (starts_with(line, "switch ")) expr += 7;
-    for (const char *p = expr; *p; ++p) {
-        if (*p != '(') continue;
-        const char *end = p;
-        while (end > expr && rt_is_space(end[-1])) --end;
-        if (end > expr && (is_identifier_char(end[-1]) || end[-1] == ')' || end[-1] == ']')) return 1;
-    }
-    return 0;
-}
-
 static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     size_t i;
     int in_function = 0;
@@ -863,6 +328,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     int current_param_index = 0;
     int arm_gp = 0;
     ArmIntervals ranges;
+    BackendFunctionName *function_info = 0;
     int current_local_index = 0;
 
     current_function[0] = '\0';
@@ -870,15 +336,11 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     for (i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
 
-        if (starts_with(line, "func ")) {
-            char name[COMPILER_IR_NAME_CAPACITY];
-            size_t j = 5;
-            size_t out = 0;
-            while (line[j] != '\0' && !(line[j] == ' ' && line[j + 1] == ':') && out + 1 < sizeof(name)) {
-                name[out++] = line[j++];
-            }
-            name[out] = '\0';
-            if (add_function_name(state, name, 0, "") != 0) {
+        const IrInstruction *op = &ir->instructions[i];
+        if (op->op == IR_DECL && op->function && op->storage >= IR_GLOBAL) {
+            if (add_function_name(state, op->name, op->storage == IR_GLOBAL, op->type)) return -1;
+        } else if (starts_with(line, "func ")) {
+            if (add_function_name(state, op->name, 0, "") != 0) {
                 return -1;
             }
         }
@@ -938,23 +400,18 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
 
     for (i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
+        const IrInstruction *op = &ir->instructions[i];
 
         if (starts_with(line, "func ")) {
             in_function = 1;
             current_param_index = 0;
             arm_gp = 0;
             current_local_index = 0;
-            {
-                size_t j = 5;
-                size_t out = 0;
-                while (line[j] != '\0' && !(line[j] == ' ' && line[j + 1] == ':') && out + 1 < sizeof(current_function)) {
-                    current_function[out++] = line[j++];
-                }
-                current_function[out] = '\0';
-            }
+            rt_copy_string(current_function, sizeof(current_function), op->name);
+            function_info = lookup_function_info(state, current_function);
+            if (!function_info) return -1;
             if (backend_is_aarch64(state)) {
-                BackendFunctionName *fn = lookup_function_info(state, current_function);
-                if (!fn) return -1;
+                BackendFunctionName *fn = function_info;
                 /* x12-x15 are also aggregate-copy scratch. Only scalar leaves
                    without any possible direct or indirect call may retain them. */
                 fn->arm_scalar_leaf = !fn->returns_object;
@@ -965,7 +422,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     if (starts_with(body, "label ") && ranges.first_label == ir->count) ranges.first_label = j;
                     if (starts_with(body, "jump ") || starts_with(body, "brfalse ")) ranges.last_branch = j;
                     if (starts_with(body, "eval ") && is_void_discard_identifier_expr(body + 5)) continue;
-                    if (arm_may_call(body) || text_contains(body, "struct:") ||
+                    if (ir->instructions[j].calls || ir->instructions[j].indirect_call || text_contains(body, "struct:") ||
                         text_contains(body, "union:") || text_contains(body, ".") || text_contains(body, "{"))
                         fn->arm_scalar_leaf = 0;
                     if (starts_with(body, "label for") || starts_with(body, "label while") ||
@@ -976,25 +433,27 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
         }
         if (starts_with(line, "endfunc ")) {
             in_function = 0;
+            function_info = 0;
             current_function[0] = '\0';
             current_param_index = 0;
             current_local_index = 0;
             continue;
         }
 
-        if (in_function && starts_with(line, "decl ")) {
-            char storage[16];
-            char kind[16];
-            char type_text[128];
-            char name[COMPILER_IR_NAME_CAPACITY];
+        if (in_function && op->op == IR_DECL) {
+            const char *type_text = op->type;
+            const char *name = op->name;
             int slot_size;
 
-            parse_decl_line(line, storage, sizeof(storage), kind, sizeof(kind), type_text, sizeof(type_text), name, sizeof(name));
-            if (names_equal(storage, "param") || names_equal(storage, "local")) {
-                BackendFunctionName *function_info = lookup_function_info(state, current_function);
+            if (op->storage == IR_PARAM || op->storage == IR_LOCAL) {
+                const IrUsage *use = op->usage;
+                if (!use) {
+                    backend_set_error_with_line(state->backend, "unbound declaration in IR", line);
+                    return -1;
+                }
                 int used_param = 1;
 
-                if (names_equal(storage, "param")) {
+                if (op->storage == IR_PARAM) {
                     int incoming_gp = arm_gp;
                     if (backend_is_aarch64(state) && !names_equal(type_text, "double")) {
                         arm_gp += arm_small_object(state, type_text) > 8 ? 2 : 1;
@@ -1002,7 +461,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     if (function_info && current_param_index < 64 && text_contains(type_text, "__int128") &&
                         !text_contains(type_text, "*") && !text_contains(type_text, "["))
                         function_info->wide_param_mask |= 1ULL << current_param_index;
-                    used_param = parameter_is_used_after_decl(ir, i, name);
+                    used_param = use->used;
                     if (!used_param && function_info != 0 && current_param_index < 64) {
                         function_info->unused_param_mask |= 1ULL << (unsigned int)current_param_index;
                     }
@@ -1010,9 +469,13 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     if (!compiler_ir_mentions_volatile(ir, name) && used_param && function_info &&
                         current_param_index < 64 && (backend_is_aarch64(state) || function_info->cached_param_count < 5)) {
                         if (backend_is_aarch64(state))
-                            cache = incoming_gp < 8 && arm_allocate(ir, i, function_info, name, type_text, 1, &ranges, 0);
+                            cache = incoming_gp < 8 && arm_allocate(ir, i, function_info, type_text, 1, &ranges, 0);
                         else
-                            cache = parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index);
+                            cache = current_param_index + function_info->returns_object < backend_register_arg_limit(state) &&
+                                    !use->modified && !use->address_taken && !use->shadowed &&
+                                    !text_contains(type_text, "__int128") && !text_contains(type_text, "double") &&
+                                    (text_contains(type_text, "[") ? use->uses >= 2 :
+                                     !decl_requires_object_storage(type_text) && use->uses >= 3);
                     }
                     if (cache) {
                         function_info->cached_param_mask |= 1ULL << (unsigned int)current_param_index;
@@ -1022,14 +485,16 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     }
                     current_param_index += 1;
                 }
-                if (names_equal(storage, "param") && !used_param) {
+                if (op->storage == IR_PARAM && !used_param) {
                     continue;
                 }
                 int cache_local = 0;
-                if (!compiler_ir_mentions_volatile(ir, name) && names_equal(storage, "local") && function_info != 0 && current_local_index < 64 &&
+                if (!compiler_ir_mentions_volatile(ir, name) && op->storage == IR_LOCAL && function_info != 0 && current_local_index < 64 &&
                     (backend_is_aarch64(state) || function_info->cached_param_count + function_info->cached_local_count < 5)) {
-                    cache_local = backend_is_aarch64(state) ? arm_allocate(ir, i, function_info, name, type_text, 0, &ranges, current_local_index)
-                                                           : local_can_use_cached_register(ir, i, name, type_text);
+                    cache_local = backend_is_aarch64(state) ? arm_allocate(ir, i, function_info, type_text, 0, &ranges, current_local_index)
+                        : !use->shadowed && !use->address_taken && !use->complex_update &&
+                          !use->before_store && use->stores && use->uses >= use->stores + 3 &&
+                          !text_contains(type_text, "__int128") && !decl_requires_object_storage(type_text);
                 }
                 if (cache_local) {
                     function_info->cached_local_mask |= 1ULL << (unsigned int)current_local_index;
@@ -1037,10 +502,10 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     current_local_index += 1;
                     continue;
                 }
-                if (names_equal(storage, "local")) {
+                if (op->storage == IR_LOCAL) {
                     current_local_index += 1;
                 }
-                if (names_equal(storage, "param") && text_contains(type_text, "[")) {
+                if (op->storage == IR_PARAM && text_contains(type_text, "[")) {
                     slot_size = backend_stack_slot_size(state);
                 } else {
                     slot_size = decl_slot_size(state, type_text);
@@ -1054,19 +519,17 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
 
         if (in_function && current_function[0] != '\0') {
             int compound_bytes = compound_literal_stack_bytes(state, line);
-            BackendFunctionName *function_info = lookup_function_info(state, current_function);
-
-            if (function_info != 0 && function_line_has_call(state, line, 0)) {
+            if (ir->instructions[i].indirect_call) function_info->has_call = 1;
+            for (const IrOperand *call = ir->instructions[i].calls; call; call = call->next_call) {
                 function_info->has_call = 1;
-            }
-            if (function_info != 0) {
-                int callret_bytes = function_line_object_callret_bytes(state, line);
+                if (call->declaration) continue;
+                const BackendFunctionName *callee = lookup_function_info(state, call->token.text);
+                if (!callee || !callee->returns_object) continue;
+                int callret_bytes = decl_slot_size(state, callee->return_type);
                 if (callret_bytes > function_info->callret_bytes) {
                     function_info->callret_bytes = callret_bytes;
+                    function_info->needs_callret = 1;
                 }
-            }
-            if (function_info != 0 && function_info->callret_bytes > 0) {
-                function_info->needs_callret = 1;
             }
             if (compound_bytes > 0) {
                 if (function_info != 0) {
@@ -1086,32 +549,17 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
             continue;
         }
 
-        if (starts_with(line, "decl ")) {
-            char storage[16];
-            char kind[16];
-            char type_text[128];
-            char name[COMPILER_IR_NAME_CAPACITY];
-            int has_global_linkage;
+        if (op->op == IR_DECL && !op->function) {
+            const char *type_text = op->type;
+            const char *name = op->name;
+            int has_global_linkage = op->storage == IR_GLOBAL;
             int global_index = -1;
-            int is_local_static;
+            int is_local_static = op->storage == IR_STATIC_LOCAL;
 
-            parse_decl_line(line, storage, sizeof(storage), kind, sizeof(kind), type_text, sizeof(type_text), name, sizeof(name));
-            is_local_static = names_equal(storage, "local_static");
-            has_global_linkage = names_equal(storage, "global");
-
-            if (names_equal(kind, "func")) {
-                if (add_function_name(state, name, has_global_linkage, type_text) != 0) {
-                    return -1;
-                }
-                continue;
-            }
-
-            if ((names_equal(storage, "global") || names_equal(storage, "static") || names_equal(storage, "extern") || is_local_static) &&
-                names_equal(kind, "obj") &&
-                !is_function_name(state, name)) {
+            if (op->storage >= IR_STATIC_LOCAL && !is_function_name(state, name)) {
                 char static_symbol[COMPILER_IR_NAME_CAPACITY];
                 const char *global_name = name;
-                int has_storage = names_equal(storage, "global") || names_equal(storage, "static") || is_local_static;
+                int has_storage = op->storage != IR_EXTERN;
 
                 if (is_local_static) {
                     build_static_local_symbol_name(state, current_function, name, static_symbol, sizeof(static_symbol));
@@ -1130,11 +578,9 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     return -1;
                 }
             }
-            if (names_equal(kind, "obj") && global_index >= 0 && i + 1U < ir->count && starts_with(ir->lines[i + 1U], "initg ")) {
-                const char *next = ir->lines[i + 1U] + 6;
-                char store_name[COMPILER_IR_NAME_CAPACITY];
-                next = extract_store_name(next, store_name, sizeof(store_name));
-                if (names_equal(store_name, name)) {
+            if (global_index >= 0 && i + 1U < ir->count && starts_with(ir->lines[i + 1U], "initg ")) {
+                const char *next = op[1].expression;
+                if (next && names_equal(op[1].name, name)) {
                     state->globals[global_index].init_text = next;
                     maybe_apply_array_initializer_length(state, state->globals[global_index].type_text,
                                                          sizeof(state->globals[global_index].type_text), next);
@@ -1147,18 +593,6 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     return 0;
 }
 
-static int function_has_global_linkage(const BackendState *state, const char *name) {
-    size_t i;
-
-    for (i = 0; i < state->function_count; ++i) {
-        if (names_equal(state->functions[i].name, name)) {
-            return state->functions[i].global;
-        }
-    }
-
-    return 1;
-}
-
 static int cached_register_save_offset(int index) {
     return (index + 1) * 8;
 }
@@ -1167,15 +601,8 @@ static int emit_cached_register_save_restore(BackendState *state, int restore) {
     int index;
 
     if (backend_is_aarch64(state)) {
-        static const char pairs[][24] = {
-            "x19, x20, [x29, #-16]", "x21, x22, [x29, #-32]", "x23, x24, [x29, #-48]",
-            "x25, x26, [x29, #-64]", "x27, x28, [x29, #-80]"
-        };
         for (index = 0; index < state->saved_register_count; index += 2) {
-            char line[64];
-            rt_copy_string(line, sizeof(line), restore ? "ldp " : "stp ");
-            rt_copy_string(line + 4, sizeof(line) - 4, pairs[index / 2]);
-            if (emit_instruction(state, line)) return -1;
+            if (arm_pair(state, !restore, 19 + index, 20 + index, 29, -(index + 2) * 8, A64_OFFSET)) return -1;
         }
         return 0;
     }
@@ -1211,9 +638,13 @@ static int emit_cached_register_save_restore(BackendState *state, int restore) {
 static int begin_function(BackendState *state, const char *name) {
     char symbol[COMPILER_IR_NAME_CAPACITY];
     BackendFunctionName *function_info = lookup_function_info(state, name);
-    int export_symbol = function_has_global_linkage(state, name);
-    int returns_object = function_returns_object(state, name);
-    const char *return_type = function_return_type(state, name);
+    if (!function_info) {
+        backend_set_error_with_line(state->backend, "missing function metadata", name);
+        return -1;
+    }
+    int export_symbol = function_info->global;
+    int returns_object = function_info->returns_object;
+    const char *return_type = function_info->return_type;
     state->in_function = 1;
     state->local_count = 0;
     reset_local_index(state);
@@ -1233,7 +664,7 @@ static int begin_function(BackendState *state, const char *name) {
     state->cached_param_count = 0;
     state->cached_local_count = 0;
     state->local_decl_count = 0;
-    state->reserved_stack_size = lookup_function_stack_bytes(state, name);
+    state->reserved_stack_size = aligned_function_stack_bytes(function_info->stack_bytes);
     int save_bytes = state->saved_register_count * 8;
     if (backend_is_aarch64(state)) save_bytes = (save_bytes + 15) & ~15;
     state->reserved_stack_size += save_bytes;
@@ -1281,24 +712,17 @@ static int begin_function(BackendState *state, const char *name) {
     }
 
     if (backend_is_aarch64(state)) {
-        if (emit_instruction(state, "stp x29, x30, [sp, #-16]!") != 0 ||
-            emit_instruction(state, "mov x29, sp") != 0) {
+        if (arm_pair(state, 1, 29, 30, ARM_SP, -16, A64_PRE_INDEX) ||
+            arm_regs(state, A64_MOV, 1, 29, ARM_SP, 0, 0)) {
             backend_set_error(state->backend, "failed to emit AArch64 function prologue");
             return -1;
         }
         if (state->reserved_stack_size > 0) {
             if (state->reserved_stack_size <= 4095) {
-                char line[64];
-                char size_text[32];
-                rt_unsigned_to_string((unsigned long long)state->reserved_stack_size, size_text, sizeof(size_text));
-                rt_copy_string(line, sizeof(line), "sub sp, sp, #");
-                rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), size_text);
-                if (emit_instruction(state, line) != 0) {
-                    return -1;
-                }
+                if (arm_immediate(state, A64_SUB, 1, ARM_SP, ARM_SP, state->reserved_stack_size)) return -1;
             } else {
-                if (emit_load_immediate_register(state, "x9", state->reserved_stack_size) != 0 ||
-                    emit_instruction(state, "sub sp, sp, x9") != 0) {
+                if (arm_constant(state, 9, state->reserved_stack_size) ||
+                    arm_regs(state, A64_SUB, 1, ARM_SP, ARM_SP, 9, 0)) {
                     return -1;
                 }
             }
@@ -1359,16 +783,7 @@ static int begin_function(BackendState *state, const char *name) {
         if (backend_is_aarch64(state)) {
             if (arm_small_object(state, return_type) &&
                 emit_local_address(state, state->locals[find_local(state, "__retobj")].offset, "x8")) return -1;
-            if (state->locals[retbuf_index].offset <= 255) {
-                rt_copy_string(asm_line, sizeof(asm_line), "stur x8, [x29, #-");
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-            } else {
-                if (emit_local_address(state, state->locals[retbuf_index].offset, "x10") != 0) {
-                    return -1;
-                }
-                rt_copy_string(asm_line, sizeof(asm_line), "str x8, [x10]");
-            }
+            return arm_frame_store(state, 8, state->locals[retbuf_index].offset);
         } else {
             rt_copy_string(asm_line, sizeof(asm_line), "movq %rdi, -");
             rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
@@ -1426,11 +841,10 @@ static void exit_local_scope(BackendState *state) {
 
 static int emit_function_return(BackendState *state) {
     if (backend_is_aarch64(state)) {
-        if (state->frameless_function) return emit_instruction(state, "ret");
-        if (emit_cached_register_save_restore(state, 1)) return -1;
-        return emit_instruction(state, "mov sp, x29") == 0 &&
-               emit_instruction(state, "ldp x29, x30, [sp], #16") == 0 &&
-               emit_instruction(state, "ret") == 0 ? 0 : -1;
+        if (!state->frameless_function && (emit_cached_register_save_restore(state, 1) ||
+            arm_regs(state, A64_MOV, 1, ARM_SP, 29, 0, 0) ||
+            arm_pair(state, 0, 29, 30, ARM_SP, 16, A64_POST_INDEX))) return -1;
+        return arm_fixed(state, 0xd65f03c0U, "ret");
     }
     if (state->frameless_function) {
         return emit_instruction(state, "ret");
@@ -1451,19 +865,21 @@ static int emit_normalize_integer_return(BackendState *state) {
     is_unsigned = type_is_unsigned_like(type);
     if (text_contains(type, "char")) {
         if (backend_is_aarch64(state)) {
-            return emit_instruction(state, is_unsigned ? "and x0, x0, #0xff" : "sxtb x0, w0");
+            return is_unsigned ? arm_immediate(state, A64_AND, 1, 0, 0, 255) :
+                                 arm_regs(state, A64_SXTB, 1, 0, 0, 0, 0);
         }
         return emit_instruction(state, is_unsigned ? "movzbl %al, %eax" : "movsbq %al, %rax");
     }
     if (text_contains(type, "short")) {
         if (backend_is_aarch64(state)) {
-            return emit_instruction(state, is_unsigned ? "and x0, x0, #0xffff" : "sxth x0, w0");
+            return is_unsigned ? arm_immediate(state, A64_AND, 1, 0, 0, 65535) :
+                                 arm_regs(state, A64_SXTH, 1, 0, 0, 0, 0);
         }
         return emit_instruction(state, is_unsigned ? "movzwl %ax, %eax" : "movswq %ax, %rax");
     }
     if (text_contains(type, "int") || names_equal(skip_spaces(type), "signed") || names_equal(skip_spaces(type), "unsigned")) {
         if (backend_is_aarch64(state)) {
-            return emit_instruction(state, is_unsigned ? "uxtw x0, w0" : "sxtw x0, w0");
+            return arm_regs(state, is_unsigned ? A64_UXTW : A64_SXTW, 1, 0, 0, 0, 0);
         }
         return emit_instruction(state, is_unsigned ? "movl %eax, %eax" : "movslq %eax, %rax");
     }
@@ -1530,9 +946,7 @@ static int emit_switch_dispatch(BackendState *state,
 
     ExprParser probe;
     char selector[128];
-    probe.state = state;
-    probe.cursor = expr;
-    expr_next(&probe);
+    expr_begin(&probe, state, expr);
     expr_value_type(&probe, selector, 1);
     int narrow = type_storage_bytes_text(state, selector) <= 4;
     if (emit_expression(state, expr) != 0) {
@@ -1564,8 +978,8 @@ static int emit_switch_dispatch(BackendState *state,
             int arm = backend_is_aarch64(state);
             if (rt_parse_uint(case_expr, &value) ||
                 emit_load_immediate_register(state, arm ? "x1" : "%rcx", (long long)value) ||
-                emit_instruction(state, arm ? (narrow ? "cmp w0, w1" : "cmp x0, x1") :
-                                              (narrow ? "cmpl %ecx, %eax" : "cmpq %rcx, %rax")) ||
+                (arm ? arm_regs(state, A64_CMP, !narrow, 0, 1, 0, 0) :
+                       emit_instruction(state, narrow ? "cmpl %ecx, %eax" : "cmpq %rcx, %rax")) ||
                 emit_jump_to_label(state, arm ? "b.eq" : "je", case_label)) return -1;
             context->case_count += 1U;
         } else if (depth == 1 && starts_with(scan_line, "default")) {
@@ -1584,25 +998,22 @@ static int emit_switch_dispatch(BackendState *state,
     return 0;
 }
 
-static int emit_decl_instruction(BackendState *state, const char *line) {
-    char storage[16];
-    char kind[16];
-    char type_text[128];
-    char name[COMPILER_IR_NAME_CAPACITY];
+static int emit_decl_instruction(BackendState *state, const IrInstruction *op) {
+    const char *type_text = op->type;
+    const char *name = op->name;
     int is_array;
     int slot_size;
     int pointer_depth;
     int char_based;
     int prefers_word_index;
 
-    parse_decl_line(line, storage, sizeof(storage), kind, sizeof(kind), type_text, sizeof(type_text), name, sizeof(name));
     is_array = decl_requires_object_storage(type_text);
     slot_size = decl_slot_size(state, type_text);
     pointer_depth = decl_pointer_depth(type_text);
     char_based = decl_char_based(type_text);
     prefers_word_index = should_prefer_word_index(name, type_text);
 
-    if (names_equal(storage, "param") && text_contains(type_text, "[")) {
+    if (op->storage == IR_PARAM && text_contains(type_text, "[")) {
         is_array = 0;
         if (pointer_depth == 0) {
             pointer_depth = 1;
@@ -1610,7 +1021,7 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         slot_size = backend_stack_slot_size(state);
     }
 
-    if (names_equal(storage, "param")) {
+    if (op->storage == IR_PARAM) {
         const char x86_arg_regs[][5] = {"%rdi", "%rsi", "%rdx", "%rcx", "%r8", "%r9"};
         const char aarch64_arg_regs[][3] = {"x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"};
         char asm_line[128];
@@ -1637,27 +1048,19 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
             if (allocate_local(state, name, type_text, small, 1, 0, 0, 1) ||
                 emit_local_address(state, state->locals[find_local(state, name)].offset, "x10")) return -1;
             if (on_stack) {
-                rt_copy_string(asm_line, sizeof(asm_line), "add x9, x29, #");
-                rt_unsigned_to_string((unsigned int)stack_offset, asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line));
-                if (emit_instruction(state, asm_line)) return -1;
+                if (arm_immediate(state, A64_ADD, 1, 9, 29, stack_offset)) return -1;
                 if (small == 16)
-                    return emit_instruction(state, "ldp x0, x1, [x9]") || emit_instruction(state, "stp x0, x1, [x10]") ? -1 : 0;
-                if (small == 12)
-                    return emit_instruction(state, "ldr x0, [x9]") || emit_instruction(state, "str x0, [x10]") ||
-                           emit_instruction(state, "ldr w0, [x9, #8]") || emit_instruction(state, "str w0, [x10, #8]") ? -1 : 0;
-                return emit_instruction(state, small == 8 ? "ldr x0, [x9]" : "ldr w0, [x9]") ||
-                       emit_instruction(state, small == 8 ? "str x0, [x10]" : "str w0, [x10]") ? -1 : 0;
+                    return arm_pair(state, 0, 0, 1, 9, 0, A64_OFFSET) || arm_pair(state, 1, 0, 1, 10, 0, A64_OFFSET) ? -1 : 0;
+                int width = small == 4 ? 4 : 8;
+                if (arm_memory(state, 0, width, 0, 9, ARM_NO_REG, 0) ||
+                    arm_memory(state, 1, width, 0, 10, ARM_NO_REG, 0)) return -1;
+                if (small != 12) return 0;
+                if (arm_memory(state, 0, 4, 0, 9, ARM_NO_REG, 8)) return -1;
+                return arm_memory(state, 1, 4, 0, 10, ARM_NO_REG, 8);
             }
-            if (small == 12) {
-                rt_copy_string(asm_line, sizeof(asm_line), "str w1, [x10, #8]");
-                asm_line[5] = (char)('1' + index);
-                if (emit_instruction(state, asm_line)) return -1;
-            }
-            rt_copy_string(asm_line, sizeof(asm_line), small == 16 ? "stp x0, x1, [x10]" :
-                           small >= 8 ? "str x0, [x10]" : "str w0, [x10]");
-            asm_line[5] = (char)('0' + index);
-            if (small == 16) asm_line[9] = (char)('1' + index);
-            return emit_instruction(state, asm_line);
+            if (small == 16) return arm_pair(state, 1, index, index + 1, 10, 0, A64_OFFSET);
+            if (small == 12 && arm_memory(state, 1, 4, index + 1, 10, ARM_NO_REG, 8)) return -1;
+            return arm_memory(state, 1, small == 4 ? 4 : 8, index, 10, ARM_NO_REG, 0);
         }
         if (backend_is_aarch64(state) && (double_param ? state->xmm_param_count : index) >= 8) {
             stack_width = arm_arg_size(state, type_text);
@@ -1678,10 +1081,7 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
             int offset = state->locals[find_local(state, name)].offset;
             if (backend_is_aarch64(state)) {
                 if (emit_local_address(state, offset, "x10")) return -1;
-                rt_copy_string(asm_line, sizeof(asm_line), "stp x0, x1, [x10]");
-                asm_line[5] = (char)('0' + index);
-                asm_line[9] = (char)('1' + index);
-                return emit_instruction(state, asm_line);
+                return arm_pair(state, 1, index, index + 1, 10, 0, A64_OFFSET);
             }
             if (emit_local_address(state, offset, "%r11")) return -1;
             for (int i = 0; i < 2; ++i) {
@@ -1708,19 +1108,10 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
             if (allocate_local(state, name, type_text, slot_size, is_array, pointer_depth, char_based, prefers_word_index))
                 return -1;
             if (stack_offset) {
-                const char *load = stack_width == 1 ? "ldrb w11" : stack_width == 2 ? "ldrh w11" :
-                                   stack_width == 4 ? "ldr w11" : "ldr x11";
-                rt_copy_string(asm_line, sizeof(asm_line), load);
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", [x29, #");
-                rt_unsigned_to_string((unsigned int)stack_offset, asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line));
-                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-            } else {
-                rt_copy_string(asm_line, sizeof(asm_line), "fmov x11, d0");
-                asm_line[11] = (char)('0' + state->xmm_param_count);
-            }
-            if (emit_instruction(state, asm_line) ||
-                emit_local_address(state, state->locals[find_local(state, name)].offset, "x10") ||
-                emit_instruction(state, "str x11, [x10]")) return -1;
+                if (arm_memory(state, 0, stack_width, 11, 29, ARM_NO_REG, stack_offset)) return -1;
+            } else if (arm_float(state, A64_FROM_DOUBLE, 11, state->xmm_param_count, 0)) return -1;
+            if (emit_local_address(state, state->locals[find_local(state, name)].offset, "x10") ||
+                arm_memory(state, 1, 8, 11, 10, ARM_NO_REG, 0)) return -1;
             if (double_param) ++state->xmm_param_count;
             else ++state->gpr_param_count;
             ++state->param_count;
@@ -1798,34 +1189,21 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
                 return -1;
             }
             local_index = find_local(state, name);
+            if (backend_is_aarch64(state)) {
+                if (index < max_register_params) {
+                    if (index && arm_regs(state, A64_MOV, 1, 0, index, 0, 0)) return -1;
+                } else if (arm_memory(state, 0, 8, 0, 29, ARM_NO_REG, stack_offset)) return -1;
+                ++state->param_count;
+                ++state->gpr_param_count;
+                return arm_frame_store(state, 0, state->locals[local_index].offset);
+            }
             rt_unsigned_to_string((unsigned long long)state->locals[local_index].offset, offset_text, sizeof(offset_text));
             {
                 if (index < max_register_params) {
-                    if (backend_is_aarch64(state)) {
-                        if (!names_equal(aarch64_arg_regs[index], "x0")) {
-                            rt_copy_string(asm_line, sizeof(asm_line), "mov x0, ");
-                            rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), aarch64_arg_regs[index]);
-                            if (emit_instruction(state, asm_line) != 0) {
-                                return -1;
-                            }
-                        }
-                    } else {
-                        rt_copy_string(asm_line, sizeof(asm_line), "movq ");
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), x86_arg_regs[index]);
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", %rax");
-                        if (emit_instruction(state, asm_line) != 0) {
-                            return -1;
-                        }
-                    }
-                } else if (backend_is_aarch64(state)) {
-                    char stack_text[32];
-                    rt_unsigned_to_string(stack_offset, stack_text, sizeof(stack_text));
-                    rt_copy_string(asm_line, sizeof(asm_line), "ldr x0, [x29, #");
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), stack_text);
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-                    if (emit_instruction(state, asm_line) != 0) {
-                        return -1;
-                    }
+                    rt_copy_string(asm_line, sizeof(asm_line), "movq ");
+                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), x86_arg_regs[index]);
+                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", %rax");
+                    if (emit_instruction(state, asm_line)) return -1;
                 } else {
                     unsigned long long stack_offset = 16ULL + (unsigned long long)(index - max_register_params) * 8ULL;
                     char stack_text[32];
@@ -1837,18 +1215,7 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
                         return -1;
                     }
                 }
-                if (backend_is_aarch64(state)) {
-                    if (state->locals[local_index].offset <= 255) {
-                        rt_copy_string(asm_line, sizeof(asm_line), "stur x0, [x29, #-");
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-                    } else {
-                        if (emit_local_address(state, state->locals[local_index].offset, "x10") != 0) {
-                            return -1;
-                        }
-                        rt_copy_string(asm_line, sizeof(asm_line), "str x0, [x10]");
-                    }
-                } else {
+                {
                     /* Preserve arguments whose declarations have not been lowered yet. */
                     int bytes = lookup_aggregate_size(state, type_text);
                     if (bytes <= 0 || bytes > slot_size) {
@@ -1878,30 +1245,18 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
             int local_index = find_local(state, name);
             int max_register_params = backend_register_arg_limit(state);
             char offset_text[32];
+            if (backend_is_aarch64(state)) {
+                ++state->param_count;
+                ++state->gpr_param_count;
+                return arm_frame_store(state, index, state->locals[local_index].offset);
+            }
             rt_unsigned_to_string((unsigned long long)state->locals[local_index].offset, offset_text, sizeof(offset_text));
             if (index < max_register_params) {
-                if (backend_is_aarch64(state)) {
-                    if (state->locals[local_index].offset <= 255) {
-                        rt_copy_string(asm_line, sizeof(asm_line), "stur ");
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), aarch64_arg_regs[index]);
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", [x29, #-");
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "]");
-                    } else {
-                        if (emit_local_address(state, state->locals[local_index].offset, "x10") != 0) {
-                            return -1;
-                        }
-                        rt_copy_string(asm_line, sizeof(asm_line), "str ");
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), aarch64_arg_regs[index]);
-                        rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", [x10]");
-                    }
-                } else {
-                    rt_copy_string(asm_line, sizeof(asm_line), "movq ");
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), x86_arg_regs[index]);
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", -");
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
-                    rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "(%rbp)");
-                }
+                rt_copy_string(asm_line, sizeof(asm_line), "movq ");
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), x86_arg_regs[index]);
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), ", -");
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), offset_text);
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), "(%rbp)");
             } else {
                 unsigned long long stack_offset = 16ULL + (unsigned long long)(index - max_register_params) * 8ULL;
                 char stack_text[32];
@@ -1925,7 +1280,7 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         return 0;
     }
 
-    if (names_equal(storage, "local")) {
+    if (op->storage == IR_LOCAL) {
         int local_decl_index = state->local_decl_count;
         BackendFunctionName *function_info = lookup_function_info(state, state->current_function);
 
@@ -1946,19 +1301,15 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         }
         return allocate_local(state, name, type_text, slot_size, is_array, pointer_depth, char_based, prefers_word_index);
     }
-    if (names_equal(storage, "local_static")) {
+    if (op->storage == IR_STATIC_LOCAL) {
         char static_symbol[COMPILER_IR_NAME_CAPACITY];
         build_static_local_symbol_name(state, state->current_function, name, static_symbol, sizeof(static_symbol));
         int global = find_global(state, static_symbol);
         if (global >= 0) {
-            rt_copy_string(type_text, sizeof(type_text), state->globals[global].type_text);
+            type_text = state->globals[global].type_text;
             slot_size = decl_slot_size(state, type_text);
         }
         return allocate_static_local(state, name, static_symbol, type_text, slot_size, is_array, pointer_depth, char_based, prefers_word_index);
-    }
-
-    if (names_equal(kind, "func")) {
-        return add_function_name(state, name, !names_equal(storage, "static"), type_text);
     }
 
     return 0;
@@ -1976,7 +1327,7 @@ typedef struct {
     size_t early_step;
     const char *test;
     char body[COMPILER_IR_NAME_CAPACITY];
-    char expression[COMPILER_IR_LINE_CAPACITY];
+    IrRange condition;
 } ArmLoop;
 
 static int emit_label(BackendState *state, const char *name) {
@@ -1991,13 +1342,12 @@ static int emit_label(BackendState *state, const char *name) {
    original test label as the entry/continue target, including zero trips. */
 static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
     const CompilerIr *ir = state->ir;
-    const char *test = ir->lines[i] + 6;
+    const IrInstruction *header = &ir->instructions[i];
+    const char *test = header->name;
     if (loop->latch || i + 3 >= ir->count ||
         (!starts_with(test, "for") && !starts_with(test, "while")) ||
-        !starts_with(ir->lines[i+1], "brfalse ")) return 0;
-    const char *expr = ir->lines[i+1] + 8;
-    const char *arrow = find_ir_separator_outside_quotes(expr, " -> ");
-    if (!arrow || (size_t)(arrow - expr) >= sizeof(loop->expression)) return 0;
+        header[1].op != IR_BRANCH) return 0;
+    const char *exit = header[1].name;
     size_t j = i + 2;
     int depth = 0;
     for (; j + 1 < ir->count && j - i <= 32; ++j) {
@@ -2006,35 +1356,35 @@ static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
         if (starts_with(line, "scope-enter")) ++depth;
         if (starts_with(line, "scope-exit") && --depth < 0) return 0;
         if (!depth && starts_with(line, "jump ") && names_equal(line + 5, test) &&
-            starts_with(ir->lines[j+1], "label ") && names_equal(ir->lines[j+1] + 6, arrow + 4)) break;
+            starts_with(ir->lines[j+1], "label ") && names_equal(ir->lines[j+1] + 6, exit)) break;
     }
     if (j + 1 >= ir->count || j - i > 32) return 0;
-    memcpy(loop->expression, expr, (size_t)(arrow - expr));
-    loop->expression[arrow - expr] = '\0';
-    if (!arm_try_scalar(state, loop->expression, 0, test, ARM_TEST_ONLY)) return 0;
+    loop->condition.first = header[1].operands;
+    loop->condition.stop = 0;
+    if (!arm_try_scalar(state, loop->condition, 0, test, ARM_TEST_ONLY)) return 0;
     /* In a first-match scan the common path goes back to the increment.
        Put it before the test to avoid taking two branches on every miss. */
     if (j == i + 6 && starts_with(ir->lines[i+2], "brfalse ") &&
         starts_with(ir->lines[i+3], "ret ") && starts_with(ir->lines[i+4], "label ") &&
         starts_with(ir->lines[i+5], "eval ")) {
-        const char *miss = find_ir_separator_outside_quotes(ir->lines[i+2] + 8, " -> ");
-        const char *step = ir->lines[i+5] + 5;
-        if (miss && names_equal(miss + 4, ir->lines[i+4] + 6)) {
-            if (emit_jump_to_label(state, "b", test) || emit_label(state, miss + 4)) return -1;
+        const char *miss = header[2].name;
+        IrRange step = {header[5].operands, 0};
+        if (names_equal(miss, header[4].name)) {
+            if (arm_branch(state, A64_ALWAYS, test) || emit_label(state, miss)) return -1;
             int handled = arm_try_scalar(state, step, 0, 0, ARM_DISCARD);
-            if (handled < 0 || (!handled && emit_expression(state, step)) || emit_label(state, test) ||
-                arm_try_scalar(state, loop->expression, 0, arrow + 4, ARM_VALUE) != 1) return -1;
+            if (handled < 0 || (!handled && emit_expression_range(state, step)) || emit_label(state, test) ||
+                arm_try_scalar(state, loop->condition, 0, exit, ARM_VALUE) != 1) return -1;
             loop->early_step = i + 4;
             return 1;
         }
     }
     if (!(ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE) &&
-        arm_vector_loop(state, i + 2, j, loop->expression, test) < 0) return -1;
+        arm_vector_loop(state, i + 2, j, test) < 0) return -1;
     loop->latch = j;
     loop->test = test;
     rt_copy_string(loop->body, sizeof(loop->body), "body_");
     rt_unsigned_to_string(i, loop->body + 5, sizeof(loop->body) - 5);
-    return emit_jump_to_label(state, "b", test) || emit_label(state, loop->body) ? -1 : 1;
+    return arm_branch(state, A64_ALWAYS, test) || emit_label(state, loop->body) ? -1 : 1;
 }
 
 static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtArena *literals) {
@@ -2052,6 +1402,10 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
     state.block_cache_local = -1;
     state.current_ir_index = -1;
 
+    if (ir->count && !ir->instructions) {
+        backend_set_error(backend, "expected finalized IR");
+        return -1;
+    }
     if (prescan_ir(&state, ir) != 0) {
         return -1;
     }
@@ -2067,7 +1421,9 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
 
     for (i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
+        const IrInstruction *op = &ir->instructions[i];
         state.current_ir_index = (int)i;
+        IrRange range = {ir->instructions[i].operands, 0};
         if (loop.early_step && i == loop.early_step) {
             i += 2;
             loop.early_step = 0;
@@ -2083,14 +1439,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
         if (starts_with(line, "func ")) {
-            char name[COMPILER_IR_NAME_CAPACITY];
-            size_t j = 5;
-            size_t out = 0;
-            while (line[j] != '\0' && !(line[j] == ' ' && line[j + 1] == ':') && out + 1 < sizeof(name)) {
-                name[out++] = line[j++];
-            }
-            name[out] = '\0';
-            if (begin_function(&state, name) != 0) {
+            if (begin_function(&state, op->name) != 0) {
                 return -1;
             }
             backend_invalidate_block_cache(&state);
@@ -2113,34 +1462,32 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
-        if (starts_with(line, "scope-enter")) {
+        if (op->op == IR_ENTER) {
             if (enter_local_scope(&state) != 0) {
                 return -1;
             }
             continue;
         }
 
-        if (starts_with(line, "scope-exit")) {
+        if (op->op == IR_EXIT) {
             exit_local_scope(&state);
             continue;
         }
 
-        if (starts_with(line, "decl ")) {
-            if (emit_decl_instruction(&state, line) != 0) {
+        if (op->op == IR_DECL) {
+            if (emit_decl_instruction(&state, op) != 0) {
                 return -1;
             }
             continue;
         }
 
-        if (starts_with(line, "store ")) {
-            char name[COMPILER_IR_NAME_CAPACITY];
-            const char *expr = line + 6;
-
-            expr = extract_store_name(expr, name, sizeof(name));
+        if (op->op == IR_STORE) {
+            const char *name = op->name;
+            const char *expr = op->expression;
 
             const char *store_type = lookup_name_type_text(&state, name);
             if (backend_is_aarch64(&state) && !names_equal(store_type, "_Bool") && !names_equal(store_type, "double")) {
-                int handled = arm_try_scalar(&state, expr, name, 0, ARM_VALUE);
+                int handled = arm_try_scalar(&state, range, name, 0, ARM_VALUE);
                 if (handled < 0) return -1;
                 if (handled) continue;
             }
@@ -2219,8 +1566,8 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
-        if (starts_with(line, "eval ")) {
-            if (is_void_discard_identifier_expr(line + 5) && !compiler_ir_mentions_volatile(ir, line)) {
+        if (op->op == IR_EVAL) {
+            if (is_void_discard_identifier_expr(op->expression) && !compiler_ir_mentions_volatile(ir, line)) {
                 continue;
             }
             if (backend_is_aarch64(&state)) {
@@ -2230,12 +1577,12 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                     i += (size_t)scheduled - 1;
                     continue;
                 }
-                int handled = arm_try_scalar(&state, line + 5, 0, 0, ARM_DISCARD);
+                int handled = arm_try_scalar(&state, range, 0, 0, ARM_DISCARD);
                 if (handled < 0) return -1;
                 if (handled) continue;
             }
             {
-                int u128_eval = emit_u128_eval_expression(&state, line + 5);
+                int u128_eval = emit_u128_eval_expression(&state, op->expression);
                 if (u128_eval < 0) {
                     backend_set_error_with_line(backend, compiler_backend_error_message(backend), line);
                     return -1;
@@ -2244,7 +1591,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                     continue;
                 }
             }
-            if (emit_expression(&state, line + 5) != 0) {
+            if (emit_expression(&state, op->expression) != 0) {
                 backend_set_error_with_line(backend, compiler_backend_error_message(backend), line);
                 return -1;
             }
@@ -2271,8 +1618,8 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
-        if (starts_with(line, "ret")) {
-            const char *expr = skip_spaces(line + 3);
+        if (op->op == IR_RETURN) {
+            const char *expr = op->expression ? op->expression : "";
             int normalized = 0;
             if (function_returns_object(&state, state.current_function)) {
                 if (expr[0] != '\0') {
@@ -2299,7 +1646,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             } else {
                 const char *type = function_return_type(&state, state.current_function);
                 int handled = backend_is_aarch64(&state) && !names_equal(type, "double") && !names_equal(type, "_Bool")
-                    ? arm_try_scalar(&state, expr, 0, 0, ARM_VALUE) : 0;
+                    ? arm_try_scalar(&state, range, 0, 0, ARM_VALUE) : 0;
                 if (handled < 0 || (!handled && emit_converted_expression(&state, expr, type))) return -1;
                 normalized = handled == 2;
             }
@@ -2310,7 +1657,8 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 return -1;
             }
             if (names_equal(function_return_type(&state, state.current_function), "double") &&
-                emit_instruction(&state, backend_is_aarch64(&state) ? "fmov d0, x0" : "movq %rax, %xmm0") != 0) {
+                (backend_is_aarch64(&state) ? arm_float(&state, A64_TO_DOUBLE, 0, 0, 0) :
+                 emit_instruction(&state, "movq %rax, %xmm0")) != 0) {
                 return -1;
             }
             if (emit_function_return(&state) != 0) {
@@ -2321,7 +1669,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
 
         if (starts_with(line, "switch ")) {
             backend_invalidate_block_cache(&state);
-            if (emit_switch_dispatch(&state, ir, i, skip_spaces(line + 6)) != 0) {
+            if (emit_switch_dispatch(&state, ir, i, op->expression) != 0) {
                 backend_set_error_with_line(backend, compiler_backend_error_message(backend), line);
                 return -1;
             }
@@ -2384,41 +1732,27 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
-        if (starts_with(line, "brfalse ")) {
-            const char *arrow = line + 8;
-            char expr[COMPILER_IR_LINE_CAPACITY];
-            char label[COMPILER_IR_NAME_CAPACITY];
-            size_t out = 0;
-
-            const char *separator = find_ir_separator_outside_quotes(arrow, " -> ");
-            if (separator == 0) {
-                backend_set_error_with_line(backend, "malformed branch instruction in backend", line);
-                return -1;
-            }
-            while (arrow < separator && out + 1 < sizeof(expr)) {
-                expr[out++] = *arrow++;
-            }
-            expr[out] = '\0';
-            rt_copy_string(label, sizeof(label), skip_spaces(separator + 4));
+        if (op->op == IR_BRANCH) {
+            const char *label = op->name;
             if (backend_is_aarch64(&state)) {
                 if (i + 2 < ir->count && starts_with(ir->lines[i+1], "eval ++") &&
                     starts_with(ir->lines[i+2], "label ") && names_equal(ir->lines[i+2] + 6, label)) {
-                    int merged = arm_try_scalar(&state, expr, skip_spaces(ir->lines[i+1] + 7), 0, ARM_INCREMENT);
+                    int merged = arm_try_scalar(&state, range, skip_spaces(ir->lines[i+1] + 7), 0, ARM_INCREMENT);
                     if (merged < 0) return -1;
                     if (merged) { ++i; continue; }
                 }
             }
-            if (emit_branch_false(&state, expr, label) != 0) {
+            if (emit_branch_false(&state, op->operands, label) != 0) {
                 return -1;
             }
             continue;
         }
 
-        if (starts_with(line, "jump ")) {
+        if (op->op == IR_JUMP) {
             char asm_label[96];
             if (loop.latch && loop.latch == i) {
                 if (emit_label(&state, loop.test) ||
-                    arm_try_scalar(&state, loop.expression, 0, loop.body, ARM_BACKEDGE) != 1) {
+                    arm_try_scalar(&state, loop.condition, 0, loop.body, ARM_BACKEDGE) != 1) {
                     backend_set_error(backend, "failed to lower AArch64 loop test");
                     return -1;
                 }
@@ -2433,7 +1767,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
-        if (starts_with(line, "label ")) {
+        if (op->op == IR_LABEL) {
             if (backend_is_aarch64(&state)) {
                 int rotated = arm_begin_loop(&state, i, &loop);
                 if (rotated < 0) return -1;

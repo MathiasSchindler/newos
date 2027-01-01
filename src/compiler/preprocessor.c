@@ -21,12 +21,28 @@ typedef struct {
     int depth;
 } PreprocessorExprParser;
 
+/* A lexical summary of one unmodified, newline-terminated source line. */
+struct CompilerPlainLine {
+    unsigned long long initials;
+    size_t length;
+};
+
+/* 1 may continue an identifier; 2 may also start one. */
+static const unsigned char identifier_class[256] = {
+    ['0'] = 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    ['A'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['N'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['_'] = 2,
+    ['a'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    ['n'] = 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2
+};
+
 static int is_identifier_start(char ch) {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_';
+    return identifier_class[(unsigned char)ch] == 2;
 }
 
 static int is_identifier_continue(char ch) {
-    return is_identifier_start(ch) || (ch >= '0' && ch <= '9');
+    return identifier_class[(unsigned char)ch] != 0;
 }
 
 static size_t text_length(const char *text) {
@@ -50,9 +66,10 @@ static int append_char(CompilerSource *source_out, size_t *offset, char ch) {
     return 0;
 }
 
-static int append_text(CompilerSource *source_out, size_t *offset, const char *text) {
-    size_t length = text_length(text);
-
+static int append_span(CompilerSource *source_out, size_t *offset, const char *text, size_t length) {
+    if (length == 0) {
+        return 0;
+    }
     if (*offset + length >= sizeof(source_out->data)) {
         return -1;
     }
@@ -131,7 +148,11 @@ static void trim_trailing_spaces(char *text) {
 }
 
 static int path_exists(const char *path) {
-    int fd = platform_open_read(path);
+    int fd;
+    if (compiler_source_cache_lookup(path) != 0) {
+        return 1;
+    }
+    fd = platform_open_read(path);
     if (fd < 0) {
         return 0;
     }
@@ -180,62 +201,43 @@ static int expand_text(
     CompilerSource *source_out,
     size_t *offset,
     int depth,
-    int *in_block_comment
+    int *in_block_comment,
+    struct CompilerPlainLine *plain
 );
 
-static int find_macro(const CompilerPreprocessor *preprocessor, const char *name) {
-    const char *original_name = name;
-    unsigned int hash = 2166136261U;
-    size_t bucket;
-    size_t probe;
-
-    while (name != 0 && *name != '\0') {
-        hash ^= (unsigned int)(unsigned char)*name++;
-        hash *= 16777619U;
-    }
-    bucket = (size_t)(hash & (unsigned int)(COMPILER_MACRO_INDEX_CAPACITY - 1U));
-
-    for (probe = 0; probe < COMPILER_MACRO_INDEX_CAPACITY; ++probe) {
-        unsigned int stored = preprocessor->macro_index[bucket];
-        int index;
-
-        if (stored == 0U) {
-            return -1;
-        }
-        index = (int)stored - 1;
-        if (index >= 0 && (size_t)index < preprocessor->macro_count &&
-            preprocessor->macros[index].defined && names_equal(preprocessor->macros[index].name, original_name)) {
-            return index;
-        }
-        bucket = (bucket + 1U) & (COMPILER_MACRO_INDEX_CAPACITY - 1U);
-    }
-
-    return -1;
+static unsigned long long initial_bit(char ch) {
+    return 1ULL << ((unsigned int)ch & 63U);
 }
 
-static void remember_macro_index(CompilerPreprocessor *preprocessor, const char *name, unsigned int index) {
-    const char *original_name = name;
+static size_t macro_bucket(const CompilerPreprocessor *preprocessor, const char *name, size_t length) {
     unsigned int hash = 2166136261U;
     size_t bucket;
-    size_t probe;
+    size_t i;
 
-    while (name != 0 && *name != '\0') {
-        hash ^= (unsigned int)(unsigned char)*name++;
+    for (i = 0; i < length; ++i) {
+        hash ^= (unsigned int)(unsigned char)name[i];
         hash *= 16777619U;
     }
     bucket = (size_t)(hash & (unsigned int)(COMPILER_MACRO_INDEX_CAPACITY - 1U));
 
-    for (probe = 0; probe < COMPILER_MACRO_INDEX_CAPACITY; ++probe) {
-        unsigned int stored = preprocessor->macro_index[bucket];
-        int existing = (int)stored - 1;
-
-        if (stored == 0U ||
-            (existing >= 0 && (size_t)existing < preprocessor->macro_count && names_equal(preprocessor->macros[existing].name, original_name))) {
-            preprocessor->macro_index[bucket] = index + 1U;
-            return;
+    /* At most COMPILER_MAX_MACROS slots are occupied, including #undef holes. */
+    while (preprocessor->macro_index[bucket] != 0U) {
+        const CompilerMacro *macro = &preprocessor->macros[preprocessor->macro_index[bucket] - 1U];
+        if (macro->defined && length < sizeof(macro->name) &&
+            rt_strncmp(macro->name, name, length) == 0 && macro->name[length] == '\0') {
+            break;
         }
         bucket = (bucket + 1U) & (COMPILER_MACRO_INDEX_CAPACITY - 1U);
     }
+    return bucket;
+}
+
+static int find_macro_span(const CompilerPreprocessor *preprocessor, const char *name, size_t length) {
+    return (int)preprocessor->macro_index[macro_bucket(preprocessor, name, length)] - 1;
+}
+
+static int find_macro(const CompilerPreprocessor *preprocessor, const char *name) {
+    return find_macro_span(preprocessor, name, text_length(name));
 }
 
 static void copy_trimmed_slice(const char *start, size_t length, char *buffer, size_t buffer_size) {
@@ -467,7 +469,7 @@ static int try_expand_builtin_macro(CompilerPreprocessor *preprocessor,
     }
 
     *index_inout = end;
-    if (expand_text(preprocessor, replacement, source_out, offset, depth + 1, &nested_block_comment) != 0) {
+    if (expand_text(preprocessor, replacement, source_out, offset, depth + 1, &nested_block_comment, 0) != 0) {
         return -1;
     }
     (void)in_block_comment;
@@ -491,6 +493,8 @@ static int could_be_builtin_macro(const char *input, size_t index) {
 
 void compiler_preprocessor_init(CompilerPreprocessor *preprocessor) {
     preprocessor->include_dir_count = preprocessor->macro_count = 0;
+    /* Include the builtins recognized by could_be_builtin_macro. */
+    preprocessor->macro_initials = initial_bit('W') | initial_bit('S') | initial_bit('F');
     rt_memset(preprocessor->macro_index, 0, sizeof(preprocessor->macro_index));
     preprocessor->error_path[0] = preprocessor->error_message[0] = '\0';
     preprocessor->error_line = 0;
@@ -510,33 +514,14 @@ int compiler_preprocessor_add_include_dir(CompilerPreprocessor *preprocessor, co
     return 0;
 }
 
-int compiler_preprocessor_define(CompilerPreprocessor *preprocessor, const char *name, const char *value) {
-    int index = find_macro(preprocessor, name);
-
-    if (index < 0) {
-        if (preprocessor->macro_count >= COMPILER_MAX_MACROS) {
-            return -1;
-        }
-        index = (int)preprocessor->macro_count;
-        preprocessor->macro_count += 1U;
-    }
-
-    rt_copy_string(preprocessor->macros[index].name, sizeof(preprocessor->macros[index].name), name);
-    rt_copy_string(preprocessor->macros[index].value, sizeof(preprocessor->macros[index].value), value != 0 ? value : "");
-    preprocessor->macros[index].parameter_name[0] = '\0';
-    preprocessor->macros[index].parameter_count = 0U;
-    preprocessor->macros[index].defined = 1;
-    preprocessor->macros[index].is_function_like = 0;
-    remember_macro_index(preprocessor, name, (unsigned int)index);
-    return 0;
-}
-
-static int define_function_like_macro(CompilerPreprocessor *preprocessor,
-                                      const char *name,
-                                      char parameter_names[][COMPILER_MACRO_NAME_CAPACITY],
-                                      size_t parameter_count,
-                                      const char *value) {
-    int index = find_macro(preprocessor, name);
+static int define_macro(CompilerPreprocessor *preprocessor,
+                        const char *name,
+                        char parameter_names[][COMPILER_MACRO_NAME_CAPACITY],
+                        size_t parameter_count,
+                        const char *value) {
+    size_t bucket = macro_bucket(preprocessor, name, text_length(name));
+    int index = (int)preprocessor->macro_index[bucket] - 1;
+    CompilerMacro *macro;
     size_t parameter_index;
 
     if (index < 0) {
@@ -545,26 +530,26 @@ static int define_function_like_macro(CompilerPreprocessor *preprocessor,
         }
         index = (int)preprocessor->macro_count;
         preprocessor->macro_count += 1U;
+        preprocessor->macro_index[bucket] = (unsigned int)index + 1U;
+        /* #undef need not clear bits; false positives just use the normal lookup. */
+        preprocessor->macro_initials |= initial_bit(name[0]);
     }
 
-    rt_copy_string(preprocessor->macros[index].name, sizeof(preprocessor->macros[index].name), name);
-    rt_copy_string(preprocessor->macros[index].value, sizeof(preprocessor->macros[index].value), value != 0 ? value : "");
-    preprocessor->macros[index].parameter_name[0] = '\0';
-    preprocessor->macros[index].parameter_count = parameter_count;
-    for (parameter_index = 0U; parameter_index < parameter_count && parameter_index < 8U; ++parameter_index) {
-        rt_copy_string(preprocessor->macros[index].parameter_names[parameter_index],
-                       sizeof(preprocessor->macros[index].parameter_names[parameter_index]),
+    macro = &preprocessor->macros[index];
+    rt_copy_string(macro->name, sizeof(macro->name), name);
+    rt_copy_string(macro->value, sizeof(macro->value), value != 0 ? value : "");
+    macro->parameter_count = parameter_count;
+    for (parameter_index = 0U; parameter_index < parameter_count; ++parameter_index) {
+        rt_copy_string(macro->parameter_names[parameter_index], sizeof(macro->parameter_names[parameter_index]),
                        parameter_names[parameter_index]);
-        if (parameter_index == 0U) {
-            rt_copy_string(preprocessor->macros[index].parameter_name,
-                           sizeof(preprocessor->macros[index].parameter_name),
-                           parameter_names[parameter_index]);
-        }
     }
-    preprocessor->macros[index].defined = 1;
-    preprocessor->macros[index].is_function_like = 1;
-    remember_macro_index(preprocessor, name, (unsigned int)index);
+    macro->defined = 1;
+    macro->is_function_like = parameter_names != 0;
     return 0;
+}
+
+int compiler_preprocessor_define(CompilerPreprocessor *preprocessor, const char *name, const char *value) {
+    return define_macro(preprocessor, name, 0, 0U, value);
 }
 
 int compiler_preprocessor_undefine(CompilerPreprocessor *preprocessor, const char *name) {
@@ -578,7 +563,6 @@ int compiler_preprocessor_undefine(CompilerPreprocessor *preprocessor, const cha
     preprocessor->macros[index].is_function_like = 0;
     preprocessor->macros[index].name[0] = '\0';
     preprocessor->macros[index].value[0] = '\0';
-    preprocessor->macros[index].parameter_name[0] = '\0';
     preprocessor->macros[index].parameter_count = 0U;
     return 0;
 }
@@ -756,9 +740,12 @@ static int expand_text(
     CompilerSource *source_out,
     size_t *offset,
     int depth,
-    int *in_block_comment
+    int *in_block_comment,
+    struct CompilerPlainLine *plain
 ) {
     size_t i = 0;
+    size_t pending = 0;
+    unsigned long long initials = 0;
 
     if (depth > 16) {
         return -1;
@@ -766,32 +753,25 @@ static int expand_text(
 
     while (input[i] != '\0') {
         if (in_block_comment != 0 && *in_block_comment) {
+            while (input[i] != '\0' && !(input[i] == '*' && input[i + 1] == '/')) {
+                i += 1;
+            }
             if (input[i] == '*' && input[i + 1] == '/') {
                 *in_block_comment = 0;
                 i += 2;
                 if (append_char(source_out, offset, ' ') != 0) {
                     return -1;
                 }
-                continue;
             }
-            i += 1;
+            pending = i;
             continue;
         }
 
         if (input[i] == '"' || input[i] == '\'') {
             char quote = input[i++];
-            if (append_char(source_out, offset, quote) != 0) {
-                return -1;
-            }
             while (input[i] != '\0') {
-                if (append_char(source_out, offset, input[i]) != 0) {
-                    return -1;
-                }
                 if (input[i] == '\\' && input[i + 1] != '\0') {
                     i += 1;
-                    if (append_char(source_out, offset, input[i]) != 0) {
-                        return -1;
-                    }
                 } else if (input[i] == quote) {
                     i += 1;
                     break;
@@ -806,39 +786,54 @@ static int expand_text(
         }
 
         if (input[i] == '/' && input[i + 1] == '*') {
-            if (append_char(source_out, offset, ' ') != 0) {
+            if (append_span(source_out, offset, input + pending, i - pending) != 0 ||
+                append_char(source_out, offset, ' ') != 0) {
                 return -1;
             }
             if (in_block_comment != 0) {
                 *in_block_comment = 1;
             }
             i += 2;
+            pending = i;
             continue;
         }
 
         if (is_identifier_start(input[i])) {
-            char name[COMPILER_MACRO_NAME_CAPACITY];
-            size_t length = 0;
+            size_t start = i;
             int index;
-            int builtin_result = could_be_builtin_macro(input, i)
-                ? try_expand_builtin_macro(preprocessor, input, &i, source_out, offset, depth, in_block_comment)
-                : 0;
+            unsigned long long bit = initial_bit(input[i]);
+            int candidate = (preprocessor->macro_initials & bit) != 0;
+            initials |= bit;
 
-            if (builtin_result < 0) {
-                return -1;
+            if (candidate && could_be_builtin_macro(input, i)) {
+                int builtin_result;
+                if (append_span(source_out, offset, input + pending, i - pending) != 0) {
+                    return -1;
+                }
+                builtin_result = try_expand_builtin_macro(preprocessor, input, &i, source_out, offset, depth, in_block_comment);
+                pending = i;
+                if (builtin_result < 0) {
+                    return -1;
+                }
+                if (builtin_result > 0) {
+                    continue;
+                }
             }
-            if (builtin_result > 0) {
+
+            do {
+                i += 1;
+            } while (is_identifier_continue(input[i]) && i - start + 1U < COMPILER_MACRO_NAME_CAPACITY);
+            if (!candidate) {
                 continue;
             }
 
-            while (is_identifier_continue(input[i]) && length + 1 < sizeof(name)) {
-                name[length++] = input[i++];
-            }
-            name[length] = '\0';
-
-            index = find_macro(preprocessor, name);
+            index = find_macro_span(preprocessor, input + start, i - start);
             if (index >= 0) {
                 int nested_block_comment = 0;
+                if (append_span(source_out, offset, input + pending, start - pending) != 0) {
+                    return -1;
+                }
+                pending = start;
                 if (preprocessor->macros[index].is_function_like) {
                     char args[8][COMPILER_MAX_LINE_LENGTH];
                     char expanded[COMPILER_MAX_LINE_LENGTH];
@@ -851,44 +846,35 @@ static int expand_text(
                     }
                     if (input[call_cursor] != '(' ||
                         parse_macro_arguments(input, call_cursor, &end, args, sizeof(args) / sizeof(args[0]), &arg_count) != 0) {
-                        if (append_text(source_out, offset, name) != 0) {
-                            return -1;
-                        }
-                    } else {
-                        if (preprocessor->macros[index].parameter_count == 0U) {
-                            rt_copy_string(expanded, sizeof(expanded), preprocessor->macros[index].value);
-                        } else if (arg_count == preprocessor->macros[index].parameter_count &&
-                                   substitute_macro_parameter(&preprocessor->macros[index], args, arg_count, expanded, sizeof(expanded)) == 0) {
-                            /* substituted into expanded */
-                        } else {
-                            if (append_text(source_out, offset, name) != 0) {
-                                return -1;
-                            }
-                            continue;
-                        }
-                        i = end;
-                        if (expand_text(preprocessor, expanded, source_out, offset, depth + 1, &nested_block_comment) != 0) {
-                            return -1;
-                        }
+                        continue;
                     }
-                } else if (expand_text(preprocessor, preprocessor->macros[index].value, source_out, offset, depth + 1, &nested_block_comment) != 0) {
+                    if (preprocessor->macros[index].parameter_count == 0U) {
+                        rt_copy_string(expanded, sizeof(expanded), preprocessor->macros[index].value);
+                    } else if (arg_count != preprocessor->macros[index].parameter_count ||
+                               substitute_macro_parameter(&preprocessor->macros[index], args, arg_count, expanded, sizeof(expanded)) != 0) {
+                        continue;
+                    }
+                    i = end;
+                    if (expand_text(preprocessor, expanded, source_out, offset, depth + 1, &nested_block_comment, 0) != 0) {
+                        return -1;
+                    }
+                } else if (expand_text(preprocessor, preprocessor->macros[index].value, source_out, offset, depth + 1, &nested_block_comment, 0) != 0) {
                     return -1;
                 }
-            } else {
-                if (append_text(source_out, offset, name) != 0) {
-                    return -1;
-                }
+                pending = i;
             }
             continue;
         }
 
-        if (append_char(source_out, offset, input[i]) != 0) {
-            return -1;
-        }
         i += 1;
     }
 
-    return 0;
+    /* Replacements and block comments advance pending; // stops before NUL. */
+    if (plain != 0 && pending == 0 && input[i] == '\0') {
+        plain->initials = initials;
+        plain->length = i + 1U;
+    }
+    return append_span(source_out, offset, input + pending, i - pending);
 }
 
 static int resolve_include_path(
@@ -1095,7 +1081,7 @@ static int handle_directive(
                 return -1;
             }
             arg_cursor = skip_spaces(arg_cursor + 1);
-            if (define_function_like_macro(preprocessor, name, parameter_names, parameter_count, arg_cursor) != 0) {
+            if (define_macro(preprocessor, name, parameter_names, parameter_count, arg_cursor) != 0) {
                 set_error(preprocessor, path, line_no, "too many macros");
                 return -1;
             }
@@ -1159,7 +1145,12 @@ static int preprocess_file_internal(
     size_t *offset,
     int depth
 ) {
-    CompilerSource *loaded;
+    CompilerSource *loaded = 0;
+    CompilerCachedSource *cached;
+    const char *data;
+    size_t size;
+    size_t line_index = 0;
+    size_t plain_count = 0;
     CompilerConditionalFrame frames[COMPILER_MAX_CONDITIONAL_DEPTH];
     char current_dir[COMPILER_PATH_CAPACITY];
     unsigned long long line_no = 1;
@@ -1175,34 +1166,74 @@ static int preprocess_file_internal(
         return -1;
     }
 
-    loaded = (CompilerSource *)rt_malloc(sizeof(*loaded));
-    if (loaded == 0) {
-        set_error(preprocessor, path, line_no, "out of memory");
-        return -1;
+    cached = compiler_source_cache_lookup(path);
+    if (cached != 0) {
+        data = cached->data;
+        size = cached->size;
+    } else {
+        loaded = (CompilerSource *)rt_malloc(sizeof(*loaded));
+        if (loaded == 0) {
+            set_error(preprocessor, path, line_no, "out of memory");
+            return -1;
+        }
+        load_result = compiler_load_source(path, loaded);
+        if (load_result != 0) {
+            set_error(preprocessor, path, line_no, load_result == -2 ? "source file too large" : "cannot read source file");
+            rt_free(loaded);
+            return -1;
+        }
+        data = loaded->data;
+        size = loaded->size;
+        cached = compiler_source_cache_lookup(path);
     }
-
-    load_result = compiler_load_source(path, loaded);
-    if (load_result != 0) {
-        set_error(preprocessor, path, line_no, load_result == -2 ? "source file too large" : "cannot read source file");
-        rt_free(loaded);
-        return -1;
+    if (cached != 0 && depth > 0) {
+        /* Bound optional metadata to half the header size, even for tiny lines. */
+        plain_count = size / (2U * sizeof(struct CompilerPlainLine));
+        if (plain_count != 0 && cached->plain_lines == 0) {
+            size_t bytes = plain_count * sizeof(struct CompilerPlainLine);
+            cached->plain_lines = (struct CompilerPlainLine *)rt_malloc(bytes);
+            if (cached->plain_lines != 0) {
+                rt_memset(cached->plain_lines, 0, bytes);
+            } else {
+                plain_count = 0;
+            }
+        }
     }
 
     get_directory_name(path, current_dir, sizeof(current_dir));
 
-    while (pos < loaded->size) {
+    while (pos < size) {
         char line[COMPILER_MAX_LINE_LENGTH];
         const char *trimmed;
+        size_t start = pos;
+        struct CompilerPlainLine *plain = line_index < plain_count ? &cached->plain_lines[line_index] : 0;
         size_t line_length = 0;
         unsigned long long consumed_lines = 0;
         int continued;
 
-        do {
-            continued = 0;
-            while (pos < loaded->size && loaded->data[pos] != '\n' && line_length + 1 < sizeof(line)) {
-                line[line_length++] = loaded->data[pos++];
+        line_index += 1U;
+        /* Only raw bytes can be reused. Directives always run in this TU's state. */
+        if (plain != 0 && plain->length != 0 &&
+            (!active || (!in_block_comment && !(plain->initials & preprocessor->macro_initials)))) {
+            if (append_span(source_out, offset, active ? data + pos : "\n", active ? plain->length : 1U) != 0) {
+                set_error(preprocessor, path, line_no, "preprocessed output exceeds stage0 capacity");
+                result = -1;
+                break;
             }
-            if (pos < loaded->size && loaded->data[pos] == '\n') {
+            pos += plain->length;
+            line_no += 1U;
+            continue;
+        }
+
+        do {
+            size_t room = sizeof(line) - line_length - 1U;
+            size_t limit = size - pos < room ? size - pos : room;
+            size_t chunk = rt_find_byte(data + pos, limit, '\n');
+            memcpy(line + line_length, data + pos, chunk);
+            line_length += chunk;
+            pos += chunk;
+            continued = 0;
+            if (pos < size && data[pos] == '\n') {
                 pos += 1;
                 consumed_lines += 1ULL;
             }
@@ -1210,7 +1241,7 @@ static int preprocess_file_internal(
                 line_length -= 1U;
                 continued = 1;
             }
-        } while (continued && pos < loaded->size);
+        } while (continued && pos < size);
         line[line_length] = '\0';
 
         if (consumed_lines == 0ULL) {
@@ -1224,10 +1255,17 @@ static int preprocess_file_internal(
                 break;
             }
         } else if (active) {
-            if (expand_text(preprocessor, line, source_out, offset, 0, &in_block_comment) != 0 || append_char(source_out, offset, '\n') != 0) {
+            struct CompilerPlainLine summary;
+            summary.length = 0;
+            if (expand_text(preprocessor, line, source_out, offset, 0, &in_block_comment, &summary) != 0 ||
+                append_char(source_out, offset, '\n') != 0) {
                 set_error(preprocessor, path, line_no, "preprocessed output exceeds stage0 capacity");
                 result = -1;
                 break;
+            }
+            /* Exclude splices, embedded NULs, split lines and an unterminated EOF. */
+            if (plain != 0 && summary.length == pos - start && data[pos - 1U] == '\n') {
+                *plain = summary;
             }
         } else if (append_char(source_out, offset, '\n') != 0) {
             set_error(preprocessor, path, line_no, "preprocessed output exceeds stage0 capacity");
@@ -1238,7 +1276,9 @@ static int preprocess_file_internal(
         line_no += consumed_lines;
     }
 
-    rt_free(loaded);
+    if (loaded != 0) {
+        rt_free(loaded);
+    }
     return result;
 }
 

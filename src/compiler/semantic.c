@@ -56,14 +56,18 @@ static void set_error(CompilerSemantic *semantic, const char *message) {
     rt_copy_string(semantic->error_message, sizeof(semantic->error_message), message != 0 ? message : "semantic error");
 }
 
-static int find_symbol_from(const CompilerSemantic *semantic, const char *name, size_t start) {
-    size_t i = semantic->symbol_count;
+static unsigned int symbol_bucket(const char *name) {
+    unsigned int hash = 0;
+    while (*name) hash = 33U * hash + (unsigned char)*name++;
+    return hash % COMPILER_MAX_SYMBOLS;
+}
 
-    while (i > start) {
-        i -= 1U;
-        if (names_equal(semantic->symbols[i].name, name)) {
-            return (int)i;
-        }
+static int find_symbol_from(const CompilerSemantic *semantic, const char *name, size_t start) {
+    unsigned int entry = semantic->buckets[symbol_bucket(name)];
+    while (entry > start) {
+        const CompilerSymbol *symbol = &semantic->symbols[entry - 1U];
+        if (names_equal(symbol->name, name)) return (int)entry - 1;
+        entry = symbol->previous;
     }
 
     return -1;
@@ -84,6 +88,7 @@ void compiler_type_init(CompilerType *type) {
 }
 
 void compiler_semantic_init(CompilerSemantic *semantic) {
+    rt_memset(semantic->buckets, 0, sizeof(semantic->buckets));
     semantic->symbol_count = 0;
     semantic->in_function = 0;
     semantic->error_message[0] = '\0';
@@ -108,7 +113,12 @@ void compiler_semantic_exit_scope(CompilerSemantic *semantic) {
     }
 
     semantic->scope_count -= 1U;
-    semantic->symbol_count = semantic->scope_markers[semantic->scope_count];
+    size_t start = semantic->scope_markers[semantic->scope_count];
+    while (semantic->symbol_count > start) {
+        --semantic->symbol_count;
+        const CompilerSymbol *symbol = &semantic->symbols[semantic->symbol_count];
+        semantic->buckets[symbol_bucket(symbol->name)] = symbol->previous;
+    }
 }
 
 int compiler_semantic_declare(
@@ -183,7 +193,10 @@ int compiler_semantic_declare(
     semantic->symbols[semantic->symbol_count].scope_level = semantic->scope_count - 1U;
     semantic->symbols[semantic->symbol_count].defined = is_definition;
     semantic->symbols[semantic->symbol_count].has_constant_value = 0;
+    unsigned int bucket = symbol_bucket(name);
+    semantic->symbols[semantic->symbol_count].previous = semantic->buckets[bucket];
     semantic->symbol_count += 1U;
+    semantic->buckets[bucket] = (unsigned int)semantic->symbol_count;
     return 0;
 }
 

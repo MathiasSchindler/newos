@@ -198,6 +198,76 @@ if grep -q 'platform_value = 0' "$WORK_DIR/preprocess.out"; then
     fail "preprocessor kept an inactive conditional branch"
 fi
 
+mkdir -p "$WORK_DIR/includes" "$WORK_DIR/first" "$WORK_DIR/second"
+cat > "$WORK_DIR/includes/reuse.h" <<'EOF'
+#ifndef REUSE_H
+#define REUSE_H
+int selected(void) { return fallback; }
+#if MODE == 1
+#define RESULT(x) ((x) + 1)
+#else
+#define RESULT(x) ((x) + 2)
+#endif
+#endif
+EOF
+printf '#define MODE 1\nint fallback = 11;\n' > "$WORK_DIR/first/config.h"
+printf '#define MODE 2\n#define fallback 23\n' > "$WORK_DIR/second/config.h"
+printf 'typedef volatile int Item;\nint adjust(int);\n' >> "$WORK_DIR/first/config.h"
+printf 'typedef unsigned long Item;\nlong adjust(long);\n' >> "$WORK_DIR/second/config.h"
+for unit in first second; do
+    cat > "$WORK_DIR/$unit/unit.c" <<'EOF'
+#include "config.h"
+#include <reuse.h>
+#include <reuse.h>
+int value(void) { return RESULT(MODE); }
+int width(Item n) { (void)n; return sizeof(Item); }
+EOF
+done
+(
+    ncc_dir=$(CDPATH= cd -- "$TEST_BIN_DIR" && pwd)
+    cd "$WORK_DIR"
+    printf '%s\n' 'first/unit.c first.o' 'second/unit.c second.o' > reuse.lst
+    "$ncc_dir/ncc" --target macos-aarch64 -I includes --compile-manifest reuse.lst
+    "$ncc_dir/ncc" --target macos-aarch64 -I includes -c second/unit.c -o fresh.o
+    assert_files_equal second.o fresh.o "shared header reused a previous unit's macros, include path or guard"
+    printf 'first/unit.c\tfirst.s\r\n# comment\n\nsecond/unit.c second.s' |
+        "$ncc_dir/ncc" --target macos-aarch64 -I includes -S --compile-manifest -
+    for unit in first second; do
+        "$ncc_dir/ncc" --target macos-aarch64 -I includes -S "$unit/unit.c" -o fresh.s
+        assert_files_equal "$unit.s" fresh.s "stale state in streamed assembly manifest"
+    done
+    printf 'first/unit.c\nsecond/unit.c\n' |
+        "$ncc_dir/ncc" -I includes -fsyntax-only --compile-manifest - > syntax.out
+    [ ! -s syntax.out ] && [ ! -e unit.o ] || fail "syntax manifest produced output"
+    printf 'int bad(void) { return undeclared; }\n' > invalid.c
+    if printf 'first/unit.c\ninvalid.c\n' |
+        "$ncc_dir/ncc" -I includes -fsyntax-only --compile-manifest - 2> invalid.err; then
+        fail "syntax manifest ignored an invalid later unit"
+    fi
+    assert_file_contains invalid.err 'invalid.c' "syntax manifest did not identify the failing unit"
+    if printf 'first/unit.c ok.o\nsecond/unit.c\nfirst/unit.c late.o\n' |
+        "$ncc_dir/ncc" -I includes --compile-manifest - 2> malformed.err; then
+        fail "object manifest accepted a missing output"
+    fi
+    [ -s ok.o ] && [ ! -e late.o ] || fail "object manifest did not stop at the first bad record"
+    assert_file_contains malformed.err 'invalid compile manifest' "missing manifest diagnostic"
+)
+
+cat > "$WORK_DIR/redefine.c" <<'EOF'
+#include "local.h"
+#define FEATURE_VALUE(x) \
+    [x]
+FEATURE_VALUE(9) "FEATURE_VALUE" /* FEATURE_VALUE */ FEATURE_VALUE
+#include "local.h"
+FEATURE_VALUE(8)
+#undef LOCAL_H
+#include "local.h"
+FEATURE_VALUE
+EOF
+"$TEST_BIN_DIR/ncc" -E "$WORK_DIR/redefine.c" > "$WORK_DIR/redefine.out"
+printf '\n\n\n\n\n[9] "FEATURE_VALUE"    FEATURE_VALUE\n\n\n\n\n[8]\n\n\n\n\n\n7\n' > "$WORK_DIR/redefine.expected"
+assert_files_equal "$WORK_DIR/redefine.out" "$WORK_DIR/redefine.expected" "macro redefinition, guard reset or exact output changed"
+
 mkdir -p "$WORK_DIR/include-chain"
 i=0
 while [ "$i" -lt 12 ]; do

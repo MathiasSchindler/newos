@@ -41,10 +41,23 @@ It also runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
 results, vector tails, overlapping buffers, zero trips and early returns.
 
-For compiler throughput, measure `ncc --time` with `-fsyntax-only`, `-S`
-and `-c` separately. Use `--dump-ir -o FILE` for optimizer scaling; a
-syntax-only check skips optimization. The benchmark below instead times
-the programs the compiler generates.
+## Compiler throughput
+
+Save a baseline executable before rebuilding. From the repository root, run
+the paired benchmark on an otherwise idle machine, for example:
+
+```sh
+python3 tests/compiler/throughput.py /path/to/previous/ncc build/macos-aarch64/ncc --rounds 9 > timings.csv
+```
+
+Both compilers must support `--time`, `--strict-integrated` and object
+manifests. They compile the same sources in randomized pairs. One warm-up
+round is excluded. Compare median `wall_us` by case and mode; it includes
+process launch and exit. The other columns come from `ncc --time` and sum
+per-unit times for the 16-tool workloads. Syntax-only skips optimization.
+The runner checks that unused prototypes do not change the object and
+that each compiler produces identical objects in batch and separate builds.
+The synthetic benchmarks below instead time the programs `ncc` generates.
 
 ## Synthetic benchmarks
 

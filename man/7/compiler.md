@@ -64,7 +64,7 @@ There is one default optimization pipeline, including for `-O0`. Diagnostic
 switches `-fno-inline` and `-fno-constant-propagation` apply both to individual
 inputs and to the combined `-flto` pass. A syntax-only invocation skips it.
 The integer folder models LP64 signed and unsigned arithmetic and declines
-unsafe folds. Indirect writes invalidate local facts. The textual IR tracks
+unsafe folds. Indirect writes invalidate local facts. The IR tracks
 potentially volatile names conservatively, so a shadowed name or hash
 collision may inhibit a rewrite without disabling unrelated optimizations.
 Object layout uses eight-byte pointers on both architectures, independently
@@ -84,9 +84,13 @@ For symbolic addresses, ELF64 uses a RELA addend and Mach-O stores the
 addend in the relocated data. Unsupported initializers are diagnosed during
 data emission, which a syntax-only check does not run.
 
-Each translation unit owns an arena for IR strings. After inlining, the
-optimizer decodes instruction kinds, declaration widths, operand spans and
+The frontend, inliner and LTO merger construct readable IR lines. After
+inlining, the optimizer decodes instruction kinds, declaration widths,
+typed literal values, operator precedence, matched delimiters and
 function-scoped branch targets. Dropping an edge updates its target count.
+The integer folder and backend share operand streams. Rewrites can still
+produce text; changed instructions are decoded again before code generation.
+Branch lowering and loop lookahead use bounded ranges of existing operands.
 Integer facts survive lexical blocks when valid; declarations hide outer
 facts, and control-flow joins and possible indirect writes invalidate them.
 After propagation, the optimizer drops unread constant stores and their
@@ -94,6 +98,12 @@ automatic scalar declarations. The inliner limits expansion by body and
 argument cost, folds calls with constant integer arguments, and removes
 unreferenced internal functions. Address and callback references count as
 uses. Dead instructions are marked in place and compacted once.
+
+After compaction a lexical binding pass records uses, updates, address
+escapes and last-use positions per declaration. The backend resolves call
+references through a function index, including forward declarations, and
+reserves aggregate result storage according to the referenced callees.
+Indirect calls conservatively disqualify scalar leaf register allocation.
 
 On AArch64 the prescan assigns eligible parameters and locals to registers
 by live interval. A later declaration can reuse a register after its last
@@ -126,14 +136,24 @@ a private copy. Indirect results use `x8`. This is not a complete
 implementation of variadic or homogeneous aggregate ABIs. The x86-64
 backend makes a private callee copy for its internal indirect convention.
 
-Assembly and IR dumps use checked buffered output. For C object output,
-the backend delivers instructions and directives directly to the target
-encoder. The ELF writer tracks named fragments of the text, data and BSS
+Assembly and IR dumps use checked buffered output. For macOS AArch64 C
+objects, the backend emits instruction words and typed relocation or branch
+fixups without parsing assembly instructions. Labels and data directives
+still use the line interface. Explicit assembly input retains its own reader.
+The ELF writer tracks named fragments of the text, data and BSS
 buffers. Symbols and relocation offsets are relative to their fragment;
 calls crossing section boundaries must remain relocatable. The encoders
 accept the backend's instruction subset, not arbitrary `.s` input. The backend resets
 counts and indexes per unit, borrows global initializers from the IR and
 allocates literal bytes only for live strings.
+
+Multi-input and manifest builds are sequential. The driver resets the
+parser, symbol scopes, volatile facts and IR arena between units while
+retaining allocated capacity. A bounded invocation-local cache holds raw
+file bytes and lexical summaries for simple header lines. Macros, include
+guards and conditional directives are evaluated separately in each unit.
+Keep sources and headers unchanged throughout the invocation. Manifests
+are read one record at a time; see [ncc](../1/ncc.md).
 
 ## SELF-HOSTING STAGES
 

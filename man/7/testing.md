@@ -66,6 +66,9 @@ changes.
   [LZMA1 benchmark instructions](../../tests/benchmarks/README.md#optional-lzma1-research)
 - `tests/compiler/` — focused compiler checks and synthetic ncc-vs-gcc
   benchmark cases for code quality, size, and runtime tracking
+- `python3 tests/compiler/throughput.py BEFORE AFTER` — paired warm
+  [compiler throughput measurements](../../tests/compiler/README.md#compiler-throughput)
+  for individual files, scaling cases and batches
 - `make test-compiler-differential` — compare generated programs with a native
   reference compiler, check assembly invariants and verify rejection of
   invalid C. See [compiler tests](../../tests/compiler/README.md)

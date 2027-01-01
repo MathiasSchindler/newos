@@ -1,11 +1,53 @@
-/* Register lowering for bounded, side-effect-free integer expressions. */
-#include "backend_internal.h"
+/* Typed AArch64 emission and register lowering for bounded integer expressions. */
+#include "backend_arm64.h"
 #include "ir_internal.h"
 
+static const char xregs[][4] = {
+    "x0","x1","x2","x3","x4","x5","x6","x7","x8","x9","x10","x11","x12","x13","x14","x15",
+    "x16","x17","x18","x19","x20","x21","x22","x23","x24","x25","x26","x27","x28","x29","x30","sp"
+};
+static const char cond_names[][3] = {"eq","ne","hs","lo","mi","pl","vs","vc","hi","ls","ge","lt","gt","le"};
+/* In ArmOp order. Both the assembler and the register planner use these forms. */
+static const struct { char name[6]; unsigned bits; } reg_ops[] = {
+    {"add", 0x0b000000U}, {"sub", 0x4b000000U}, {"and", 0x0a000000U}, {"orr", 0x2a000000U},
+    {"eor", 0x4a000000U}, {"mul", 0x1b007c00U}, {"udiv", 0x1ac00800U}, {"sdiv", 0x1ac00c00U},
+    {"lsl", 0x1ac02000U}, {"lsr", 0x1ac02400U}, {"asr", 0x1ac02800U}, {"umulh", 0x1bc07c00U},
+    {"umull", 0x9ba07c00U}, {"madd", 0x1b000000U}, {"msub", 0x1b008000U}, {"cmp", 0x6b00001fU},
+    {"mov", 0x2a0003e0U}, {"neg", 0x4b0003e0U}, {"mvn", 0x2a2003e0U},
+    {"sxtb", 0x13001c00U}, {"sxth", 0x13003c00U}, {"sxtw", 0x13007c00U},
+    {"uxtb", 0x53001c00U}, {"uxth", 0x53003c00U}, {"uxtw", 0x53007c00U},
+    {"cset", 0x1a9f07e0U}, {"cinc", 0x1a800400U},
+    {"adds", 0x2b000000U}, {"adc", 0x1a000000U}, {"subs", 0x6b000000U},
+    {"sbc", 0x5a000000U}, {"sbcs", 0x7a000000U}, {"negs", 0x6b0003e0U},
+    {"ngc", 0x5a0003e0U}, {"ror", 0x13800000U}
+};
+
+int arm_binary_opcode(const char *name) {
+    for (int op = A64_AND; op <= A64_UMULH; ++op)
+        if (names_equal(name, reg_ops[op].name)) return op;
+    return -1;
+}
+
+static int cached_number(const BackendState *s, int index) {
+    static const int leaf[ARM_LEAF_REGS] = {12, 13, 14, 15, 17, 16, 8};
+    return s->arm_scalar_leaf ? leaf[index] : 19 + index;
+}
+
 const char *arm_cached_reg(const BackendState *state, int index) {
-    static const char leaf[ARM_LEAF_REGS][4] = {"x12", "x13", "x14", "x15", "x17", "x16", "x8"};
-    static const char saved[ARM_SAVED_REGS][4] = {"x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28"};
-    return state->arm_scalar_leaf ? leaf[index] : saved[index];
+    return xregs[cached_number(state, index)];
+}
+
+/* Only the cross-target backend still passes register names. */
+int arm_register(const char *name) {
+    if (name[0] == 's') return ARM_SP;
+    int number = name[1] - '0';
+    return name[2] ? number * 10 + name[2] - '0' : number;
+}
+
+int arm_condition(const char *name) {
+    for (int i = 0; i < A64_ALWAYS; ++i)
+        if (names_equal(name, cond_names[i])) return i;
+    return -1;
 }
 
 static void append(char *line, const char *part) {
@@ -13,19 +55,342 @@ static void append(char *line, const char *part) {
     rt_copy_string(line + n, 96 - n, part);
 }
 
-static void append_reg(char *line, const char *reg, int wide) {
+static void append_reg(char *line, int reg, int wide) {
+    if (reg == ARM_SP) {
+        append(line, "sp");
+        return;
+    }
     append(line, wide ? "x" : "w");
-    append(line, reg + 1);
+    append(line, xregs[reg] + 1);
+}
+
+static void append_number(char *line, unsigned value) {
+    size_t n = rt_strlen(line);
+    rt_unsigned_to_string(value, line + n, 96 - n);
+}
+
+static int machine(BackendState *s, unsigned word) {
+    return s->backend->arm_word(s->backend->object_context, word, ARM_FIX_NONE, 0);
+}
+
+int arm_fixed(BackendState *s, unsigned opcode, const char *assembly) {
+    return s->backend->arm_word ? machine(s, opcode) : emit_instruction(s, assembly);
+}
+
+int arm_local_branch(BackendState *s, unsigned opcode, ArmFixup fixup, const char *label, const char *assembly) {
+    if (s->backend->arm_word) return s->backend->arm_word(s->backend->object_context, opcode, fixup, label);
+    return emit_instruction(s, assembly);
+}
+
+int arm_frame_store(BackendState *s, int src, int offset) {
+    if (offset > 255) {
+        if (emit_local_address(s, offset, "x10")) return -1;
+        return arm_memory(s, 1, 8, src, 10, ARM_NO_REG, 0);
+    }
+    if (s->backend->arm_word)
+        return machine(s, 0xf8000000U | ((unsigned)-offset & 511U) << 12 | 29U << 5 | (unsigned)src);
+    char line[96] = "stur ";
+    append_reg(line, src, 1);
+    append(line, ", [x29, #-");
+    append_number(line, (unsigned)offset);
+    append(line, "]");
+    return emit_instruction(s, line);
+}
+
+int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m) {
+    static const struct { char name[8]; unsigned bits; } ops[] = {
+        {"fadd",0x1e602800U}, {"fsub",0x1e603800U}, {"fmul",0x1e600800U}, {"fdiv",0x1e601800U},
+        {"fcmp",0x1e602000U}, {"fmov",0x9e670000U}, {"fmov",0x9e660000U},
+        {"scvtf",0x9e620000U}, {"ucvtf",0x9e630000U}, {"fcvtzs",0x9e780000U}, {"fcvtzu",0x9e790000U}
+    };
+    if (s->backend->arm_word) {
+        unsigned fields = op == A64_FCMP ? d << 5 | n << 16 : d | n << 5 | m << 16;
+        return machine(s, ops[op].bits | fields);
+    }
+    char line[96];
+    rt_copy_string(line, sizeof(line), ops[op].name);
+    append(line, op == A64_FROM_DOUBLE || op >= A64_FCVTZS ? " x" : " d");
+    append_number(line, d);
+    append(line, op == A64_TO_DOUBLE || op == A64_SCVTF || op == A64_UCVTF ? ", x" : ", d");
+    append_number(line, n);
+    if (op < A64_FCMP) {
+        append(line, ", d");
+        append_number(line, m);
+    }
+    return emit_instruction(s, line);
+}
+
+/* The atomic lowering convention reserves x1 for the address, x0 for
+   the observed value and w6/x5 for exclusive status and replacement. */
+int arm_atomic(BackendState *s, ArmAtomicOp op, int width) {
+    static const unsigned bits[] = {0x08dffc20U, 0x089ffc20U, 0x085ffc20U, 0x0806fc25U};
+    static const char names[][6] = {"ldar", "stlr", "ldaxr", "stlxr"};
+    unsigned size = width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3;
+    if (s->backend->arm_word) return machine(s, bits[op] | size << 30);
+    char line[96];
+    rt_copy_string(line, sizeof(line), names[op]);
+    append(line, size == 0 ? "b " : size == 1 ? "h " : " ");
+    if (op == A64_STLXR) append(line, "w6, ");
+    append_reg(line, op == A64_STLXR ? 5 : 0, size == 3);
+    append(line, ", [x1]");
+    return emit_instruction(s, line);
+}
+
+unsigned arm_encode_regs(ArmOp op, int wide, unsigned d, unsigned n, unsigned m, unsigned extra) {
+    unsigned sf = wide ? 0x80000000U : 0;
+    unsigned dn = d | n << 5;
+    unsigned bits = sf | reg_ops[op].bits;
+    if (op <= A64_MSUB) {
+        unsigned ext = (op == A64_ADD || op == A64_SUB) && (d == ARM_SP || n == ARM_SP) ? 0x206000U : 0;
+        return bits | ext | m << 16 | extra << 10 | dn;
+    }
+    if (op == A64_CMP) return bits | d << 5 | n << 16;
+    if (op == A64_MOV && (d == ARM_SP || n == ARM_SP)) return sf | 0x11000000U | dn;
+    if (op == A64_MOV || op == A64_NEG || op == A64_MVN || op == A64_NEGS || op == A64_NGC)
+        return bits | n << 16 | d;
+    if (op >= A64_ADDS && op <= A64_SBCS) return bits | m << 16 | dn;
+    if (op == A64_CSET) return bits | (extra ^ 1) << 12 | d;
+    if (op == A64_CINC) return bits | n << 16 | (extra ^ 1) << 12 | dn;
+    return bits | (wide ? 1U << 22 : 0) | dn;
+}
+
+int arm_regs(BackendState *s, ArmOp op, int wide, int d, int n, int m, unsigned extra) {
+    if (s->backend->arm_word) return machine(s, arm_encode_regs(op, wide, d, n, m, extra));
+    char line[96];
+    rt_copy_string(line, sizeof(line), reg_ops[op].name);
+    append(line, " ");
+    if (op == A64_SBCS && d == 31) append(line, "xzr");
+    else append_reg(line, d, wide);
+    append(line, ", ");
+    if (op != A64_CSET) append_reg(line, n, wide && op != A64_UMULL && (op < A64_SXTB || op > A64_UXTW));
+    if (op <= A64_MSUB || (op >= A64_ADDS && op <= A64_SBCS)) {
+        append(line, ", ");
+        append_reg(line, m, wide && op != A64_UMULL);
+        if (op == A64_MADD || op == A64_MSUB) {
+            append(line, ", ");
+            append_reg(line, extra, wide);
+        } else if (extra) {
+            append(line, ", lsl #");
+            append_number(line, extra);
+        }
+    } else if (op == A64_CINC || op == A64_CSET) {
+        if (op == A64_CINC) append(line, ", ");
+        append(line, cond_names[extra]);
+    }
+    return emit_instruction(s, line);
+}
+
+/* The backend emits contiguous (possibly rotated) full-register masks. */
+static int logical_mask(unsigned long long mask, unsigned width, unsigned *fields) {
+    unsigned long long full = width == 64 ? ~0ULL : 0xffffffffULL;
+    if (!mask || mask >= full) return -1;
+    for (unsigned shift = 0; shift < width; ++shift) {
+        if (!(mask & (mask + 1))) {
+            unsigned ones = 0;
+            while (mask) { ++ones; mask >>= 1; }
+            *fields = (width == 64 ? 1U << 22 : 0) | (((width - shift) % width) << 16) | ((ones - 1) << 10);
+            return 0;
+        }
+        mask = (mask >> 1) | ((mask & 1) << (width - 1));
+    }
+    return -1;
+}
+
+unsigned arm_encode_immediate(ArmOp op, int wide, unsigned d, unsigned n, unsigned long long value) {
+    unsigned width = wide ? 64 : 32;
+    unsigned sf = wide ? 0x80000000U : 0;
+    if (op == A64_ADD || op == A64_SUB || op == A64_CMP) {
+        if (value > 4095) return 0;
+        if (op == A64_CMP) return sf | 0x7100001fU | (unsigned)value << 10 | d << 5;
+        return sf | (op == A64_ADD ? 0x11000000U : 0x51000000U) | (unsigned)value << 10 | n << 5 | d;
+    }
+    if (op == A64_AND) {
+        unsigned fields;
+        if (logical_mask(value, width, &fields)) return 0;
+        return sf | 0x12000000U | fields | n << 5 | d;
+    }
+    if (op == A64_ROR && value < width)
+        return (wide ? 0x93c00000U : 0x13800000U) | n << 16 | (unsigned)value << 10 | n << 5 | d;
+    if (value >= width || (op != A64_LSL && op != A64_LSR && op != A64_ASR)) return 0;
+    unsigned r = (unsigned)value, top = width - 1;
+    if (op == A64_LSL) { top -= r; r = (width - r) % width; }
+    return (wide ? 0x80400000U : 0) | (op == A64_ASR ? 0x13000000U : 0x53000000U) |
+           r << 16 | top << 10 | n << 5 | d;
+}
+
+int arm_immediate(BackendState *s, ArmOp op, int wide, int d, int n, unsigned value) {
+    if (s->backend->arm_word) return machine(s, arm_encode_immediate(op, wide, d, n, value));
+    char line[96];
+    rt_copy_string(line, sizeof(line), reg_ops[op].name);
+    append(line, " ");
+    append_reg(line, d, wide);
+    if (op != A64_CMP) {
+        append(line, ", ");
+        append_reg(line, n, wide);
+    }
+    append(line, ", #");
+    append_number(line, value);
+    return emit_instruction(s, line);
+}
+
+int arm_constant(BackendState *s, int d, unsigned long long value) {
+    for (unsigned shift = 0; shift < 64; shift += 16) {
+        unsigned part = (unsigned)(value >> shift) & 65535;
+        if (shift && !part) continue;
+        if (s->backend->arm_word) {
+            if (machine(s, (shift ? 0xf2800000U : 0xd2800000U) | (shift / 16) << 21 |
+                        part << 5 | (unsigned)d)) return -1;
+        } else {
+            char line[96];
+            rt_copy_string(line, sizeof(line), shift ? "movk " : "movz ");
+            append_reg(line, d, 1);
+            append(line, ", #");
+            append_number(line, part);
+            if (shift) {
+                append(line, ", lsl #");
+                append_number(line, shift);
+            }
+            if (emit_instruction(s, line)) return -1;
+        }
+    }
+    return 0;
+}
+
+unsigned arm_memory_opcode(int store, int access) {
+    unsigned size = access < 0 ? -access : access;
+    unsigned scale = size == 1 ? 0 : size == 2 ? 1 : size == 4 ? 2 : 3;
+    unsigned code = store ? 0x39000000U : access < 0 && scale != 3 ? 0x39800000U : 0x39400000U;
+    return code | scale << 30;
+}
+
+static int memory_access(BackendState *s, int store, int access, int d, int base, int index,
+                         unsigned offset, int explicit_offset) {
+    unsigned opcode = arm_memory_opcode(store, access);
+    unsigned scale = opcode >> 30;
+    if (s->backend->arm_word) {
+        if (index != ARM_NO_REG) {
+            opcode = (opcode & ~0x01000000U) | 0x00206800U | (scale ? 0x1000U : 0) | (unsigned)index << 16;
+        } else {
+            if ((offset & ((1U << scale) - 1)) || (offset >> scale) > 4095) return machine(s, 0);
+            opcode |= (offset >> scale) << 10;
+        }
+        return machine(s, opcode | (unsigned)base << 5 | (unsigned)d);
+    }
+    char line[96];
+    const char *op = store ? (scale == 0 ? "strb " : scale == 1 ? "strh " : "str ") :
+        access == -1 ? "ldrsb " : access == -2 ? "ldrsh " : access == -4 ? "ldrsw " :
+        scale == 0 ? "ldrb " : scale == 1 ? "ldrh " : "ldr ";
+    rt_copy_string(line, sizeof(line), op);
+    append_reg(line, d, scale == 3 || (!store && access < 0));
+    append(line, ", [");
+    append_reg(line, base, 1);
+    if (index != ARM_NO_REG) {
+        append(line, ", ");
+        append_reg(line, index, 1);
+        if (scale) {
+            append(line, ", lsl #");
+            append_number(line, scale);
+        }
+    } else if (offset || explicit_offset) {
+        append(line, ", #");
+        append_number(line, offset);
+    }
+    append(line, "]");
+    return emit_instruction(s, line);
+}
+
+int arm_memory(BackendState *s, int store, int access, int d, int base, int index, unsigned offset) {
+    return memory_access(s, store, access, d, base, index, offset, 0);
+}
+
+unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned base, int offset, ArmAddressMode mode) {
+    if (offset % 8 || offset < -512 || offset > 504) return 0;
+    unsigned code = mode == A64_PRE_INDEX ? 0xa9800000U : mode == A64_POST_INDEX ? 0xa8800000U : 0xa9000000U;
+    return code | (store ? 0 : 1U << 22) | ((unsigned)(offset / 8) & 127) << 15 |
+           second << 10 | base << 5 | first;
+}
+
+int arm_pair(BackendState *s, int store, int first, int second, int base, int offset, ArmAddressMode mode) {
+    if (s->backend->arm_word) return machine(s, arm_encode_pair(store, first, second, base, offset, mode));
+    char line[96];
+    rt_copy_string(line, sizeof(line), store ? "stp " : "ldp ");
+    append_reg(line, first, 1);
+    append(line, ", ");
+    append_reg(line, second, 1);
+    append(line, ", [");
+    append_reg(line, base, 1);
+    if (mode == A64_POST_INDEX) append(line, "]");
+    if (offset || mode != A64_OFFSET) {
+        append(line, offset < 0 ? ", #-" : ", #");
+        append_number(line, offset < 0 ? 0U - (unsigned)offset : (unsigned)offset);
+    }
+    if (mode != A64_POST_INDEX) append(line, mode == A64_PRE_INDEX ? "]!" : "]");
+    return emit_instruction(s, line);
+}
+
+static int copy_reg(BackendState *s, int dst, int src, int width) {
+    if (!width && dst == src) return 0;
+    return arm_regs(s, width == -4 ? A64_SXTW : A64_MOV, width != 4, dst, src, 0, 0);
 }
 
 int arm_copy_scalar(BackendState *state, const char *dst, const char *src, int width) {
-    if (!width && names_equal(dst, src)) return 0;
-    char line[96];
-    rt_copy_string(line, sizeof(line), width == -4 ? "sxtw " : "mov ");
-    append_reg(line, dst, width != 4);
+    return copy_reg(state, arm_register(dst), arm_register(src), width);
+}
+
+static int branch_word(BackendState *s, unsigned word, ArmFixup fixup, const char *label) {
+    char scoped[128];
+    write_label_name(s, scoped, sizeof(scoped), label);
+    return s->backend->arm_word(s->backend->object_context, word, fixup, scoped);
+}
+
+int arm_branch(BackendState *s, ArmCondition cond, const char *label) {
+    if (s->backend->arm_word) {
+        if (cond == A64_ALWAYS) return branch_word(s, 0x14000000U, ARM_FIX_BRANCH26, label);
+        return branch_word(s, 0x54000000U | (unsigned)cond, ARM_FIX_BRANCH19, label);
+    }
+    char op[8] = "b";
+    if (cond != A64_ALWAYS) {
+        op[1] = '.';
+        rt_copy_string(op + 2, sizeof(op) - 2, cond_names[cond]);
+    }
+    return emit_jump_to_label(s, op, label);
+}
+
+int arm_call(BackendState *s, const char *symbol) {
+    if (s->backend->arm_word)
+        return s->backend->arm_word(s->backend->object_context, 0x94000000U, ARM_FIX_CALL, symbol);
+    char line[COMPILER_IR_NAME_CAPACITY + 4] = "bl ";
+    rt_copy_string(line + 3, sizeof(line) - 3, symbol);
+    return emit_instruction(s, line);
+}
+
+int arm_global_address(BackendState *s, int d, const char *symbol, int indirect) {
+    CompilerBackend *b = s->backend;
+    if (b->arm_word) {
+        if (b->arm_word(b->object_context, 0x90000000U | (unsigned)d,
+                        indirect ? ARM_FIX_GOT : ARM_FIX_PAGE, symbol)) return -1;
+        return b->arm_word(b->object_context, (indirect ? 0xf9400000U : 0x91000000U) |
+                           (unsigned)d << 5 | (unsigned)d, indirect ? ARM_FIX_GOTOFF : ARM_FIX_PAGEOFF, symbol);
+    }
+    int darwin = backend_is_darwin(s);
+    char line[COMPILER_IR_NAME_CAPACITY + 48] = "adrp ";
+    append_reg(line, d, 1);
     append(line, ", ");
-    append_reg(line, src, !width);
-    return emit_instruction(state, line);
+    size_t pos = rt_strlen(line);
+    rt_copy_string(line + pos, sizeof(line) - pos, symbol);
+    pos = rt_strlen(line);
+    if (darwin) rt_copy_string(line + pos, sizeof(line) - pos, indirect ? "@GOTPAGE" : "@PAGE");
+    if (emit_instruction(s, line)) return -1;
+    rt_copy_string(line, sizeof(line), indirect ? "ldr " : "add ");
+    append_reg(line, d, 1);
+    append(line, indirect ? ", [" : ", ");
+    append_reg(line, d, 1);
+    append(line, darwin ? ", " : ", :lo12:");
+    pos = rt_strlen(line);
+    rt_copy_string(line + pos, sizeof(line) - pos, symbol);
+    pos = rt_strlen(line);
+    if (darwin) rt_copy_string(line + pos, sizeof(line) - pos, indirect ? "@GOTPAGEOFF]" : "@PAGEOFF");
+    return emit_instruction(s, line);
 }
 
 int arm_arg_size(const BackendState *state, const char *type) {
@@ -42,18 +407,12 @@ int arm_stack_slot(int *bytes, int size) {
     return offset;
 }
 
-static int stack_access(BackendState *state, const char *op, int offset) {
-    char line[96];
-    rt_copy_string(line, sizeof(line), op);
+static int stack_access(BackendState *state, int store, int bytes, int reg, int offset) {
     if (offset > 32760) {
         if (emit_aarch64_offset_address(state, "x10", "sp", offset, "x11")) return -1;
-        append(line, ", [x10]");
-        return emit_instruction(state, line);
+        return arm_memory(state, store, bytes, reg, 10, ARM_NO_REG, 0);
     }
-    append(line, ", [sp, #");
-    rt_unsigned_to_string((unsigned int)offset, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-    append(line, "]");
-    return emit_instruction(state, line);
+    return memory_access(state, store, bytes, reg, ARM_SP, ARM_NO_REG, offset, 1);
 }
 
 /* Flat integer aggregates use one or two GPRs. Do not classify nested
@@ -75,18 +434,18 @@ int arm_small_object(const BackendState *s, const char *type) {
 }
 
 int arm_load_object(BackendState *state, int bytes) {
-    if (bytes == 12 && emit_instruction(state, "ldr w1, [x0, #8]")) return -1;
-    return emit_instruction(state, bytes == 16 ? "ldp x0, x1, [x0]" :
-                             bytes >= 8 ? "ldr x0, [x0]" : "ldr w0, [x0]");
+    if (bytes == 12 && arm_memory(state, 0, 4, 1, 0, ARM_NO_REG, 8)) return -1;
+    if (bytes == 16) return arm_pair(state, 0, 0, 1, 0, 0, A64_OFFSET);
+    return arm_memory(state, 0, bytes >= 8 ? 8 : 4, 0, 0, ARM_NO_REG, 0);
 }
 
 int arm_save_result(BackendState *state, const char *type, int count) {
     int bytes = arm_small_object(state, type);
     if (!bytes) return 0;
-    if (stack_access(state, "ldr x9", (count - 1) * 16)) return -1;
-    if (bytes == 12 && emit_instruction(state, "str w1, [x9, #8]")) return -1;
-    return emit_instruction(state, bytes == 16 ? "stp x0, x1, [x9]" :
-                             bytes >= 8 ? "str x0, [x9]" : "str w0, [x9]");
+    if (stack_access(state, 0, 8, 9, (count - 1) * 16)) return -1;
+    if (bytes == 12 && arm_memory(state, 1, 4, 1, 9, ARM_NO_REG, 8)) return -1;
+    if (bytes == 16) return arm_pair(state, 1, 0, 1, 9, 0, A64_OFFSET);
+    return arm_memory(state, 1, bytes >= 8 ? 8 : 4, 0, 9, ARM_NO_REG, 0);
 }
 
 /* Expression evaluation stages values in reverse order in 16-byte slots.
@@ -119,34 +478,27 @@ int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, 
     }
     bytes = (bytes + 15) & ~15;
     if (bytes > 4095) {
-        if (emit_load_immediate_register(s, "x9", bytes) || emit_instruction(s, "sub sp, sp, x9")) return -1;
+        if (arm_constant(s, 9, bytes) || arm_regs(s, A64_SUB, 1, ARM_SP, ARM_SP, 9, 0)) return -1;
     } else if (bytes) {
-        char line[64] = "sub sp, sp, #";
-        rt_unsigned_to_string((unsigned int)bytes, line + 13, sizeof(line) - 13);
-        if (emit_instruction(s, line)) return -1;
+        if (arm_immediate(s, A64_SUB, 1, ARM_SP, ARM_SP, bytes)) return -1;
     }
     for (int i = hidden; i < *count; ++i) {
         if (sizes[i] >= 0) continue;
         int source = bytes + (*count - 1 - i) * 16;
         if (emit_aarch64_offset_address(s, "x0", "sp", copy, "x9") || emit_push_value(s) ||
-            stack_access(s, "ldr x0", source + 16) ||
+            stack_access(s, 0, 8, 0, source + 16) ||
             emit_copy_object_to_pushed_address(s, -sizes[i]) ||
-            stack_access(s, "str x0", source)) return -1;
+            stack_access(s, 1, 8, 0, source)) return -1;
         copy += (15 - sizes[i]) & ~15;
     }
     for (int i = 0; i < *count; ++i) {
         int is_fp = (doubles >> i) & 1U;
-        char load[] = "ldr x9";
-        if (regs[i] >= 0 && !is_fp) load[5] = (char)('0' + regs[i]);
-        if (stack_access(s, load, bytes + (*count - 1 - i) * 16)) return -1;
+        int reg = regs[i] >= 0 && !is_fp ? regs[i] : 9;
+        if (stack_access(s, 0, 8, reg, bytes + (*count - 1 - i) * 16)) return -1;
         if (regs[i] < 0) {
-            const char *store = sizes[i] == 1 ? "strb w9" : sizes[i] == 2 ? "strh w9" :
-                                sizes[i] == 4 ? "str w9" : "str x9";
-            if (stack_access(s, store, offsets[i])) return -1;
+            if (stack_access(s, 1, sizes[i] < 0 ? 8 : sizes[i], 9, offsets[i])) return -1;
         } else if (is_fp) {
-            char move[] = "fmov d0, x9";
-            move[6] = (char)('0' + regs[i]);
-            if (emit_instruction(s, move)) return -1;
+            if (arm_float(s, A64_TO_DOUBLE, regs[i], 9, 0)) return -1;
         }
     }
     *count += bytes / 16;
@@ -154,8 +506,8 @@ int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, 
 }
 
 typedef struct ArmValue {
-    const char *reg;
-    const char *base;
+    int reg;
+    int base;
     const BackendLocal *frame;
     IrIntegerType type;
     unsigned int literal;
@@ -177,6 +529,7 @@ static ArmValue *node(ArmPlan *plan) {
     if (plan->count == 48) return 0;
     ArmValue *v = &plan->nodes[plan->count++];
     rt_memset(v, 0, sizeof(*v));
+    v->reg = ARM_NO_REG;
     return v;
 }
 
@@ -256,7 +609,7 @@ static ArmValue *dereference(ArmPlan *plan, int depth) {
     if (!local || !v) return 0;
     v->load = element_access(local, &v->type);
     if (!v->load) return 0;
-    v->base = arm_cached_reg(p->state, local->cached_register);
+    v->base = cached_number(p->state, local->cached_register);
     expr_next(p);
     if (index) {
         v->rhs = index;
@@ -330,7 +683,7 @@ static ArmValue *parse(ArmPlan *plan, int min, int depth) {
             int index = find_local(p->state, p->current.text);
             if (index < 0) return 0;
             const BackendLocal *local = &p->state->locals[index];
-            if (local->cached_register >= 0) v->reg = arm_cached_reg(p->state, local->cached_register);
+            if (local->cached_register >= 0) v->reg = cached_number(p->state, local->cached_register);
             else if (scalar_local(local) && !compiler_ir_mentions_volatile(p->state->ir, local->name))
                 v->frame = local;
             else return 0;
@@ -340,7 +693,7 @@ static ArmValue *parse(ArmPlan *plan, int min, int depth) {
                 v->load = element_access(local, &v->type);
                 if (!v->load || !expr_match_punct(p, "[")) return 0;
                 v->base = v->reg;
-                v->reg = 0;
+                v->reg = ARM_NO_REG;
                 v->rhs = parse(plan, 1, depth + 1);
                 if (!v->rhs || !expr_match_punct(p, "]")) return 0;
             }
@@ -377,33 +730,32 @@ static int immediate_index(const ArmValue *v) {
 
 /* Allocate the operands before emission. A subtree's scratch registers
    become available again as soon as its parent consumes the result. */
-static int assign_regs(ArmPlan *plan, ArmValue *v, const char *dest) {
-    static const char scratch[][3] = {"x0","x1","x2","x3","x4","x5","x6","x7"};
-    if (v->reg) return 1;
+static int assign_regs(ArmPlan *plan, ArmValue *v, int dest) {
+    if (v->reg != ARM_NO_REG) return 1;
     int first = plan->temps;
     if (fuse_product(v)) {
-        if (!assign_regs(plan, v->lhs->lhs, 0) || !assign_regs(plan, v->lhs->rhs, 0)) return 0;
-        v->lhs->reg = "x11";
-    } else if (v->lhs && !assign_regs(plan, v->lhs, 0)) return 0;
+        if (!assign_regs(plan, v->lhs->lhs, ARM_NO_REG) || !assign_regs(plan, v->lhs->rhs, ARM_NO_REG)) return 0;
+        v->lhs->reg = 11;
+    } else if (v->lhs && !assign_regs(plan, v->lhs, ARM_NO_REG)) return 0;
     if (v->rhs && !(v->load ? immediate_index(v->rhs) : immediate_rhs(v)) &&
-        !assign_regs(plan, v->rhs, 0)) return 0;
+        !assign_regs(plan, v->rhs, ARM_NO_REG)) return 0;
     plan->temps = first;
-    if (dest) v->reg = dest;
+    if (dest != ARM_NO_REG) v->reg = dest;
     else {
         if (plan->temps >= 8) return 0;
-        v->reg = scratch[plan->temps++];
+        v->reg = plan->temps++;
     }
     return 1;
 }
 
-static const char *condition(const char *op, int uns, int invert) {
-    if (names_equal(op, "==")) return invert ? "ne" : "eq";
-    if (names_equal(op, "!=")) return invert ? "eq" : "ne";
+static ArmCondition condition(const char *op, int uns, int invert) {
+    if (names_equal(op, "==")) return invert ? A64_NE : A64_EQ;
+    if (names_equal(op, "!=")) return invert ? A64_EQ : A64_NE;
     int less = op[0] == '<';
     int inclusive = op[1] == '=';
     if (invert) { less = !less; inclusive = !inclusive; }
-    if (less) return uns ? (inclusive ? "ls" : "lo") : (inclusive ? "le" : "lt");
-    return uns ? (inclusive ? "hs" : "hi") : (inclusive ? "ge" : "gt");
+    if (less) return uns ? (inclusive ? A64_LS : A64_LO) : (inclusive ? A64_LE : A64_LT);
+    return uns ? (inclusive ? A64_HS : A64_HI) : (inclusive ? A64_GE : A64_GT);
 }
 
 static int comparison(const ArmValue *v) {
@@ -418,54 +770,12 @@ static int shifted_product(BackendState *s, const ArmValue *v, const ArmValue *x
     unsigned int power = 2, shift = 1;
     while (power + 1 < factor) { power <<= 1; ++shift; }
     if (factor + 1 < power) return 0;
-    const char *base = v->rhs->reg;
-    char line[96];
+    int base = v->rhs->reg;
     if (power != factor) {
-        rt_copy_string(line, sizeof(line), factor < power ? "sub " : "add ");
-        append_reg(line, v->lhs->reg, wide);
-        append(line, ", ");
-        append_reg(line, base, wide);
-        append(line, ", ");
-        append_reg(line, x->reg, wide);
-        if (emit_instruction(s, line)) return -1;
+        if (arm_regs(s, factor < power ? A64_SUB : A64_ADD, wide, v->lhs->reg, base, x->reg, 0)) return -1;
         base = v->lhs->reg;
     }
-    rt_copy_string(line, sizeof(line), "add ");
-    append_reg(line, v->reg, wide);
-    append(line, ", ");
-    append_reg(line, base, wide);
-    append(line, ", ");
-    append_reg(line, x->reg, wide);
-    append(line, ", lsl #");
-    rt_unsigned_to_string(shift, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-    return emit_instruction(s, line) ? -1 : 1;
-}
-
-static int reg_op(BackendState *s, const char *op, int wide, const char *out,
-                  const char *a, const char *b, const char *c) {
-    char line[96];
-    rt_copy_string(line, sizeof(line), op);
-    append_reg(line, out, wide);
-    append(line, ", ");
-    append_reg(line, a, wide);
-    append(line, ", ");
-    append_reg(line, b, wide);
-    if (c) {
-        append(line, ", ");
-        append_reg(line, c, wide);
-    }
-    return emit_instruction(s, line);
-}
-
-static int shift_by(BackendState *s, const char *op, int wide, const char *out, const char *src, unsigned shift) {
-    char line[96];
-    rt_copy_string(line, sizeof(line), op);
-    append_reg(line, out, wide);
-    append(line, ", ");
-    append_reg(line, src, wide);
-    append(line, ", #");
-    rt_unsigned_to_string(shift, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-    return emit_instruction(s, line);
+    return arm_regs(s, A64_ADD, wide, v->reg, base, x->reg, shift) ? -1 : 1;
 }
 
 /* For d in [2^k,2^(k+1)), a rounded-up reciprocal with width+k bits
@@ -494,99 +804,72 @@ static unsigned long long reciprocal(unsigned d, unsigned k, int wide, int *extr
     return wide ? magic + 1 : (unsigned)(magic + 1);
 }
 
-static int quotient(BackendState *s, const char *src, unsigned d, unsigned k, int wide) {
+static int quotient(BackendState *s, int src, unsigned d, unsigned k, int wide) {
     int extra;
     unsigned long long magic = reciprocal(d, k, wide, &extra);
-    if (emit_load_immediate_register(s, "x9", (long long)magic)) return -1;
+    if (arm_constant(s, 9, magic)) return -1;
     if (wide) {
-        if (reg_op(s, "umulh ", 1, "x9", src, "x9", 0)) return -1;
+        if (arm_regs(s, A64_UMULH, 1, 9, src, 9, 0)) return -1;
     } else {
-        char line[96] = "umull x9, ";
-        append_reg(line, src, 0);
-        append(line, ", w9");
-        if (emit_instruction(s, line)) return -1;
-        if (!extra) return shift_by(s, "lsr ", 1, "x9", "x9", 32 + k);
-        if (emit_instruction(s, "lsr x9, x9, #32")) return -1;
+        if (arm_regs(s, A64_UMULL, 1, 9, src, 9, 0)) return -1;
+        if (!extra) return arm_immediate(s, A64_LSR, 1, 9, 9, 32 + k);
+        if (arm_immediate(s, A64_LSR, 1, 9, 9, 32)) return -1;
     }
-    if (extra && (reg_op(s, "sub ", wide, "x10", src, "x9", 0) ||
-                  shift_by(s, "lsr ", wide, "x10", "x10", 1) ||
-                  reg_op(s, "add ", wide, "x9", "x9", "x10", 0))) return -1;
-    return shift_by(s, "lsr ", wide, "x9", "x9", k);
+    if (extra && (arm_regs(s, A64_SUB, wide, 10, src, 9, 0) ||
+                  arm_immediate(s, A64_LSR, wide, 10, 10, 1) ||
+                  arm_regs(s, A64_ADD, wide, 9, 9, 10, 0))) return -1;
+    return arm_immediate(s, A64_LSR, wide, 9, 9, k);
 }
 
 static int divide(BackendState *s, const ArmValue *v) {
     int wide = v->type >= IR_LONG;
     int uns = v->type == IR_UINT || v->type == IR_ULONG;
-    const char *x = v->lhs->reg;
-    const char *divisor = v->rhs->reg;
-    const char *out = v->reg;
+    int x = v->lhs->reg;
+    int divisor = v->rhs->reg;
+    int out = v->reg;
     int remainder = v->op[0] == '%';
-    if (!divisor) {
+    if (divisor == ARM_NO_REG) {
         unsigned d = v->rhs->literal, k = 0;
         if (d == 1) {
-            if (remainder) return emit_load_immediate_register(s, out, 0);
-            return arm_copy_scalar(s, out, x, wide ? 0 : uns ? 4 : -4);
+            if (remainder) return arm_constant(s, out, 0);
+            return copy_reg(s, out, x, wide ? 0 : uns ? 4 : -4);
         }
         while ((d >> k) > 1U) ++k;
         if (!(d & (d - 1))) {
-            if (uns && remainder) {
-                char line[96] = "and ";
-                append_reg(line, out, wide);
-                append(line, ", ");
-                append_reg(line, x, wide);
-                append(line, ", #");
-                rt_unsigned_to_string(d - 1, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-                return emit_instruction(s, line);
-            }
-            if (uns) return shift_by(s, "lsr ", wide, out, x, k);
+            if (uns && remainder) return arm_immediate(s, A64_AND, wide, out, x, d - 1);
+            if (uns) return arm_immediate(s, A64_LSR, wide, out, x, k);
             /* Bias negative dividends so ASR rounds toward zero. */
             unsigned bits = wide ? 64 : 32;
-            if (shift_by(s, "asr ", wide, "x9", x, bits - 1) ||
-                shift_by(s, "lsr ", wide, "x9", "x9", bits - k) ||
-                reg_op(s, "add ", wide, "x9", x, "x9", 0) ||
-                shift_by(s, "asr ", wide, "x9", "x9", k)) return -1;
+            if (arm_immediate(s, A64_ASR, wide, 9, x, bits - 1) ||
+                arm_immediate(s, A64_LSR, wide, 9, 9, bits - k) ||
+                arm_regs(s, A64_ADD, wide, 9, x, 9, 0) ||
+                arm_immediate(s, A64_ASR, wide, 9, 9, k)) return -1;
         } else {
-            if (!uns && (shift_by(s, "asr ", wide, "x11", x, wide ? 63 : 31) ||
-                         reg_op(s, "eor ", wide, "x10", x, "x11", 0) ||
-                         reg_op(s, "sub ", wide, "x10", "x10", "x11", 0))) return -1;
-            if (quotient(s, uns ? x : "x10", d, k, wide)) return -1;
-            if (!uns && (reg_op(s, "eor ", wide, "x9", "x9", "x11", 0) ||
-                         reg_op(s, "sub ", wide, "x9", "x9", "x11", 0))) return -1;
+            if (!uns && (arm_immediate(s, A64_ASR, wide, 11, x, wide ? 63 : 31) ||
+                         arm_regs(s, A64_EOR, wide, 10, x, 11, 0) ||
+                         arm_regs(s, A64_SUB, wide, 10, 10, 11, 0))) return -1;
+            if (quotient(s, uns ? x : 10, d, k, wide)) return -1;
+            if (!uns && (arm_regs(s, A64_EOR, wide, 9, 9, 11, 0) ||
+                         arm_regs(s, A64_SUB, wide, 9, 9, 11, 0))) return -1;
         }
-        if (remainder && emit_load_immediate_register(s, "x10", d)) return -1;
-        divisor = "x10";
-    } else if (reg_op(s, uns ? "udiv " : "sdiv ", wide, "x9", x, divisor, 0)) return -1;
+        if (remainder && arm_constant(s, 10, d)) return -1;
+        divisor = 10;
+    } else if (arm_regs(s, uns ? A64_UDIV : A64_SDIV, wide, 9, x, divisor, 0)) return -1;
     if (remainder) {
-        if (reg_op(s, "msub ", wide, out, "x9", divisor, x)) return -1;
-    } else if (arm_copy_scalar(s, out, "x9", wide ? 0 : 4)) return -1;
-    return v->type == IR_INT ? arm_copy_scalar(s, out, out, -4) : 0;
+        if (arm_regs(s, A64_MSUB, wide, out, 9, divisor, x)) return -1;
+    } else if (copy_reg(s, out, 9, wide ? 0 : 4)) return -1;
+    return v->type == IR_INT ? copy_reg(s, out, out, -4) : 0;
 }
 
-static int indexed(BackendState *s, int access, int store, const char *value,
-                   const char *base, const ArmValue *index) {
+static int indexed(BackendState *s, int access, int store, int value, int base, const ArmValue *index) {
     int bytes = access < 0 ? -access : access;
-    char line[96];
-    const char *op = store ? (bytes == 1 ? "strb " : bytes == 2 ? "strh " : "str ") :
-        access == -1 ? "ldrsb " : access == -2 ? "ldrsh " : access == -4 ? "ldrsw " :
-        bytes == 1 ? "ldrb " : bytes == 2 ? "ldrh " : "ldr ";
-    rt_copy_string(line, sizeof(line), op);
-    append_reg(line, value, bytes == 8 || (!store && access < 0));
-    append(line, ", [");
-    append(line, base);
-    if (index->reg) {
-        append(line, ", ");
-        append(line, index->reg);
-        if (bytes > 1) append(line, bytes == 2 ? ", lsl #1" : bytes == 4 ? ", lsl #2" : ", lsl #3");
-    } else if (index->literal) {
-        append(line, ", #");
-        size_t pos = rt_strlen(line);
-        rt_unsigned_to_string(index->literal * (unsigned)bytes, line + pos, sizeof(line) - pos);
-    }
-    append(line, "]");
-    return emit_instruction(s, line);
+    return arm_memory(s, store, access, value, base, index->reg, index->literal * (unsigned)bytes);
 }
 
-static int branch_zero(BackendState *s, const char *reg, int wide, int nonzero, const char *label) {
+static int branch_zero(BackendState *s, int reg, int wide, int nonzero, const char *label) {
+    if (s->backend->arm_word)
+        return branch_word(s, (wide ? 0x80000000U : 0) | (nonzero ? 0x35000000U : 0x34000000U) |
+                           (unsigned)reg, ARM_FIX_BRANCH19, label);
     char op[96];
     rt_copy_string(op, sizeof(op), nonzero ? "cbnz " : "cbz ");
     append_reg(op, reg, wide);
@@ -595,61 +878,41 @@ static int branch_zero(BackendState *s, const char *reg, int wide, int nonzero, 
 }
 
 static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse use) {
-    char line[96];
     if (!v->rhs) {
-        if (v->op[0] == '#') return emit_load_immediate_register(s, v->reg, v->literal);
+        if (v->op[0] == '#') return arm_constant(s, v->reg, v->literal);
         if (v->lhs) {
             if (lower(s, v->lhs, 0, ARM_VALUE)) return -1;
-            const char *src = v->lhs->reg;
+            int src = v->lhs->reg;
             if (v->op[0] == 'C') {
                 int width = v->cast_width;
-                if (!width || width == 4 || width == -4) return arm_copy_scalar(s, v->reg, src, width);
-                rt_copy_string(line, sizeof(line), width == 1 ? "uxtb " : width == -1 ? "sxtb " :
-                               width == 2 ? "uxth " : "sxth ");
-                append_reg(line, v->reg, width < 0);
-                append(line, ", ");
-                append_reg(line, src, 0);
-                return emit_instruction(s, line);
+                if (!width || width == 4 || width == -4) return copy_reg(s, v->reg, src, width);
+                ArmOp op = width == 1 ? A64_UXTB : width == -1 ? A64_SXTB : width == 2 ? A64_UXTH : A64_SXTH;
+                return arm_regs(s, op, width < 0, v->reg, src, 0, 0);
             }
             if (v->op[0] == '!') {
-                rt_copy_string(line, sizeof(line), "cmp ");
-                append_reg(line, src, v->lhs->type >= IR_LONG);
-                append(line, ", #0");
-                if (emit_instruction(s, line)) return -1;
-                rt_copy_string(line, sizeof(line), "cset ");
-                append_reg(line, v->reg, 0);
-                append(line, ", eq");
-                return emit_instruction(s, line);
+                if (arm_immediate(s, A64_CMP, v->lhs->type >= IR_LONG, src, 0, 0)) return -1;
+                return arm_regs(s, A64_CSET, 0, v->reg, 0, 0, A64_EQ);
             }
-            rt_copy_string(line, sizeof(line), v->op[0] == '~' ? "mvn " : "neg ");
-            append_reg(line, v->reg, v->type >= IR_LONG);
-            append(line, ", ");
-            append_reg(line, src, v->type >= IR_LONG);
-            if (emit_instruction(s, line)) return -1;
-            return v->type == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+            if (arm_regs(s, v->op[0] == '~' ? A64_MVN : A64_NEG, v->type >= IR_LONG, v->reg, src, 0, 0)) return -1;
+            return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
         }
         if (v->frame) {
             if (emit_local_address(s, v->frame->offset, "x9")) return -1;
-            return emit_load_from_address_into_register(s, "x9", v->reg, type_access_size(v->frame->type_text, 1));
+            return arm_memory(s, 0, type_access_size(v->frame->type_text, 1), v->reg, 9, ARM_NO_REG, 0);
         }
         return 0;
     }
     if (v->load) {
-        if (v->rhs->reg && lower(s, v->rhs, 0, ARM_VALUE)) return -1;
+        if (v->rhs->reg != ARM_NO_REG && lower(s, v->rhs, 0, ARM_VALUE)) return -1;
         return indexed(s, v->load, 0, v->reg, v->base, v->rhs);
     }
     if (v->op[0] == '+' && !v->lhs->rhs && comparison(v->rhs)) {
         const ArmValue *test = v->rhs;
         if (lower(s, v->lhs, 0, ARM_VALUE) || lower(s, test, 0, ARM_INCREMENT)) return -1;
         IrIntegerType type = test->lhs->type > test->rhs->type ? test->lhs->type : test->rhs->type;
-        rt_copy_string(line, sizeof(line), "cinc ");
-        append_reg(line, v->reg, v->type >= IR_LONG);
-        append(line, ", ");
-        append_reg(line, v->lhs->reg, v->type >= IR_LONG);
-        append(line, ", ");
-        append(line, condition(test->op, type == IR_UINT || type == IR_ULONG, 0));
-        if (emit_instruction(s, line)) return -1;
-        return v->type == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+        if (arm_regs(s, A64_CINC, v->type >= IR_LONG, v->reg, v->lhs->reg, 0,
+                     condition(test->op, type == IR_UINT || type == IR_ULONG, 0))) return -1;
+        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
     }
     if (fuse_product(v)) {
         const ArmValue *mul = v->lhs;
@@ -662,65 +925,42 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
         if (factor->op[0] == '#') {
             int shifted = shifted_product(s, v, x, factor->literal, wide);
             if (shifted < 0) return -1;
-            if (shifted) return v->type == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+            if (shifted) return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
         }
         if (factor->op[0] == '#' && lower(s, factor, 0, ARM_VALUE)) return -1;
-        rt_copy_string(line, sizeof(line), "madd ");
-        append_reg(line, v->reg, wide);
-        append(line, ", ");
-        append_reg(line, mul->lhs->reg, wide);
-        append(line, ", ");
-        append_reg(line, mul->rhs->reg, wide);
-        append(line, ", ");
-        append_reg(line, v->rhs->reg, wide);
-        if (emit_instruction(s, line)) return -1;
-        return v->type == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+        if (arm_regs(s, A64_MADD, wide, v->reg, mul->lhs->reg, mul->rhs->reg, v->rhs->reg)) return -1;
+        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
     }
-    if (lower(s, v->lhs, 0, ARM_VALUE) || (v->rhs->reg && lower(s, v->rhs, 0, ARM_VALUE))) return -1;
+    int rhs_reg = v->rhs->reg != ARM_NO_REG;
+    if (lower(s, v->lhs, 0, ARM_VALUE) || (rhs_reg && lower(s, v->rhs, 0, ARM_VALUE))) return -1;
     if (v->op[0] == '/' || v->op[0] == '%') return divide(s, v);
     if (precedence(v->op) == 6) {
-        const char *shift = v->op[0] == '<' ? "lsl " : v->type == IR_UINT || v->type == IR_ULONG ? "lsr " : "asr ";
-        if (v->rhs->reg) {
-            if (reg_op(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->reg, 0)) return -1;
-        } else if (shift_by(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
-        return v->type == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+        ArmOp shift = v->op[0] == '<' ? A64_LSL : v->type == IR_UINT || v->type == IR_ULONG ? A64_LSR : A64_ASR;
+        if (rhs_reg) {
+            if (arm_regs(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->reg, 0)) return -1;
+        } else if (arm_immediate(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
+        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
     }
     IrIntegerType common = v->lhs->type > v->rhs->type ? v->lhs->type : v->rhs->type;
     int wide = common >= IR_LONG;
     int cmp = comparison(v);
     char op = v->op[0];
-    if (branch && cmp && (op == '=' || op == '!') && !v->rhs->reg && !v->rhs->literal) {
+    if (branch && cmp && (op == '=' || op == '!') && !rhs_reg && !v->rhs->literal) {
         return branch_zero(s, v->lhs->reg, wide, (op == '!') == (use == ARM_BACKEDGE), branch);
     }
-    rt_copy_string(line, sizeof(line), cmp ? "cmp " : op == '+' ? "add " : op == '-' ? "sub " :
-                   op == '*' ? "mul " : op == '&' ? "and " : op == '^' ? "eor " : "orr ");
-    if (!cmp) {
-        append_reg(line, v->reg, wide);
-        append(line, ", ");
-    }
-    append_reg(line, v->lhs->reg, wide);
-    append(line, ", ");
-    if (v->rhs->reg) append_reg(line, v->rhs->reg, wide);
-    else {
-        append(line, "#");
-        rt_unsigned_to_string(v->rhs->literal, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-    }
-    if (emit_instruction(s, line)) return -1;
     if (cmp) {
+        if (rhs_reg ? arm_regs(s, A64_CMP, wide, v->lhs->reg, v->rhs->reg, 0, 0) :
+            arm_immediate(s, A64_CMP, wide, v->lhs->reg, 0, v->rhs->literal)) return -1;
         if (use == ARM_INCREMENT) return 0;
-        const char *cond = condition(v->op, common == IR_UINT || common == IR_ULONG, branch && use != ARM_BACKEDGE);
-        if (branch) {
-            rt_copy_string(line, sizeof(line), "b.");
-            append(line, cond);
-            return emit_jump_to_label(s, line, branch);
-        }
-        rt_copy_string(line, sizeof(line), "cset ");
-        append_reg(line, v->reg, 0);
-        append(line, ", ");
-        append(line, cond);
-        return emit_instruction(s, line);
+        ArmCondition cond = condition(v->op, common == IR_UINT || common == IR_ULONG, branch && use != ARM_BACKEDGE);
+        if (branch) return arm_branch(s, cond, branch);
+        return arm_regs(s, A64_CSET, 0, v->reg, 0, 0, cond);
     }
-    return common == IR_INT ? arm_copy_scalar(s, v->reg, v->reg, -4) : 0;
+    ArmOp code = op == '+' ? A64_ADD : op == '-' ? A64_SUB : op == '*' ? A64_MUL :
+                 op == '&' ? A64_AND : op == '^' ? A64_EOR : A64_ORR;
+    if (rhs_reg ? arm_regs(s, code, wide, v->reg, v->lhs->reg, v->rhs->reg, 0) :
+        arm_immediate(s, code, wide, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
+    return common == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
 }
 
 static int store_indexed(ArmPlan *plan, ArmValue *address) {
@@ -730,8 +970,8 @@ static int store_indexed(ArmPlan *plan, ArmValue *address) {
     ArmValue *index = address->rhs;
     ArmValue *value = parse(plan, 1, 0);
     if (!value || p->current.kind != EXPR_TOKEN_EOF ||
-        (!immediate_index(index) && !assign_regs(plan, index, 0)) || !assign_regs(plan, value, 0)) return 0;
-    if (index->reg && lower(s, index, 0, ARM_VALUE)) return -1;
+        (!immediate_index(index) && !assign_regs(plan, index, ARM_NO_REG)) || !assign_regs(plan, value, ARM_NO_REG)) return 0;
+    if (index->reg != ARM_NO_REG && lower(s, index, 0, ARM_VALUE)) return -1;
     if (lower(s, value, 0, ARM_VALUE)) return -1;
     if (indexed(s, address->load, 1, value->reg, address->base, index)) return -1;
     return 1;
@@ -743,12 +983,6 @@ static const BackendLocal *destination(BackendState *s, const char *name) {
     const BackendLocal *local = &s->locals[i];
     if (local->cached_register >= 0) return local;
     return scalar_local(local) && !compiler_ir_mentions_volatile(s->ir, name) ? local : 0;
-}
-
-static void start_expr(ExprParser *p, BackendState *s, const char *text) {
-    p->state = s;
-    p->cursor = text;
-    expr_next(p);
 }
 
 static const BackendLocal *take_local(ExprParser *p) {
@@ -777,19 +1011,20 @@ int arm_schedule_loads(BackendState *s, size_t first) {
             if (line_references_identifier(line, dst[k]->name)) independent = 0;
         if (!independent) break;
         ExprParser *p = &plan.parser;
-        start_expr(p, s, line + 5);
+        IrRange range = {ir->instructions[first+n].operands, 0};
+        expr_begin_range(p, s, range);
         dst[n] = take_local(p);
         if (!dst[n] || !names_equal(dst[n]->type_text, "unsigned int") || !expr_match_punct(p, "+=")) break;
         load[n] = parse(&plan, 1, 0);
         if (!load[n] || !load[n]->load || p->current.kind != EXPR_TOKEN_EOF ||
-            !assign_regs(&plan, load[n], 0)) break;
+            !assign_regs(&plan, load[n], ARM_NO_REG)) break;
     }
     if (n < 2) return 0;
     for (int k = 0; k < n; ++k)
         if (lower(s, load[k], 0, ARM_VALUE)) return -1;
     for (int k = 0; k < n; ++k) {
-        const char *reg = arm_cached_reg(s, dst[k]->cached_register);
-        if (reg_op(s, "add ", 0, reg, reg, load[k]->reg, 0)) return -1;
+        int reg = cached_number(s, dst[k]->cached_register);
+        if (arm_regs(s, A64_ADD, 0, reg, reg, load[k]->reg, 0)) return -1;
     }
     return n;
 }
@@ -798,7 +1033,7 @@ typedef struct {
     const BackendLocal *index;
     const BackendLocal *bound;
     const BackendLocal *dst;
-    const char *base;
+    int base;
     int bytes;
     int store;
     char op;
@@ -816,13 +1051,14 @@ static const BackendLocal *incremented(ExprParser *p) {
 
 /* Recognize a single unit-stride operation. The original scalar loop is
    retained for short inputs, residual elements and unsafe overlap. */
-static int vector_plan(BackendState *s, size_t first, size_t latch, const char *test, VectorLoop *loop) {
+static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *loop) {
     const CompilerIr *ir = s->ir;
     if (latch < first + 2 || !starts_with(ir->lines[latch-1], "eval ")) return 0;
     ArmPlan plan;
     plan.count = 0;
     ExprParser *p = &plan.parser;
-    start_expr(p, s, test);
+    IrRange range = {ir->instructions[first-1].operands, 0};
+    expr_begin_range(p, s, range);
     loop->index = take_local(p);
     if (!loop->index || !expr_match_punct(p, "<")) return 0;
     loop->bound = take_local(p);
@@ -830,7 +1066,8 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, const char *
         !names_equal(loop->index->type_text, loop->bound->type_text) ||
         (!names_equal(loop->index->type_text, "unsigned int") &&
          !names_equal(loop->index->type_text, "unsigned long"))) return 0;
-    start_expr(p, s, ir->lines[latch-1] + 5);
+    range.first = ir->instructions[latch-1].operands;
+    expr_begin_range(p, s, range);
     if (incremented(p) != loop->index) return 0;
     size_t end = latch - 1;
     if (end > first + 1 && names_equal(ir->lines[first], "scope-enter") &&
@@ -840,16 +1077,18 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, const char *
     }
     const char *body = ir->lines[first];
     if (compiler_ir_mentions_volatile(ir, body)) return 0;
-    int conditional = starts_with(body, "brfalse ");
+    const IrInstruction *stmt = &ir->instructions[first];
+    int conditional = stmt->op == IR_BRANCH;
     if (conditional) {
-        if (end != first + 3 || !starts_with(ir->lines[first+1], "eval ") ||
-            !starts_with(ir->lines[first+2], "label ")) return 0;
-        start_expr(p, s, ir->lines[first+1] + 5);
+        if (end != first + 3 || stmt[1].op != IR_EVAL || stmt[2].op != IR_LABEL ||
+            !names_equal(stmt->name, stmt[2].name)) return 0;
+        range.first = stmt[1].operands;
+        expr_begin_range(p, s, range);
         loop->dst = incremented(p);
-        start_expr(p, s, body + 8);
-    } else {
-        if (end != first + 1 || !starts_with(body, "eval ")) return 0;
-        start_expr(p, s, body + 5);
+    } else if (end != first + 1 || stmt->op != IR_EVAL) return 0;
+    range.first = stmt->operands;
+    expr_begin_range(p, s, range);
+    if (!conditional) {
         loop->dst = take_local(p);
         if (expr_match_punct(p, "[")) {
             if (take_local(p) != loop->index || !expr_match_punct(p, "]") || !expr_match_punct(p, "=")) return 0;
@@ -859,16 +1098,13 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, const char *
     if (!loop->dst || loop->dst == loop->index || loop->dst == loop->bound ||
         !names_equal(loop->dst->type_text, loop->store ? "unsigned int*" : "unsigned int")) return 0;
     ArmValue *value = parse(&plan, 1, 0);
-    if (!value) return 0;
-    if (conditional) {
-        if (!expr_match_punct(p, "->") || !names_equal(p->current.text, ir->lines[first+2] + 6)) return 0;
-    } else if (p->current.kind != EXPR_TOKEN_EOF) return 0;
+    if (!value || p->current.kind != EXPR_TOKEN_EOF) return 0;
     if (!conditional && !loop->store && value->op[0] == '^') {
         ArmValue *prev = value->rhs;
         value = value->lhs;
-        const char *i = arm_cached_reg(s, loop->index->cached_register);
-        if (prev->load != 4 || value->load != 4 || !names_equal(value->base, prev->base) ||
-            prev->rhs->op[0] != '-' || !prev->rhs->lhs->reg || !names_equal(prev->rhs->lhs->reg, i) ||
+        int i = cached_number(s, loop->index->cached_register);
+        if (prev->load != 4 || value->load != 4 || value->base != prev->base ||
+            prev->rhs->op[0] != '-' || prev->rhs->lhs->reg != i ||
             prev->rhs->rhs->op[0] != '#' || prev->rhs->rhs->literal != 1) return 0;
         loop->op = '^';
     } else if (!value->load) {
@@ -888,128 +1124,146 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, const char *
         value = value->lhs;
     } else if (conditional) return 0;
     if (value->load != 4 && (value->load != 1 || loop->store || loop->constant > 255)) return 0;
-    if (!value->rhs->reg || !names_equal(value->rhs->reg, arm_cached_reg(s, loop->index->cached_register))) return 0;
+    if (value->rhs->reg != cached_number(s, loop->index->cached_register)) return 0;
     loop->base = value->base;
     loop->bytes = value->load;
     return 1;
 }
 
+/* The loop planner uses a small, fixed subset of NEON arrangements. */
+static const struct { char name[7], dst[5], src[5]; unsigned bits; } vector_ops[] = {
+    {"add", ".4s", ".4s", 0x4ea08400U}, {"sub", ".4s", ".4s", 0x6ea08400U},
+    {"eor", ".16b", ".16b", 0x6e201c00U}, {"cmeq", ".4s", ".4s", 0x6ea08c00U},
+    {"cmeq", ".16b", ".16b", 0x6e208c00U}, {"cmhi", ".4s", ".4s", 0x6ea03400U},
+    {"cmhi", ".16b", ".16b", 0x6e203400U}, {"umull", ".2d", ".2s", 0x2ea0c000U},
+    {"umull2", ".2d", ".4s", 0x6ea0c000U}, {"uzp2", ".4s", ".4s", 0x4e805800U},
+    {"mls", ".4s", ".4s", 0x6ea09400U}, {"ushr", ".4s", ".4s", 0x6f000400U},
+    {"ushr", ".16b", ".16b", 0x6f000400U}, {"uaddlp", ".8h", ".16b", 0x6e202800U},
+    {"uadalp", ".4s", ".8h", 0x6e606800U}, {"addv", "s", ".4s", 0x4eb1b800U},
+    {"fmov", "w", "s", 0x1e260000U}, {"movi", ".4s", "", 0x4f000400U},
+    {"dup", ".4s", "w", 0x4e040c00U}, {"dup", ".16b", "w", 0x4e010c00U},
+    {"ldr", "q", "x", 0x3dc00000U}, {"str", "q", "x", 0x3d800000U}
+};
+
+unsigned arm_encode_vector(ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
+    unsigned bits = vector_ops[op].bits | n << 5 | d;
+    if (op <= V_MLS) return bits | operand << 16;
+    if (op == V_USHR || op == V_USHR_B) return bits | ((op == V_USHR ? 64U : 16U) - operand) << 16;
+    if (op == V_LDR || op == V_STR) return bits | (operand / 16) << 10;
+    return bits;
+}
+
+static void vector_reg_name(char *line, const char *shape, unsigned reg) {
+    append(line, *shape == '.' ? "v" : shape);
+    append_number(line, reg);
+    if (*shape == '.') append(line, shape);
+}
+
+static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
+    if (s->backend->arm_word) return machine(s, arm_encode_vector(op, d, n, operand));
+    char line[96];
+    rt_copy_string(line, sizeof(line), vector_ops[op].name);
+    append(line, " ");
+    vector_reg_name(line, vector_ops[op].dst, d);
+    append(line, ", ");
+    int memory = op == V_LDR || op == V_STR;
+    if (memory) append(line, "[");
+    if (op == V_MOVI) append(line, "#0");
+    else vector_reg_name(line, vector_ops[op].src, n);
+    if (op <= V_MLS) {
+        append(line, ", ");
+        vector_reg_name(line, vector_ops[op].src, operand);
+    } else if (operand) {
+        append(line, ", #");
+        append_number(line, operand);
+    }
+    if (memory) append(line, "]");
+    return emit_instruction(s, line);
+}
+
 static int vector_remainder(BackendState *s, unsigned shift) {
-    char line[96] = "ushr v6.4s, v6.4s, #";
-    size_t n = rt_strlen(line);
-    rt_unsigned_to_string(shift, line + n, sizeof(line) - n);
     for (int i = 0; i < 2; ++i) {
-        if (emit_instruction(s, i ? "umull v6.2d, v1.2s, v2.2s" : "umull v6.2d, v0.2s, v2.2s") ||
-            emit_instruction(s, i ? "umull2 v7.2d, v1.4s, v2.4s" : "umull2 v7.2d, v0.4s, v2.4s") ||
-            emit_instruction(s, "uzp2 v6.4s, v6.4s, v7.4s") || emit_instruction(s, line) ||
-            emit_instruction(s, i ? "mls v1.4s, v6.4s, v3.4s" : "mls v0.4s, v6.4s, v3.4s")) return -1;
+        if (vector_op(s, V_UMULL, 6, i, 2) || vector_op(s, V_UMULL2, 7, i, 2) ||
+            vector_op(s, V_UZP2, 6, 6, 7) || vector_op(s, V_USHR, 6, 6, shift) ||
+            vector_op(s, V_MLS, i, 6, 3)) return -1;
     }
     return 0;
 }
 
-static int add_shifted(BackendState *s, int wide, const char *dst, const char *base,
-                       const char *index, unsigned shift) {
-    char line[96] = "add ";
-    append_reg(line, dst, wide);
-    append(line, ", ");
-    append_reg(line, base, wide);
-    append(line, ", ");
-    append_reg(line, index, wide);
-    if (shift) {
-        append(line, ", lsl #");
-        rt_unsigned_to_string(shift, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
-    }
-    return emit_instruction(s, line);
-}
-
-int arm_vector_loop(BackendState *s, size_t first, size_t latch, const char *condition_text, const char *test) {
+int arm_vector_loop(BackendState *s, size_t first, size_t latch, const char *test) {
     VectorLoop loop = {0};
-    if (!vector_plan(s, first, latch, condition_text, &loop)) return 0;
-    const char *index = arm_cached_reg(s, loop.index->cached_register);
-    const char *bound = arm_cached_reg(s, loop.bound->cached_register);
-    const char *dst = arm_cached_reg(s, loop.dst->cached_register);
+    if (!vector_plan(s, first, latch, &loop)) return 0;
+    int index = cached_number(s, loop.index->cached_register);
+    int bound = cached_number(s, loop.bound->cached_register);
+    int dst = cached_number(s, loop.dst->cached_register);
     int wide = names_equal(loop.index->type_text, "unsigned long");
     int bytes = loop.bytes == 1;
     unsigned shift = bytes ? 5 : 3;
     char label[64] = "vector_";
     rt_unsigned_to_string(first, label + 7, sizeof(label) - 7);
-    char line[96] = "cmp ";
-    append_reg(line, index, wide);
-    append(line, ", ");
-    append_reg(line, bound, wide);
-    if (emit_instruction(s, line) || emit_jump_to_label(s, "b.hs", test) ||
-        reg_op(s, "sub ", wide, "x2", bound, index, 0) ||
-        shift_by(s, "lsr ", wide, "x2", "x2", shift) ||
-        branch_zero(s, "x2", wide, 0, test) ||
-        add_shifted(s, 1, "x0", loop.base, index, bytes ? 0 : 2)) return -1;
+    if (arm_regs(s, A64_CMP, wide, index, bound, 0, 0) || arm_branch(s, A64_HS, test) ||
+        arm_regs(s, A64_SUB, wide, 2, bound, index, 0) ||
+        arm_immediate(s, A64_LSR, wide, 2, 2, shift) ||
+        branch_zero(s, 2, wide, 0, test) ||
+        arm_regs(s, A64_ADD, 1, 0, loop.base, index, bytes ? 0 : 2)) return -1;
     if (loop.store) {
         /* A forward store less than one batch ahead can change a later
            input within that batch. Falling back also covers in-place use. */
-        if (reg_op(s, "sub ", 1, "x3", dst, loop.base, 0) ||
-            emit_instruction(s, "cmp x3, #32") || emit_jump_to_label(s, "b.lo", test) ||
-            add_shifted(s, 1, "x1", dst, index, 2)) return -1;
-    } else if (emit_instruction(s, "movi v4.4s, #0") || emit_instruction(s, "movi v5.4s, #0")) return -1;
+        if (arm_regs(s, A64_SUB, 1, 3, dst, loop.base, 0) ||
+            arm_immediate(s, A64_CMP, 1, 3, 0, 32) || arm_branch(s, A64_LO, test) ||
+            arm_regs(s, A64_ADD, 1, 1, dst, index, 2)) return -1;
+    } else if (vector_op(s, V_MOVI, 4, 0, 0) || vector_op(s, V_MOVI, 5, 0, 0)) return -1;
     int adjacent = !loop.store && loop.op == '^';
     if (adjacent) {
-        if (branch_zero(s, index, wide, 0, test) || emit_instruction(s, "sub x1, x0, #4")) return -1;
+        if (branch_zero(s, index, wide, 0, test) || arm_immediate(s, A64_SUB, 1, 1, 0, 4)) return -1;
     } else if (loop.op == '%') {
-        if (emit_load_immediate_register(s, "x3", loop.magic) || emit_instruction(s, "dup v2.4s, w3") ||
-            emit_load_immediate_register(s, "x3", loop.constant) || emit_instruction(s, "dup v3.4s, w3")) return -1;
-    } else if (loop.op && (emit_load_immediate_register(s, "x3", loop.constant) ||
-                           emit_instruction(s, bytes ? "dup v2.16b, w3" : "dup v2.4s, w3"))) return -1;
-    if (add_shifted(s, wide, index, index, "x2", shift)) return -1;
+        if (arm_constant(s, 3, loop.magic) || vector_op(s, V_DUP, 2, 3, 0) ||
+            arm_constant(s, 3, loop.constant) || vector_op(s, V_DUP, 3, 3, 0)) return -1;
+    } else if (loop.op && (arm_constant(s, 3, loop.constant) ||
+                           vector_op(s, bytes ? V_DUP_B : V_DUP, 2, 3, 0))) return -1;
+    if (arm_regs(s, A64_ADD, wide, index, index, 2, shift)) return -1;
     char scoped[128];
     write_label_name(s, scoped, sizeof(scoped), label);
     rt_copy_string(scoped + rt_strlen(scoped), sizeof(scoped) - rt_strlen(scoped), ":");
-    if (emit_line(s, scoped) || emit_instruction(s, "ldr q0, [x0]") ||
-        emit_instruction(s, "ldr q1, [x0, #16]") || emit_instruction(s, "add x0, x0, #32")) return -1;
+    if (emit_line(s, scoped) || vector_op(s, V_LDR, 0, 0, 0) ||
+        vector_op(s, V_LDR, 1, 0, 16) || arm_immediate(s, A64_ADD, 1, 0, 0, 32)) return -1;
     if (adjacent) {
-        if (emit_instruction(s, "ldr q2, [x1]") || emit_instruction(s, "ldr q3, [x1, #16]") ||
-            emit_instruction(s, "add x1, x1, #32") ||
-            emit_instruction(s, "eor v0.16b, v0.16b, v2.16b") ||
-            emit_instruction(s, "eor v1.16b, v1.16b, v3.16b")) return -1;
+        if (vector_op(s, V_LDR, 2, 1, 0) || vector_op(s, V_LDR, 3, 1, 16) ||
+            arm_immediate(s, A64_ADD, 1, 1, 1, 32) ||
+            vector_op(s, V_EOR, 0, 0, 2) || vector_op(s, V_EOR, 1, 1, 3)) return -1;
     } else if (loop.op == '%') {
         if (vector_remainder(s, loop.shift)) return -1;
     } else if (loop.op) {
-        const char *op = loop.op == '=' ? "cmeq " : loop.op == '>' ? "cmhi " :
-                         loop.op == '+' ? "add " : loop.op == '-' ? "sub " : "eor ";
-        int byte_op = bytes || loop.op == '^';
-        for (int i = 0; i < 2; ++i) {
-            rt_copy_string(line, sizeof(line), op);
-            if (byte_op) append(line, i ? "v1.16b, v1.16b, v2.16b" : "v0.16b, v0.16b, v2.16b");
-            else append(line, i ? "v1.4s, v1.4s, v2.4s" : "v0.4s, v0.4s, v2.4s");
-            if (emit_instruction(s, line)) return -1;
-        }
+        ArmVectorOp op = loop.op == '=' ? (bytes ? V_CMEQ_B : V_CMEQ) :
+                         loop.op == '>' ? (bytes ? V_CMHI_B : V_CMHI) :
+                         loop.op == '+' ? V_ADD : loop.op == '-' ? V_SUB : V_EOR;
+        for (int i = 0; i < 2; ++i) if (vector_op(s, op, i, i, 2)) return -1;
     }
     if (loop.store) {
-        if (emit_instruction(s, "str q0, [x1]") || emit_instruction(s, "str q1, [x1, #16]") ||
-            emit_instruction(s, "add x1, x1, #32")) return -1;
+        if (vector_op(s, V_STR, 0, 1, 0) || vector_op(s, V_STR, 1, 1, 16) ||
+            arm_immediate(s, A64_ADD, 1, 1, 1, 32)) return -1;
     } else if (bytes) {
-        if (loop.op && (emit_instruction(s, "ushr v0.16b, v0.16b, #7") ||
-                        emit_instruction(s, "ushr v1.16b, v1.16b, #7"))) return -1;
-        if (emit_instruction(s, "uaddlp v0.8h, v0.16b") || emit_instruction(s, "uaddlp v1.8h, v1.16b") ||
-            emit_instruction(s, "uadalp v4.4s, v0.8h") || emit_instruction(s, "uadalp v5.4s, v1.8h")) return -1;
+        if (loop.op && (vector_op(s, V_USHR_B, 0, 0, 7) || vector_op(s, V_USHR_B, 1, 1, 7))) return -1;
+        if (vector_op(s, V_UADDLP, 0, 0, 0) || vector_op(s, V_UADDLP, 1, 1, 0) ||
+            vector_op(s, V_UADALP, 4, 0, 0) || vector_op(s, V_UADALP, 5, 1, 0)) return -1;
     } else {
-        int mask = loop.op == '=' || loop.op == '>';
-        if (emit_instruction(s, mask ? "sub v4.4s, v4.4s, v0.4s" : "add v4.4s, v4.4s, v0.4s") ||
-            emit_instruction(s, mask ? "sub v5.4s, v5.4s, v1.4s" : "add v5.4s, v5.4s, v1.4s")) return -1;
+        ArmVectorOp op = loop.op == '=' || loop.op == '>' ? V_SUB : V_ADD;
+        if (vector_op(s, op, 4, 4, 0) || vector_op(s, op, 5, 5, 1)) return -1;
     }
-    if (emit_instruction(s, "sub x2, x2, #1") || branch_zero(s, "x2", 1, 1, label)) return -1;
-    if (!loop.store && (emit_instruction(s, "add v4.4s, v4.4s, v5.4s") ||
-        emit_instruction(s, "addv s4, v4.4s") || emit_instruction(s, "fmov w3, s4") ||
-        reg_op(s, "add ", 0, dst, dst, "x3", 0))) return -1;
+    if (arm_immediate(s, A64_SUB, 1, 2, 2, 1) || branch_zero(s, 2, 1, 1, label)) return -1;
+    if (!loop.store && (vector_op(s, V_ADD, 4, 4, 5) ||
+        vector_op(s, V_ADDV, 4, 4, 0) || vector_op(s, V_FMOV, 3, 4, 0) ||
+        arm_regs(s, A64_ADD, 0, dst, dst, 3, 0))) return -1;
     return 1;
 }
 
-int arm_try_scalar(BackendState *s, const char *expr, const char *target, const char *branch, ArmUse use) {
+int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char *branch, ArmUse use) {
     int discard = use == ARM_DISCARD;
     ArmPlan plan;
     plan.count = 0;
     plan.temps = target || discard ? 0 : 1;
     ExprParser *p = &plan.parser;
-    p->state = s;
-    p->cursor = expr;
-    expr_next(p);
+    expr_begin_range(p, s, expr);
     const BackendLocal *dst = target ? destination(s, target) : 0;
     char op[3] = {0};
     int increment = 0;
@@ -1041,7 +1295,7 @@ int arm_try_scalar(BackendState *s, const char *expr, const char *target, const 
         root->op[0] = '#';
     }
     int frame = dst && dst->cached_register < 0;
-    const char *out = dst && !frame ? arm_cached_reg(s, dst->cached_register) : "x0";
+    int out = dst && !frame ? cached_number(s, dst->cached_register) : 0;
     if (use == ARM_INCREMENT) {
         if (frame || !comparison(root)) return 0;
         op[0] = '+';
@@ -1065,7 +1319,7 @@ int arm_try_scalar(BackendState *s, const char *expr, const char *target, const 
     if (!branch) {
         int conversion = dst && (root->op[0] != '#' || root->literal > 0x7fffffffU) && root->type != integer_type(dst->type_text)
                          ? type_access_size(dst->type_text, 1) : 0;
-        if (arm_copy_scalar(s, out, root->reg, conversion)) return -1;
+        if (copy_reg(s, out, root->reg, conversion)) return -1;
         if (frame && emit_store_name(s, dst->name)) return -1;
         if (!dst) {
             const char *type = function_return_type(s, s->current_function);

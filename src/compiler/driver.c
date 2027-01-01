@@ -16,7 +16,6 @@
 #define COMPILER_MAX_INPUT_FILES 256
 #define COMPILER_MAX_EXTRA_LINK_ARGS 32
 #define COMPILER_MAX_LINK_ARGS (COMPILER_MAX_INPUT_FILES * 4 + 64)
-#define COMPILER_MANIFEST_MAX_BYTES (1024 * 1024)
 #define COMPILER_LTO_MAX_TRACKED_NAMES 1024
 
 /* Keep large per-mode scratch frames off unrelated command paths. */
@@ -351,7 +350,7 @@ static int parse_target(const char *text, CompilerTarget *target_out) {
 }
 
 static void write_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-fno-vectorize] [-o OUTPUT] FILE...");
+    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [--time] [-I DIR] [-DNAME=VALUE] [-c] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-fno-vectorize] ([-o OUTPUT] FILE... | --compile-manifest FILE|-)");
     rt_write_cstr(2, "Targets: ");
     compiler_target_write_names(2);
     rt_write_char(2, '\n');
@@ -392,6 +391,12 @@ static const char *pick_output_path(const CompilerOptions *options, char *buffer
     rt_copy_string(buffer + last_dot, buffer_size - last_dot, suffix);
     return buffer;
 }
+
+/* Sequential inputs share capacity, not declarations, macros or IR facts.
+   Combined LTO modules copy their lines before the next parser reset. */
+static CompilerParser parser;
+static CompilerSource unit_source;
+static CompilerPreprocessor unit_preprocessor;
 
 static int parse_translation_unit(const CompilerOptions *options);
 static void write_preprocessor_error(const char *program_name, const CompilerPreprocessor *preprocessor);
@@ -1103,34 +1108,16 @@ static int parse_lto_input_to_ir(
     CompilerLtoNameSet *defined_names,
     size_t module_index
 ) {
-    CompilerOptions parse_options = *options;
-    CompilerPreprocessor preprocessor;
-    static CompilerParser parser;
-    static CompilerSource source;
-
-    parse_options.input_path = input_path;
-    parse_options.output_path = 0;
-    parse_options.input_paths[0] = input_path;
-    parse_options.input_count = 1U;
-    parse_options.compile_only = 0;
-    parse_options.syntax_only = 0;
-    parse_options.dump_tokens = 0;
-    parse_options.preprocess_only = 0;
-    parse_options.dump_ast = 0;
-    parse_options.dump_ir = 0;
-    parse_options.emit_assembly = 0;
-
-    if (configure_preprocessor(&preprocessor, &parse_options) != 0) {
+    if (configure_preprocessor(&unit_preprocessor, options) != 0) {
         tool_write_error(options->program_name, "failed to initialize preprocessor for target ", target_name(options->target));
         return 1;
     }
-    if (compiler_preprocess_file(&preprocessor, input_path, &source) != 0) {
-        write_preprocessor_error(options->program_name, &preprocessor);
+    if (compiler_preprocess_file(&unit_preprocessor, input_path, &unit_source) != 0) {
+        write_preprocessor_error(options->program_name, &unit_preprocessor);
         return 1;
     }
 
-    compiler_ir_destroy(&parser.ir);
-    compiler_parser_init(&parser, &source, 0, 0, -1);
+    compiler_parser_reset(&parser, &unit_source, 0, 0, -1);
     parser.ir.label_counter = combined_ir->label_counter;
     parser.ir.temp_counter = combined_ir->temp_counter;
     if (compiler_parse_translation_unit(&parser) != 0) {
@@ -1628,12 +1615,10 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
                 return -1;
             }
             options->compile_manifest_path = argv[++i];
-            options->compile_only = 1;
             continue;
         }
         if (starts_with(arg, "--compile-manifest=")) {
             options->compile_manifest_path = arg + 19;
-            options->compile_only = 1;
             continue;
         }
         if (text_equals(arg, "-S") || text_equals(arg, "--emit-asm")) {
@@ -1982,9 +1967,6 @@ static DRIVER_NOINLINE int dump_tokens(const CompilerOptions *options) {
 static int parse_translation_unit(const CompilerOptions *options) {
     CompilerBackend backend;
     CompilerObjectWriter object_writer;
-    CompilerPreprocessor preprocessor;
-    static CompilerParser parser;
-    static CompilerSource source;
     char derived_output_path[COMPILER_PATH_CAPACITY];
     const char *output_path;
     int out_fd = 1;
@@ -2017,7 +1999,7 @@ static int parse_translation_unit(const CompilerOptions *options) {
         return 1;
     }
 
-    if (configure_preprocessor(&preprocessor, options) != 0) {
+    if (configure_preprocessor(&unit_preprocessor, options) != 0) {
         tool_write_error(options->program_name, "failed to initialize preprocessor for target ", target_name(options->target));
         return 1;
     }
@@ -2032,17 +2014,16 @@ static int parse_translation_unit(const CompilerOptions *options) {
     }
 
     stage_start = platform_get_monotonic_time_ns();
-    if (compiler_preprocess_file(&preprocessor, options->input_path, &source) != 0) {
+    if (compiler_preprocess_file(&unit_preprocessor, options->input_path, &unit_source) != 0) {
         if (should_close) {
             (void)platform_close(out_fd);
         }
-        write_preprocessor_error(options->program_name, &preprocessor);
+        write_preprocessor_error(options->program_name, &unit_preprocessor);
         return 1;
     }
     after_preprocess = platform_get_monotonic_time_ns();
 
-    compiler_ir_destroy(&parser.ir);
-    compiler_parser_init(&parser, &source, options->dump_ast, options->dump_ir, out_fd);
+    compiler_parser_reset(&parser, &unit_source, options->dump_ast, options->dump_ir, out_fd);
     if (compiler_parse_translation_unit(&parser) != 0) {
         if (should_close) {
             (void)platform_close(out_fd);
@@ -2149,52 +2130,35 @@ static int copy_manifest_path(const char *start, const char *end, char *buffer, 
 }
 
 static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *options) {
-    static char manifest_data[COMPILER_MANIFEST_MAX_BYTES + 1U];
+    ToolRecordReader reader;
+    char line[COMPILER_IR_LINE_CAPACITY];
     char input_path[COMPILER_PATH_CAPACITY];
     char output_path[COMPILER_PATH_CAPACITY];
-    int fd;
-    long bytes_read;
-    size_t size = 0;
-    const char *cursor;
+    int fd, close_fd;
     int status = 0;
 
-    fd = platform_open_read(options->compile_manifest_path);
-    if (fd < 0) {
+    if (tool_open_input(options->compile_manifest_path, &fd, &close_fd)) {
         tool_write_error(options->program_name, "cannot open compile manifest ", options->compile_manifest_path);
         return 1;
     }
-    while (size < COMPILER_MANIFEST_MAX_BYTES &&
-           (bytes_read = platform_read(fd, manifest_data + size, COMPILER_MANIFEST_MAX_BYTES - size)) > 0) {
-        size += (size_t)bytes_read;
-    }
-    (void)platform_close(fd);
-    if (bytes_read < 0) {
-        tool_write_error(options->program_name, "cannot read compile manifest ", options->compile_manifest_path);
-        return 1;
-    }
-    if (size == COMPILER_MANIFEST_MAX_BYTES) {
-        tool_write_error(options->program_name, "compile manifest is too large ", options->compile_manifest_path);
-        return 1;
-    }
-    manifest_data[size] = '\0';
-
-    compiler_source_cache_clear();
-    compiler_source_cache_set_enabled(1);
-
-    cursor = manifest_data;
-    while (*cursor != '\0') {
-        const char *line_start = cursor;
-        const char *line_end;
-        const char *separator;
-        CompilerOptions per_input;
-
-        while (*cursor != '\0' && *cursor != '\n') {
-            cursor += 1;
+    CompilerOptions per_input = *options;
+    per_input.input_path = input_path;
+    per_input.output_path = options->syntax_only ? 0 : output_path;
+    per_input.input_paths[0] = input_path;
+    per_input.input_count = 1U;
+    per_input.compile_manifest_path = 0;
+    per_input.compile_only = !options->syntax_only && !options->emit_assembly;
+    tool_record_reader_init(&reader, fd, '\n');
+    for (;;) {
+        int have_line;
+        if (tool_record_reader_next(&reader, line, sizeof(line), &have_line)) {
+            tool_write_error(options->program_name, "unreadable or overlong compile manifest record in ", options->compile_manifest_path);
+            status = 1;
+            break;
         }
-        line_end = cursor;
-        if (*cursor == '\n') {
-            cursor += 1;
-        }
+        if (!have_line) break;
+        const char *line_start = line;
+        const char *line_end = line + reader.record_length;
         while (line_start < line_end && (*line_start == ' ' || *line_start == '\t' || *line_start == '\r')) {
             line_start += 1;
         }
@@ -2202,30 +2166,18 @@ static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *option
             continue;
         }
 
-        separator = line_start;
-        while (separator < line_end && *separator != '\t' && *separator != ' ') {
-            separator += 1;
+        const char *separator = line_end;
+        if (!options->syntax_only) {
+            separator = line_start;
+            while (separator < line_end && *separator != '\t' && *separator != ' ') ++separator;
         }
-        if (separator == line_end || copy_manifest_path(line_start, separator, input_path, sizeof(input_path)) != 0 ||
-            copy_manifest_path(separator, line_end, output_path, sizeof(output_path)) != 0) {
+        if (rt_strlen(line) != reader.record_length ||
+            copy_manifest_path(line_start, separator, input_path, sizeof(input_path)) ||
+            (!options->syntax_only && copy_manifest_path(separator, line_end, output_path, sizeof(output_path)))) {
             tool_write_error(options->program_name, "invalid compile manifest line in ", options->compile_manifest_path);
             status = 1;
             break;
         }
-
-        per_input = *options;
-        per_input.input_path = input_path;
-        per_input.output_path = output_path;
-        per_input.input_paths[0] = input_path;
-        per_input.input_count = 1U;
-        per_input.compile_manifest_path = 0;
-        per_input.compile_only = 1;
-        per_input.syntax_only = 0;
-        per_input.dump_tokens = 0;
-        per_input.preprocess_only = 0;
-        per_input.dump_ast = 0;
-        per_input.dump_ir = 0;
-        per_input.emit_assembly = 0;
 
         if (parse_translation_unit(&per_input) != 0) {
             status = 1;
@@ -2233,8 +2185,7 @@ static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *option
         }
     }
 
-    compiler_source_cache_set_enabled(0);
-    compiler_source_cache_clear();
+    tool_close_input(fd, close_fd);
     return status;
 }
 
@@ -2242,8 +2193,9 @@ static DRIVER_NOINLINE int run_compiler(const CompilerOptions *options) {
     size_t i;
 
     if (options->compile_manifest_path != 0) {
-        if (options->output_path != 0 || options->preprocess_only || options->dump_tokens || options->dump_ast || options->dump_ir || options->emit_assembly || options->syntax_only) {
-            tool_write_error(options->program_name, "--compile-manifest only supports object compilation", "");
+        if (options->output_path || options->input_count || options->preprocess_only || options->dump_tokens ||
+            options->dump_ast || options->dump_ir || options->emit_assembly + options->syntax_only + options->compile_only > 1) {
+            tool_write_error(options->program_name, "--compile-manifest requires one of -c, -S or -fsyntax-only and no other files", "");
             return 1;
         }
         return compile_manifest_inputs(options);
@@ -2268,8 +2220,8 @@ static DRIVER_NOINLINE int run_compiler(const CompilerOptions *options) {
     }
 
     if (options->compile_only || options->emit_assembly || options->syntax_only || options->dump_ast || options->dump_ir) {
+        CompilerOptions per_input = *options;
         for (i = 0; i < options->input_count; ++i) {
-            CompilerOptions per_input = *options;
             per_input.input_path = options->input_paths[i];
             if (parse_translation_unit(&per_input) != 0) {
                 return 1;
@@ -2295,7 +2247,11 @@ int compiler_main(int argc, char **argv) {
     int parsed = parse_options(argc, argv, &options);
     if (parsed != 0) return parsed == 1 || parsed == 2 ? 0 : 1;
     options.external = &external;
+    compiler_ir_init(&parser.ir);
+    compiler_source_cache_set_enabled(options.compile_manifest_path != 0 || options.input_count > 1);
     int result = run_compiler(&options);
+    compiler_source_cache_set_enabled(0);
+    compiler_ir_destroy(&parser.ir);
     if (options.toolchain_report) {
         rt_write_cstr(2, "ncc external_assemblies=");
         rt_write_uint(2, external.assemblies);

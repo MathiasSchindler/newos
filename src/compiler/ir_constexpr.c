@@ -133,6 +133,25 @@ static char ir_decode_escaped_char(const char **cursor_inout) {
 }
 
 void ir_const_next(IrConstParser *parser) {
+    if (parser->operand) {
+        const IrOperand *item = parser->operand;
+        parser->operand = item->next;
+        IrConstToken *token = &parser->current;
+        token->text[0] = '\0';
+        if (item->token.kind == EXPR_TOKEN_EOF) token->kind = IR_CONST_TOKEN_EOF;
+        else if (item->token.kind == EXPR_TOKEN_IDENTIFIER || item->token.kind == EXPR_TOKEN_PUNCT) {
+            token->kind = item->token.kind == EXPR_TOKEN_IDENTIFIER ? IR_CONST_TOKEN_IDENTIFIER : IR_CONST_TOKEN_PUNCT;
+            if (rt_strlen(item->token.text) >= sizeof(token->text)) token->kind = IR_CONST_TOKEN_INVALID;
+            else rt_copy_string(token->text, sizeof(token->text), item->token.text);
+        } else if ((item->token.kind == EXPR_TOKEN_NUMBER && !item->token.number_is_floating) ||
+                   item->token.kind == EXPR_TOKEN_CHAR) {
+            token->kind = IR_CONST_TOKEN_NUMBER;
+            token->integer.value = item->token.number_value;
+            token->integer.type = item->scalar == IR_U64 ? IR_ULONG : item->scalar == IR_I64 ? IR_LONG :
+                                  item->scalar == IR_U32 ? IR_UINT : IR_INT;
+        } else token->kind = IR_CONST_TOKEN_INVALID;
+        return;
+    }
     const char *cursor = ir_skip_spaces(parser->cursor);
     size_t length = 0;
 
@@ -616,10 +635,11 @@ static int ir_parse_conditional_expr(IrConstParser *parser, IrInteger *value_out
     return 0;
 }
 
-int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out) {
+static int evaluate(const char *expr, const IrOperand *first, const IrOptimizerState *state, IrInteger *value_out) {
     IrConstParser parser;
 
     parser.cursor = expr != 0 ? expr : "";
+    parser.operand = first;
     parser.state = state;
     ir_const_next(&parser);
 
@@ -630,6 +650,14 @@ int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteg
     }
 
     return parser.current.kind == IR_CONST_TOKEN_EOF ? 0 : -1;
+}
+
+int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out) {
+    return evaluate(expr, 0, state, value_out);
+}
+
+int ir_evaluate_operands(const IrOperand *first, const IrOptimizerState *state, IrInteger *value_out) {
+    return evaluate(0, first, state, value_out);
 }
 
 int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out) {

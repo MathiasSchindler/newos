@@ -99,6 +99,10 @@ CASES = {
     "comma": "int x=0; int y=(x=3,2); return x+y;",
     "short_circuit": "int x=3; if (0 && x++) return 1; return x;",
     "shadow": "int x=4; {int x=8; x++;} return x;",
+    "shadow_lifetime": "int x=4; int *p=&x; {long x=9; *p=x+2;} {int x=2; x++;} return x;",
+    "branch_precedence": "int a=2,b=3; if (a & b == 3) return 1; if (a | b == 4) return 2; return 3;",
+    "branch_groups": 'int i=0; if ((++i==1 && (i+=2)) && ("a&&b"[1]==38 || i++)) return i; return 9;',
+    "long_expression": "volatile int v=1; int x=v; return " + "+".join(["x"] * 180) + ";",
     "volatile": "volatile unsigned int flag=1; flag=flag; return flag-flag;",
     "cast": "return ((unsigned long)-1 / 255U) == 0x0101010101010101UL;",
     "signed_cast": "return ((signed char)255 < 0) + 2*((short)65535 < 0) + 4*((int)4294967295U < 0);",
@@ -147,6 +151,19 @@ PROGRAMS = {
     "inline_shadow": """
         static int a=7; static int f(int x){int y=x+a;return y;}
         int main(void){int a=2; int y=f(1); return y;}
+    """,
+    "grouped_address": """
+        int f(int x){int *p=&((x)); *p=17; return x+x;}
+        int main(void){return f(3);}
+    """,
+    "grouped_mutation": """
+        int f(int x){int a=++((x)); int b=((x))++; return 10*a+b+x;}
+        int main(void){return f(3);}
+    """,
+    "callback_and_shadow": """
+        int step(int x){return x+3;}
+        int apply(int (*fn)(int),int x){int y=fn(x); {int x=2; y+=x;} return y+x;}
+        int main(void){return apply(step,6);}
     """,
     "inline_static": """
         static int f(void){static int v=1;v++;return v;}

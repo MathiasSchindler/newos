@@ -12,6 +12,7 @@
 typedef struct {
     RtArena storage;
     char **lines;
+    struct IrInstruction *instructions;
     size_t count;
     size_t capacity;
     unsigned int temp_counter;
@@ -22,6 +23,7 @@ typedef struct {
 } CompilerIr;
 
 void compiler_ir_init(CompilerIr *ir);
+void compiler_ir_reset(CompilerIr *ir);
 void compiler_ir_mark_volatile(CompilerIr *ir, const char *name);
 int compiler_ir_mentions_volatile(const CompilerIr *ir, const char *text);
 void compiler_ir_destroy(CompilerIr *ir);

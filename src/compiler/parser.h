@@ -66,7 +66,7 @@ typedef struct {
     size_t aggregate_field_count;
 } CompilerParser;
 
-void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, int dump_ast, int dump_ir, int output_fd);
+void compiler_parser_reset(CompilerParser *parser, const CompilerSource *source, int dump_ast, int dump_ir, int output_fd);
 int compiler_parse_translation_unit(CompilerParser *parser);
 const char *compiler_parser_error_message(const CompilerParser *parser);
 unsigned long long compiler_parser_error_line(const CompilerParser *parser);

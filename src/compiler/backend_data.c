@@ -939,13 +939,13 @@ static unsigned long long count_top_level_initializer_items(BackendState *state,
         }
         if (*cursor == '[') {
             if (brace_depth == 1 && !paren_depth && !bracket_depth && !saw_item) {
-                ExprParser parser;
-                parser.state = 0;
+                GlobalInitParser parser;
                 parser.cursor = cursor + 1;
-                expr_next(&parser);
-                long long position = parser.current.number_value;
-                if ((parser.current.kind == EXPR_TOKEN_CHAR || parser.current.kind == EXPR_TOKEN_NUMBER ||
-                     (parser.current.kind == EXPR_TOKEN_IDENTIFIER && !resolve_static_value(state, parser.current.text, &position))) &&
+                global_init_next(&parser);
+                long long position = parser.number_value;
+                if ((parser.kind == GLOBAL_INIT_CHAR ||
+                     ((parser.kind == GLOBAL_INIT_NUMBER || parser.kind == GLOBAL_INIT_IDENTIFIER) &&
+                      !static_integer(state, parser.text, &position))) &&
                     position >= 0 && position < BACKEND_MAX_OBJECT_STACK_BYTES) {
                     if (count > maximum) maximum = count;
                     count = (unsigned long long)position;

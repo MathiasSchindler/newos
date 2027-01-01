@@ -161,28 +161,11 @@ typedef struct {
     BackendLocal locals[COMPILER_BACKEND_MAX_LOCALS];
 } BackendState;
 
-typedef enum {
-    EXPR_TOKEN_EOF = 0,
-    EXPR_TOKEN_IDENTIFIER,
-    EXPR_TOKEN_NUMBER,
-    EXPR_TOKEN_CHAR,
-    EXPR_TOKEN_STRING,
-    EXPR_TOKEN_PUNCT,
-    EXPR_TOKEN_INVALID
-} ExprTokenKind;
-
-typedef struct {
-    ExprTokenKind kind;
-    char text[COMPILER_IR_LINE_CAPACITY];
-    size_t text_length;
-    long long number_value;
-    int number_is_unsigned;
-    int number_is_floating;
-} ExprToken;
-
 typedef struct {
     const char *cursor;
     ExprToken current;
+    IrOperand *operand;
+    IrOperand *stop;
     BackendState *state;
 } ExprParser;
 
@@ -213,6 +196,7 @@ const char *extract_store_name(const char *cursor, char *name, size_t name_size)
 int add_function_name(BackendState *state, const char *name, int global, const char *return_type);
 int should_prefer_word_index(const char *name, const char *type_text);
 int is_function_name(const BackendState *state, const char *name);
+int find_function_index(const BackendState *state, const char *name);
 int function_returns_object(const BackendState *state, const char *name);
 unsigned long long function_wide_parameters(const BackendState *state, const char *name);
 const char *function_return_type(const BackendState *state, const char *name);
@@ -248,9 +232,9 @@ int arm_save_result(BackendState *state, const char *type, int count);
 int arm_stack_slot(int *bytes, int size);
 int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const int *sizes, int hidden);
 typedef enum { ARM_VALUE, ARM_DISCARD, ARM_TEST_ONLY, ARM_BACKEDGE, ARM_INCREMENT } ArmUse;
-int arm_try_scalar(BackendState *state, const char *expr, const char *target, const char *branch, ArmUse use);
+int arm_try_scalar(BackendState *state, IrRange expr, const char *target, const char *branch, ArmUse use);
 int arm_schedule_loads(BackendState *state, size_t first);
-int arm_vector_loop(BackendState *state, size_t first, size_t latch, const char *condition, const char *test);
+int arm_vector_loop(BackendState *state, size_t first, size_t latch, const char *test);
 const char *lookup_name_type_text(const BackendState *state, const char *name);
 int write_label_name(const BackendState *state, char *buffer, size_t buffer_size, const char *label);
 int emit_pop_to_register(BackendState *state, const char *reg);
@@ -325,6 +309,9 @@ int emit_cmp_zero(BackendState *state);
 int emit_set_condition(BackendState *state, const char *condition);
 int emit_jump_to_label(BackendState *state, const char *mnemonic, const char *label);
 
+void expr_begin(ExprParser *parser, BackendState *state, const char *expr);
+void expr_begin_range(ExprParser *parser, BackendState *state, IrRange range);
+int expr_skip_group(ExprParser *parser);
 void expr_next(ExprParser *parser);
 int expr_match_punct(ExprParser *parser, const char *text);
 int expr_expect_punct(ExprParser *parser, const char *text);
@@ -369,12 +356,13 @@ int expr_try_cached_identifier_index(ExprParser *parser,
                                      int word_index,
                                      char *element_type,
                                      size_t element_type_size);
-int expr_text_looks_unsigned(BackendState *state, const char *expr);
+int emit_expression_range(BackendState *state, IrRange range);
+int compare_scalar_zero(BackendState *state, const char *type);
 int emit_expression(BackendState *state, const char *expr);
 int emit_converted_expression(BackendState *state, const char *expr, const char *target);
 int emit_u128_store_expression(BackendState *state, const char *name, const char *expr);
 int emit_u128_eval_expression(BackendState *state, const char *expr);
-int emit_branch_false(BackendState *state, const char *expr, const char *label);
+int emit_branch_false(BackendState *state, IrOperand *first, const char *label);
 int emit_array_initializer_store(BackendState *state, const char *name, const char *expr);
 int emit_object_initializer_store(BackendState *state, const char *name, const char *expr);
 int emit_object_copy_store(BackendState *state, const char *name, const char *expr);

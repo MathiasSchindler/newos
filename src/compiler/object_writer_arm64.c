@@ -1,5 +1,6 @@
-/* Encode the backend's A64 instruction stream, not arbitrary assembler input. */
+/* A64 object sink, including the text reader for explicit assembly and fallback forms. */
 #include "object_writer_internal.h"
+#include "backend_arm64.h"
 #include "tool_util.h"
 
 enum {
@@ -11,6 +12,7 @@ enum { MACH_ABS = 0, MACH_CALL = 2, MACH_PAGE = 3, MACH_PAGEOFF = 4, MACH_GOT = 
 typedef struct {
     ObjectAssembler *a;
     int darwin;
+    int read_instructions;
     int subsections;
     unsigned int local[10];
     unsigned int alignment[4];
@@ -52,12 +54,6 @@ static int reg(const char *s) {
     return n < 31 ? n : -1;
 }
 
-static int condition(const char *s) {
-    static const char names[][3] = {"eq","ne","hs","lo","mi","pl","vs","vc","hi","ls","ge","lt","gt","le"};
-    for (int i = 0; i < 14; ++i) if (eq(s, names[i])) return i;
-    return -1;
-}
-
 static int word(ObjectAssembler *a, uint32_t instruction) {
     if (a->text_size > sizeof(a->text) - 4) return -1;
     tool_store_u32_le(a->text + a->text_size, instruction);
@@ -65,8 +61,17 @@ static int word(ObjectAssembler *a, uint32_t instruction) {
     return 0;
 }
 
-static int relocation(ArmObject *obj, char *name, unsigned int elf, unsigned int mach) {
+static int symbol_relocation(ArmObject *obj, const char *name, unsigned int elf, unsigned int mach) {
     ObjectAssembler *a = obj->a;
+    if (!*name || rt_strlen(name) >= COMPILER_IR_NAME_CAPACITY) return -1;
+    int index = object_writer_get_symbol(a, name);
+    if (index < 0) return -1;
+    if (elf == ARM_CALL) a->symbols[index].is_function = 1;
+    return object_writer_add_relocation(a, a->current_section, name,
+        a->current_section == OBJECT_SECTION_TEXT ? a->text_size : a->data_size, obj->darwin ? mach : elf, 0);
+}
+
+static int relocation(ArmObject *obj, char *name, unsigned int elf, unsigned int mach) {
     if (!rt_strncmp(name, ":lo12:", 6)) name += 6;
     char *p = name;
     while (*p && *p != '@') ++p;
@@ -77,12 +82,7 @@ static int relocation(ArmObject *obj, char *name, unsigned int elf, unsigned int
         else if (!eq(p, "@PAGE") && !eq(p, "@PAGEOFF")) return -1;
         *p = '\0';
     }
-    if (!*name || rt_strlen(name) >= COMPILER_IR_NAME_CAPACITY) return -1;
-    int index = object_writer_get_symbol(a, name);
-    if (index < 0) return -1;
-    if (elf == ARM_CALL) a->symbols[index].is_function = 1;
-    return object_writer_add_relocation(a, a->current_section, name,
-        a->current_section == OBJECT_SECTION_TEXT ? a->text_size : a->data_size, obj->darwin ? mach : elf, 0);
+    return symbol_relocation(obj, name, elf, mach);
 }
 
 static void numeric_label(ArmObject *obj, unsigned int digit, int forward, char *out) {
@@ -100,6 +100,25 @@ static int branch(ArmObject *obj, const char *name, unsigned int bits, uint32_t 
     if (rt_strlen(name) >= sizeof(obj->a->fixups[0].name) ||
         object_writer_add_fixup(obj->a, name, obj->a->text_size, bits, 0)) return -1;
     return word(obj->a, opcode);
+}
+
+static int arm_word(void *context, unsigned int opcode, ArmFixup fixup, const char *symbol) {
+    ArmObject *obj = context;
+    ObjectAssembler *a = obj->a;
+    if (a->current_section == OBJECT_SECTION_TEXT && opcode) {
+        if (fixup == ARM_FIX_NONE) {
+            if (!word(a, opcode)) return 0;
+        } else if (fixup == ARM_FIX_BRANCH19 || fixup == ARM_FIX_BRANCH26) {
+            if (!branch(obj, symbol, fixup == ARM_FIX_BRANCH19 ? 19 : 26, opcode)) return 0;
+        } else {
+            unsigned int elf = fixup == ARM_FIX_CALL ? ARM_CALL : fixup == ARM_FIX_PAGE ? ARM_PAGE : ARM_PAGEOFF;
+            unsigned int mach = fixup == ARM_FIX_CALL ? MACH_CALL : fixup == ARM_FIX_PAGE ? MACH_PAGE :
+                                fixup == ARM_FIX_GOT ? MACH_GOT : fixup == ARM_FIX_GOTOFF ? MACH_GOTOFF : MACH_PAGEOFF;
+            if (!symbol_relocation(obj, symbol, elf, mach) && !word(a, opcode)) return 0;
+        }
+    }
+    if (!a->writer->error_message[0]) object_writer_set_error(a->writer, "cannot emit AArch64 instruction");
+    return -1;
 }
 
 static int fix_branches(ArmObject *obj) {
@@ -234,41 +253,23 @@ static int directive(ArmObject *obj, char *op, char *arg) {
     return 0;
 }
 
-/* The backend emits contiguous (possibly rotated) full-register masks. */
-static int logical_mask(uint64_t mask, unsigned int width, unsigned int *fields) {
-    uint64_t full = width == 64 ? ~0ULL : 0xffffffffULL;
-    if (!mask || mask >= full) return -1;
-    for (unsigned int shift = 0; shift < width; ++shift) {
-        if (!(mask & (mask + 1))) {
-            unsigned int ones = 0;
-            while (mask) { ++ones; mask >>= 1; }
-            *fields = (width == 64 ? 1U << 22 : 0) | (((width - shift) % width) << 16) | ((ones - 1) << 10);
-            return 0;
-        }
-        mask = (mask >> 1) | ((mask & 1) << (width - 1));
-    }
-    return -1;
-}
-
 static int memory_op(ArmObject *obj, const char *op, unsigned int rt, unsigned int rn,
                      int wide, char *offset, const char *shift, const char *amount) {
-    unsigned int scale = wide ? 3 : 2;
-    unsigned int opcode;
-    if (eq(op, "ldr")) opcode = wide ? 0xf9400000U : 0xb9400000U;
-    else if (eq(op, "str")) opcode = wide ? 0xf9000000U : 0xb9000000U;
-    else if (eq(op, "ldrsw")) { opcode = 0xb9800000U; scale = 2; }
-    else if (eq(op, "ldrb")) { opcode = 0x39400000U; scale = 0; }
-    else if (eq(op, "ldrsb")) { opcode = 0x39800000U; scale = 0; }
-    else if (eq(op, "strb")) { opcode = 0x39000000U; scale = 0; }
-    else if (eq(op, "ldrh")) { opcode = 0x79400000U; scale = 1; }
-    else if (eq(op, "ldrsh")) { opcode = 0x79800000U; scale = 1; }
-    else if (eq(op, "strh")) { opcode = 0x79000000U; scale = 1; }
+    int access;
+    if (eq(op, "ldr") || eq(op, "str")) access = wide ? 8 : 4;
+    else if (eq(op, "ldrsw")) access = -4;
+    else if (eq(op, "ldrb") || eq(op, "strb")) access = 1;
+    else if (eq(op, "ldrsb")) access = -1;
+    else if (eq(op, "ldrh") || eq(op, "strh")) access = 2;
+    else if (eq(op, "ldrsh")) access = -2;
     else if (eq(op, "stur") || eq(op, "ldur")) {
         uint64_t imm;
         if (number(offset, &imm) || imm + 256 > 511) return -1;
-        opcode = (wide ? 0xf8000000U : 0xb8000000U) | (op[0] == 'l' ? 1U << 22 : 0);
+        unsigned opcode = (wide ? 0xf8000000U : 0xb8000000U) | (op[0] == 'l' ? 1U << 22 : 0);
         return word(obj->a, opcode | ((unsigned int)imm & 511) << 12 | rn << 5 | rt);
     } else return -1;
+    unsigned opcode = arm_memory_opcode(op[0] == 's', access);
+    unsigned scale = opcode >> 30;
     uint64_t imm = 0;
     int index = reg(offset);
     if (index >= 0) {
@@ -303,8 +304,7 @@ static int neon(ObjectAssembler *a, char **v, int count) {
         n = vector_reg(v[2], 'v', high ? ".4s" : ".2s");
         m = vector_reg(v[3], 'v', high ? ".4s" : ".2s");
         if (count != 4 || d < 0 || n < 0 || m < 0) return -1;
-        return word(a, (high ? 0x6ea0c000U : 0x2ea0c000U) |
-                       (unsigned int)m << 16 | (unsigned int)n << 5 | (unsigned int)d);
+        return word(a, arm_encode_vector(high ? V_UMULL2 : V_UMULL, d, n, m));
     }
     if (eq(op, "ldr") || eq(op, "str")) {
         uint64_t offset = 0;
@@ -313,54 +313,51 @@ static int neon(ObjectAssembler *a, char **v, int count) {
         if (d < 0 || n < 0 || (v[2][0] != 'x' && !eq(v[2], "sp")) ||
             (count != 3 && (count != 4 || number(v[3], &offset))) ||
             offset % 16 || offset / 16 > 4095) return -1;
-        return word(a, (eq(op, "ldr") ? 0x3dc00000U : 0x3d800000U) |
-                       (unsigned int)(offset / 16) << 10 | (unsigned int)n << 5 | (unsigned int)d);
+        return word(a, arm_encode_vector(eq(op, "ldr") ? V_LDR : V_STR, d, n, (unsigned)offset));
     }
     if (eq(op, "fmov")) {
         d = reg(v[1]);
         n = vector_reg(v[2], 's', "");
         if (count != 3 || d < 0 || v[1][0] != 'w' || n < 0) return -1;
-        return word(a, 0x1e260000U | (unsigned int)n << 5 | (unsigned int)d);
+        return word(a, arm_encode_vector(V_FMOV, d, n, 0));
     }
     if (eq(op, "addv")) {
         d = vector_reg(v[1], 's', "");
         n = vector_reg(v[2], 'v', ".4s");
         if (count != 3 || d < 0 || n < 0) return -1;
-        return word(a, 0x4eb1b800U | (unsigned int)n << 5 | (unsigned int)d);
+        return word(a, arm_encode_vector(V_ADDV, d, n, 0));
     }
     int bytes = vector_reg(v[1], 'v', ".16b") >= 0;
     const char *shape = bytes ? ".16b" : ".4s";
     d = vector_reg(v[1], 'v', eq(op, "uaddlp") ? ".8h" : shape);
     if (d < 0) return -1;
     if (eq(op, "movi") && !bytes && count == 3 && eq(v[2], "#0"))
-        return word(a, 0x4f000400U | (unsigned int)d);
+        return word(a, arm_encode_vector(V_MOVI, d, 0, 0));
     if (eq(op, "dup")) {
         n = reg(v[2]);
         if (count != 3 || n < 0 || v[2][0] != 'w') return -1;
-        return word(a, (bytes ? 0x4e010c00U : 0x4e040c00U) | (unsigned int)n << 5 | (unsigned int)d);
+        return word(a, arm_encode_vector(bytes ? V_DUP_B : V_DUP, d, n, 0));
     }
     n = vector_reg(v[2], 'v', eq(op, "uaddlp") ? ".16b" : eq(op, "uadalp") ? ".8h" : shape);
     if (n < 0) return -1;
-    unsigned int fields = (unsigned int)n << 5 | (unsigned int)d;
-    if (eq(op, "uaddlp") && count == 3) return word(a, 0x6e202800U | fields);
-    if (eq(op, "uadalp") && !bytes && count == 3) return word(a, 0x6e606800U | fields);
+    if (eq(op, "uaddlp") && count == 3) return word(a, arm_encode_vector(V_UADDLP, d, n, 0));
+    if (eq(op, "uadalp") && !bytes && count == 3) return word(a, arm_encode_vector(V_UADALP, d, n, 0));
     if (count != 4) return -1;
-    if (eq(op, "ushr") && bytes && eq(v[3], "#7")) return word(a, 0x6f090400U | fields);
+    if (eq(op, "ushr") && bytes && eq(v[3], "#7")) return word(a, arm_encode_vector(V_USHR_B, d, n, 7));
     if (eq(op, "ushr") && !bytes) {
         uint64_t shift;
         if (number(v[3], &shift) || !shift || shift > 32) return -1;
-        return word(a, 0x6f000400U | (64U - (unsigned int)shift) << 16 | fields);
+        return word(a, arm_encode_vector(V_USHR, d, n, (unsigned)shift));
     }
     m = vector_reg(v[3], 'v', shape);
     if (m < 0) return -1;
-    fields |= (unsigned int)m << 16;
-    if (eq(op, "cmeq")) return word(a, (bytes ? 0x6e208c00U : 0x6ea08c00U) | fields);
-    if (eq(op, "cmhi")) return word(a, (bytes ? 0x6e203400U : 0x6ea03400U) | fields);
-    if (eq(op, "eor") && bytes) return word(a, 0x6e201c00U | fields);
-    if (eq(op, "add") && !bytes) return word(a, 0x4ea08400U | fields);
-    if (eq(op, "sub") && !bytes) return word(a, 0x6ea08400U | fields);
-    if (eq(op, "uzp2") && !bytes) return word(a, 0x4e805800U | fields);
-    if (eq(op, "mls") && !bytes) return word(a, 0x6ea09400U | fields);
+    if (eq(op, "cmeq")) return word(a, arm_encode_vector(bytes ? V_CMEQ_B : V_CMEQ, d, n, m));
+    if (eq(op, "cmhi")) return word(a, arm_encode_vector(bytes ? V_CMHI_B : V_CMHI, d, n, m));
+    if (eq(op, "eor") && bytes) return word(a, arm_encode_vector(V_EOR, d, n, m));
+    if (eq(op, "add") && !bytes) return word(a, arm_encode_vector(V_ADD, d, n, m));
+    if (eq(op, "sub") && !bytes) return word(a, arm_encode_vector(V_SUB, d, n, m));
+    if (eq(op, "uzp2") && !bytes) return word(a, arm_encode_vector(V_UZP2, d, n, m));
+    if (eq(op, "mls") && !bytes) return word(a, arm_encode_vector(V_MLS, d, n, m));
     return -1;
 }
 
@@ -378,7 +375,7 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "dmb") && eq(v[1], "ish")) return word(a, 0xd5033bbfU);
     if (eq(op, "b")) return branch(obj, v[1], 26, 0x14000000U);
     if (op[0] == 'b' && op[1] == '.') {
-        int cond = condition(op + 2);
+        int cond = arm_condition(op + 2);
         return cond < 0 ? -1 : branch(obj, v[1], 19, 0x54000000U | (unsigned int)cond);
     }
     if (eq(op, "bl")) {
@@ -398,14 +395,16 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "cbnz") || eq(op, "cbz"))
         return branch(obj, v[2], 19, sf | (eq(op, "cbnz") ? 0x35000000U : 0x34000000U) | d);
     if (eq(op, "cset")) {
-        int cond = condition(v[2]);
+        int cond = arm_condition(v[2]);
         if (cond < 0) return -1;
-        return word(a, sf | 0x1a9f07e0U | (unsigned int)(cond ^ 1) << 12 | d);
+        return word(a, arm_encode_regs(A64_CSET, wide, d, 0, 0, cond));
     }
     if (v[2][0] == '#') {
         if (number(v[2], &imm)) return -1;
-        if (eq(op, "cmp"))
-            return imm > 4095 ? -1 : word(a, sf | 0x7100001fU | (unsigned int)imm << 10 | d << 5);
+        if (eq(op, "cmp")) {
+            unsigned code = arm_encode_immediate(A64_CMP, wide, d, 0, imm);
+            return code ? word(a, code) : -1;
+        }
         if (!eq(op, "mov") && !eq(op, "movz") && !eq(op, "movk")) return -1;
         uint64_t shift = 0;
         if (count > 3 && (!eq(v[3], "lsl") || number(v[4], &shift))) return -1;
@@ -416,13 +415,13 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (rn < 0) return -1;
     unsigned int n = (unsigned int)rn, dn = d | n << 5;
     if (eq(op, "cinc")) {
-        int cond = condition(v[3]);
+        int cond = arm_condition(v[3]);
         if (cond < 0) return -1;
-        return word(a, sf | 0x1a800400U | n << 16 | (unsigned int)(cond ^ 1) << 12 | dn);
+        return word(a, arm_encode_regs(A64_CINC, wide, d, n, 0, cond));
     }
     if (eq(op, "mov")) return word(a, sf | ((eq(v[1], "sp") || eq(v[2], "sp")) ?
                                           0x11000000U | dn : 0x2a0003e0U | n << 16 | d));
-    if (eq(op, "cmp")) return word(a, sf | 0x6b00001fU | d << 5 | n << 16);
+    if (eq(op, "cmp")) return word(a, arm_encode_regs(A64_CMP, wide, d, n, 0, 0));
     if (eq(op, "neg") || eq(op, "negs") || eq(op, "ngc") || eq(op, "mvn")) {
         unsigned int code = eq(op, "neg") ? 0x4b0003e0U : eq(op, "negs") ? 0x6b0003e0U :
                             eq(op, "ngc") ? 0x5a0003e0U : 0x2a2003e0U;
@@ -435,14 +434,14 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "fcvtzs")) return word(a, 0x9e780000U | dn);
     if (eq(op, "fcvtzu")) return word(a, 0x9e790000U | dn);
     if ((op[0] == 's' || op[0] == 'u') && op[1] == 'x' && op[2] == 't') {
-        unsigned int top = op[3] == 'b' ? 7 : op[3] == 'h' ? 15 : 31;
-        return word(a, (wide ? 0x80400000U : 0) | (op[0] == 's' ? 0x13000000U : 0x53000000U) | top << 10 | dn);
+        ArmOp code = op[0] == 's' ? (op[3] == 'b' ? A64_SXTB : op[3] == 'h' ? A64_SXTH : A64_SXTW) :
+                                    (op[3] == 'b' ? A64_UXTB : op[3] == 'h' ? A64_UXTH : A64_UXTW);
+        return word(a, arm_encode_regs(code, wide, d, n, 0, 0));
     }
     if (eq(op, "stp") || eq(op, "ldp")) {
         if (rm < 0 || (count > 4 && number(v[4], &imm)) || imm % 8 || imm + 512 > 1016) return -1;
-        unsigned int mode = pre ? 0xa9800000U : post ? 0xa8800000U : 0xa9000000U;
-        return word(a, mode | (op[0] == 'l' ? 1U << 22 : 0) | ((unsigned int)(imm >> 3) & 127) << 15 |
-                       n << 10 | (unsigned int)rm << 5 | d);
+        ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
+        return word(a, arm_encode_pair(op[0] == 's', d, n, rm, (int)imm, mode));
     }
     if (!rt_strncmp(op, "ldar", 4) || !rt_strncmp(op, "stlr", 4) ||
         !rt_strncmp(op, "ldaxr", 5) || !rt_strncmp(op, "stlxr", 5)) {
@@ -461,30 +460,19 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         if (v[3][0] != '#') {
             if (!eq(op, "add") || !*v[3] || relocation(obj, v[3], ARM_PAGEOFF, MACH_PAGEOFF)) return -1;
         } else if (number(v[3], &imm)) return -1;
-        if (eq(op, "add") || eq(op, "sub")) {
-            if (imm > 4095) return -1;
-            return word(a, sf | (op[0] == 's' ? 0x51000000U : 0x11000000U) | (unsigned int)imm << 10 | dn);
-        }
-        unsigned int width = wide ? 64 : 32;
         if (eq(op, "ror")) {
-            if (imm >= width) return -1;
+            if (imm >= (wide ? 64U : 32U)) return -1;
             return word(a, (wide ? 0x93c00000U : 0x13800000U) | n << 16 | (unsigned int)imm << 10 | dn);
         }
-        if (eq(op, "and")) {
-            unsigned int fields;
-            if (logical_mask(imm, width, &fields)) return -1;
-            return word(a, sf | 0x12000000U | fields | dn);
-        }
-        if (imm >= width || (!eq(op, "lsl") && !eq(op, "lsr") && !eq(op, "asr"))) return -1;
-        unsigned int r = (unsigned int)imm, s = width - 1;
-        if (eq(op, "lsl")) { s -= r; r = (width - r) % width; }
-        return word(a, (wide ? 0x80400000U : 0) | (eq(op, "asr") ? 0x13000000U : 0x53000000U) |
-                       r << 16 | s << 10 | dn);
+        int kind = eq(op, "add") ? A64_ADD : eq(op, "sub") ? A64_SUB : arm_binary_opcode(op);
+        if (kind < 0) return -1;
+        unsigned code = arm_encode_immediate(kind, wide, d, n, imm);
+        return code ? word(a, code) : -1;
     }
     unsigned int regs = dn | (unsigned int)rm << 16;
     if (eq(op, "umull")) {
         if (!wide || v[2][0] != 'w' || v[3][0] != 'w') return -1;
-        return word(a, 0x9ba07c00U | regs);
+        return word(a, arm_encode_regs(A64_UMULL, wide, d, n, rm, 0));
     }
     if (eq(op, "add") || eq(op, "sub")) {
         unsigned int ext = (eq(v[1], "sp") || eq(v[2], "sp")) ? 0x206000U : 0;
@@ -496,18 +484,16 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     }
     if (eq(op, "madd") || eq(op, "msub")) {
         int ra = reg(v[4]);
-        return ra < 0 ? -1 : word(a, sf | 0x1b000000U | (op[1] == 's' ? 0x8000U : 0) | (unsigned int)ra << 10 | regs);
+        return ra < 0 ? -1 : word(a, arm_encode_regs(op[1] == 's' ? A64_MSUB : A64_MADD, wide, d, n, rm, ra));
     }
     if (eq(op, "orr") && count > 4) {
         if (!eq(v[4], "lsl") || number(v[5], &imm) || imm >= (wide ? 64U : 32U)) return -1;
-        regs |= (unsigned int)imm << 10;
     }
+    int kind = arm_binary_opcode(op);
+    if (kind >= 0) return word(a, arm_encode_regs(kind, wide, d, n, rm, (unsigned)imm));
     static const struct { char name[8]; unsigned int bits; } operations[] = {
-        {"and",0x0a000000U}, {"orr",0x2a000000U}, {"eor",0x4a000000U},
-        {"mul",0x1b007c00U}, {"udiv",0x1ac00800U}, {"sdiv",0x1ac00c00U},
-        {"lsl",0x1ac02000U}, {"lsr",0x1ac02400U}, {"asr",0x1ac02800U},
         {"adds",0x2b000000U}, {"subs",0x6b000000U}, {"adc",0x1a000000U},
-        {"sbc",0x5a000000U}, {"sbcs",0x7a000000U}, {"umulh",0x1bc07c00U},
+        {"sbc",0x5a000000U}, {"sbcs",0x7a000000U},
         {"fadd",0x1e602800U}, {"fsub",0x1e603800U}, {"fmul",0x1e600800U}, {"fdiv",0x1e601800U}
     };
     for (size_t i = 0; i < sizeof(operations)/sizeof(operations[0]); ++i)
@@ -546,7 +532,8 @@ static int arm_line(void *context, const char *line) {
         }
         for (int i = count; i < 6; ++i) v[i] = text + len;
         if (*v[0] == '.') status = directive(obj, v[0], v[1]);
-        else if (a->current_section == OBJECT_SECTION_TEXT) status = instruction(obj, v, count, pre, post);
+        else if (obj->read_instructions && a->current_section == OBJECT_SECTION_TEXT)
+            status = instruction(obj, v, count, pre, post);
     }
     if (status == 0) return 0;
 fail:
@@ -671,8 +658,10 @@ static int build_arm64(CompilerObjectWriter *writer, CompilerTarget target, cons
     ObjectAssembler *a = object_writer_begin(writer);
     obj.a = a;
     obj.darwin = compiler_target_is_darwin(target);
+    obj.read_instructions = source != 0 || !obj.darwin;
     compiler_backend_init(&backend, target, function_sections, data_sections);
     backend.object_line = arm_line;
+    backend.arm_word = arm_word;
     backend.object_context = &obj;
     if (source) {
         if (object_writer_section(a, ".text", OBJECT_SECTION_TEXT) || object_writer_lines(source, arm_line, &obj)) {

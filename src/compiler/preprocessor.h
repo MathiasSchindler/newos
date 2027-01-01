@@ -13,7 +13,6 @@
 typedef struct {
     char name[COMPILER_MACRO_NAME_CAPACITY];
     char value[COMPILER_MACRO_VALUE_CAPACITY];
-    char parameter_name[COMPILER_MACRO_NAME_CAPACITY];
     char parameter_names[8][COMPILER_MACRO_NAME_CAPACITY];
     size_t parameter_count;
     int defined;
@@ -25,6 +24,7 @@ typedef struct {
     size_t include_dir_count;
     CompilerMacro macros[COMPILER_MAX_MACROS];
     unsigned int macro_index[COMPILER_MACRO_INDEX_CAPACITY];
+    unsigned long long macro_initials;
     size_t macro_count;
     char error_path[COMPILER_PATH_CAPACITY];
     unsigned long long error_line;

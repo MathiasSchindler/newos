@@ -17,12 +17,99 @@ typedef struct {
     IrIntegerType type;
 } IrInteger;
 
+typedef enum {
+    IR_OTHER, IR_BOUNDARY, IR_ENTER, IR_EXIT, IR_DECL, IR_STORE, IR_EVAL,
+    IR_RETURN, IR_BRANCH, IR_JUMP, IR_LABEL
+} IrOpcode;
+
+typedef enum {
+    IR_LOCAL, IR_PARAM, IR_STATIC_LOCAL, IR_GLOBAL, IR_STATIC, IR_EXTERN
+} IrStorage;
+
+typedef enum {
+    IR_UNKNOWN, IR_I8, IR_U8, IR_I16, IR_U16, IR_I32, IR_U32, IR_I64, IR_U64,
+    IR_POINTER, IR_F64, IR_OBJECT
+} IrScalar;
+
+typedef enum {
+    EXPR_TOKEN_EOF = 0, EXPR_TOKEN_IDENTIFIER, EXPR_TOKEN_NUMBER, EXPR_TOKEN_CHAR,
+    EXPR_TOKEN_STRING, EXPR_TOKEN_PUNCT, EXPR_TOKEN_INVALID
+} ExprTokenKind;
+
+typedef struct {
+    const char *text;
+    size_t text_length;
+    long long number_value;
+    ExprTokenKind kind;
+    int number_is_unsigned;
+    int number_is_floating;
+} ExprToken;
+
+typedef struct IrOperand {
+    ExprToken token;
+    const char *end;
+    struct IrOperand *next;
+    struct IrOperand *match;
+    const char *type;
+    IrScalar scalar;
+    int precedence;
+    const struct IrInstruction *declaration;
+    struct IrOperand *next_call;
+} IrOperand;
+
+typedef struct {
+    IrOperand *first;
+    IrOperand *stop;
+} IrRange;
+
+typedef struct {
+    size_t last;
+    unsigned int uses;
+    unsigned int stores;
+    int used;
+    int modified;
+    int address_taken;
+    int complex_update;
+    int increment;
+    int before_store;
+    int shadowed;
+} IrUsage;
+
+typedef struct {
+    const char *name;
+    size_t function;
+    size_t incoming;
+} IrTarget;
+
+typedef struct IrInstruction {
+    IrOpcode op;
+    IrScalar scalar;
+    IrStorage storage;
+    int function;
+    const char *name;
+    const char *expression;
+    IrTarget *target;
+    const struct IrInstruction *previous;
+    const struct IrInstruction *constant_target;
+    const char *type;
+    IrOperand *operands;
+    IrOperand *calls;
+    int indirect_call;
+    IrUsage *usage;
+    const char *line;
+} IrInstruction;
+
+IrOperand *ir_expression_operands(RtArena *arena, const char *expr);
+int ir_value_precedence(const char *op);
+
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
     IrInteger integer;
 } IrTrackedValue;
 
 typedef struct {
+    CompilerIr *ir;
+    unsigned simplify_depth;
     IrTrackedValue *global_constants;
     size_t global_constant_count;
     IrTrackedValue *local_values;
@@ -48,6 +135,7 @@ typedef struct {
 
 typedef struct {
     const char *cursor;
+    const IrOperand *operand;
     IrConstToken current;
     const IrOptimizerState *state;
 } IrConstParser;
@@ -63,6 +151,7 @@ int ir_apply_binary_op(const char *op, IrInteger lhs, IrInteger rhs, IrInteger *
 IrInteger ir_select_integer(long long condition, IrInteger yes, IrInteger no);
 IrInteger ir_integer_cast(IrInteger value, IrIntegerType type);
 int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out);
+int ir_evaluate_operands(const IrOperand *first, const IrOptimizerState *state, IrInteger *value_out);
 int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out);
 
 #endif

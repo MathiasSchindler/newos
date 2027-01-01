@@ -8,36 +8,44 @@
 
 typedef struct {
     char path[COMPILER_PATH_CAPACITY];
-    char *data;
-    size_t size;
+    CompilerCachedSource source;
+    unsigned int next;
 } CompilerSourceCacheEntry;
 
 static CompilerSourceCacheEntry source_cache[COMPILER_SOURCE_CACHE_CAPACITY];
+static unsigned int source_buckets[COMPILER_SOURCE_CACHE_CAPACITY];
 static size_t source_cache_count;
 static int source_cache_enabled;
 
-static int source_cache_find(const char *path) {
-    size_t i;
-
-    if (path == 0 || path[0] == '\0' || (path[0] == '-' && path[1] == '\0')) {
-        return -1;
+static unsigned int source_bucket(const char *path) {
+    unsigned int hash = 2166136261U;
+    while (*path != '\0') {
+        hash ^= (unsigned int)(unsigned char)*path++;
+        hash *= 16777619U;
     }
-    for (i = 0; i < source_cache_count; ++i) {
-        if (rt_strcmp(source_cache[i].path, path) == 0) {
-            return (int)i;
+    return hash % COMPILER_SOURCE_CACHE_CAPACITY;
+}
+
+CompilerCachedSource *compiler_source_cache_lookup(const char *path) {
+    unsigned int slot;
+    if (!source_cache_enabled || !source_cache_count || path == 0) {
+        return 0;
+    }
+    for (slot = source_buckets[source_bucket(path)]; slot != 0; slot = source_cache[slot - 1U].next) {
+        if (rt_strcmp(source_cache[slot - 1U].path, path) == 0) {
+            return &source_cache[slot - 1U].source;
         }
     }
-    return -1;
+    return 0;
 }
 
 static void source_cache_store(const char *path, const CompilerSource *source) {
     CompilerSourceCacheEntry *entry;
+    unsigned int bucket;
     char *copy;
 
-    if (!source_cache_enabled || path == 0 || path[0] == '\0' || (path[0] == '-' && path[1] == '\0') || source_cache_count >= COMPILER_SOURCE_CACHE_CAPACITY) {
-        return;
-    }
-    if (source_cache_find(path) >= 0) {
+    if (!source_cache_enabled || path == 0 || path[0] == '\0' || (path[0] == '-' && path[1] == '\0') ||
+        source_cache_count >= COMPILER_SOURCE_CACHE_CAPACITY || rt_strlen(path) >= COMPILER_PATH_CAPACITY) {
         return;
     }
     copy = (char *)rt_malloc(source->size + 1U);
@@ -45,13 +53,20 @@ static void source_cache_store(const char *path, const CompilerSource *source) {
         return;
     }
     memcpy(copy, source->data, source->size + 1U);
+    bucket = source_bucket(path);
     entry = &source_cache[source_cache_count++];
     rt_copy_string(entry->path, sizeof(entry->path), path);
-    entry->data = copy;
-    entry->size = source->size;
+    entry->source.data = copy;
+    entry->source.size = source->size;
+    entry->source.plain_lines = 0;
+    entry->next = source_buckets[bucket];
+    source_buckets[bucket] = (unsigned int)source_cache_count;
 }
 
 void compiler_source_cache_set_enabled(int enabled) {
+    if (!enabled) {
+        compiler_source_cache_clear();
+    }
     source_cache_enabled = enabled ? 1 : 0;
 }
 
@@ -59,13 +74,10 @@ void compiler_source_cache_clear(void) {
     size_t i;
 
     for (i = 0; i < source_cache_count; ++i) {
-        if (source_cache[i].data != 0) {
-            rt_free(source_cache[i].data);
-        }
-        source_cache[i].data = 0;
-        source_cache[i].path[0] = '\0';
-        source_cache[i].size = 0U;
+        rt_free((void *)source_cache[i].source.data);
+        rt_free(source_cache[i].source.plain_lines);
     }
+    rt_memset(source_buckets, 0, sizeof(source_buckets));
     source_cache_count = 0U;
 }
 
@@ -73,7 +85,7 @@ int compiler_load_source(const char *path, CompilerSource *source_out) {
     int fd;
     int should_close;
     size_t total = 0;
-    int cache_index;
+    CompilerCachedSource *cached;
 
     if (source_out == 0) {
         return -1;
@@ -83,13 +95,11 @@ int compiler_load_source(const char *path, CompilerSource *source_out) {
     source_out->data[0] = '\0';
     rt_copy_string(source_out->path, sizeof(source_out->path), (path != 0) ? path : "-");
 
-    if (source_cache_enabled) {
-        cache_index = source_cache_find(path);
-        if (cache_index >= 0) {
-            memcpy(source_out->data, source_cache[cache_index].data, source_cache[cache_index].size + 1U);
-            source_out->size = source_cache[cache_index].size;
-            return 0;
-        }
+    cached = compiler_source_cache_lookup(path);
+    if (cached != 0) {
+        memcpy(source_out->data, cached->data, cached->size + 1U);
+        source_out->size = cached->size;
+        return 0;
     }
 
     if (tool_open_input(path, &fd, &should_close) != 0) {

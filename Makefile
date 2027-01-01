@@ -179,6 +179,8 @@ TOOL_SOURCE_TOOLS := $(filter-out rg,$(TOOLS))
 TOOL_SOURCES := $(addprefix src/tools/,$(addsuffix .c,$(TOOL_SOURCE_TOOLS)))
 COMPILER_SOURCES := $(shell grep -oE '"src/compiler/[^"]+\.c"' src/compiler/source_manifest.h | tr -d '"')
 COMPILER_IMPL_INCLUDES := \
+	src/compiler/backend.h \
+	src/compiler/backend_arm64.h \
 	src/compiler/backend_internal.h \
 	src/compiler/ir_internal.h \
 	src/compiler/linker.h \
@@ -186,6 +188,8 @@ COMPILER_IMPL_INCLUDES := \
 	src/compiler/object_writer.h \
 	src/compiler/object_writer_internal.h \
 	src/compiler/parser_internal.h \
+	src/compiler/preprocessor.h \
+	src/compiler/source.h \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h

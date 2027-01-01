@@ -50,6 +50,7 @@ typedef struct {
     CompilerSymbolKind kind;
     CompilerType type;
     size_t scope_level;
+    unsigned int previous;
     int defined;
     long long constant_value;
     int has_constant_value;
@@ -57,6 +58,7 @@ typedef struct {
 
 typedef struct {
     CompilerSymbol symbols[COMPILER_MAX_SYMBOLS];
+    unsigned int buckets[COMPILER_MAX_SYMBOLS];
     size_t symbol_count;
     size_t scope_markers[COMPILER_MAX_SCOPES];
     size_t scope_count;
