@@ -15,6 +15,11 @@
 #include "../../arch/aarch64/string_scan.h"
 #define platform_string_span aarch64_string_span
 #define platform_string_compare aarch64_string_compare
+#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(__SANITIZE_ADDRESS__) && !defined(NEWOS_CHECKED_STRINGS) && !defined(NEWOS_STRING_DISABLE_SSE2)
+#include "../../arch/x86_64/scan.h"
+#define platform_string_span x86_string_span
+#define platform_string_compare x86_string_compare
 #else
 static inline size_t platform_string_span(const char *s, size_t limit, unsigned char stop) {
     size_t i = 0;

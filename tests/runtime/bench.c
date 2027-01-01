@@ -167,9 +167,9 @@ static Result mixed_copy(size_t n) {
 #ifndef LIBC_BASELINE
 static int guarded_scan_checks(void) {
     size_t page = platform_page_size();
-    char *base = platform_allocate_pages(2 * page);
+    char *base = platform_allocate_pages(3 * page);
     CHECK(base && page > 129);
-    char *end = base + page;
+    char *end = base + 2 * page;
     /* Leave the next page unmapped throughout these allocation-free scans. */
     CHECK(!platform_free_pages(end, page));
     char *other = (char *)b + 1;
@@ -207,7 +207,22 @@ static int guarded_scan_checks(void) {
             CHECK(rt_find_byte(s, n + 1, 0x80) == 1);
         }
     }
-    CHECK(!platform_free_pages(base, page));
+    /* Cross a readable page boundary before stopping at the guard. */
+    char *s = base + page - 7;
+    size_t length = page + 6;
+    memset(s, 0x80, length);
+    memset(other, 0x80, length);
+    s[length] = other[length] = 0;
+    CHECK(strlen(s) == length && !strcmp(s, other));
+    for (size_t i = 64; i < 128; ++i) {
+        s[i] = 0;
+        s[i + 1] = (char)0xff;
+        CHECK(strlen(s) == i && strcmp(s, other) < 0);
+        CHECK(!strncmp(other, s, i) && strncmp(other, s, length) > 0);
+        CHECK(memcmp(s, other, length) < 0 && rt_find_byte(s, length, 0xff) == i + 1);
+        s[i] = s[i + 1] = (char)0x80;
+    }
+    CHECK(!platform_free_pages(base, 2 * page));
     return 0;
 }
 #endif
@@ -216,6 +231,11 @@ static int memory_checks(void) {
 #ifndef LIBC_BASELINE
     CHECK(!guarded_scan_checks());
 #endif
+    for (size_t shift = 1; shift <= 16; ++shift) {
+        for (size_t i = 0; i < 1057; ++i) a[i] = b[i] = (unsigned char)i;
+        CHECK(memmove(a + shift, a, 1057) == a + shift);
+        CHECK(!memcmp(a, b, shift) && !memcmp(a + shift, b, 1057));
+    }
     for (size_t n = 0; n <= 129; ++n) {
         for (offset = 0; offset < 16; ++offset) {
             for (size_t i = 0; i < 160; ++i) a[i] = b[i] = (unsigned char)i;
@@ -496,6 +516,11 @@ static int numeric_cases(void) {
     }
     decimal = "18446744073709551616";
     RUN("parse.overflow", 20, 20, parse_uint, 0);
+    decimal = "18446744073709551620";
+    CHECK(!parse_uint(20));
+    decimal = "00018446744073709551615";
+    number = ~0ULL;
+    CHECK(parse_uint(23) == 1);
     decimal = "1844674407370955161x";
     RUN("parse.bad_tail", 20, 20, parse_uint, 0);
     decimal = "-1250";

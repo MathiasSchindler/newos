@@ -7,6 +7,10 @@
     (defined(__GNUC__) || defined(__clang__)) && !defined(NEWOS_MEMORY_DISABLE_NEON)
 #include "../../arch/aarch64/memory.h"
 #define RT_VECTOR_MEMORY 1
+#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
+    !defined(NEWOS_MEMORY_DISABLE_SSE2)
+#include "../../arch/x86_64/scan.h"
+#define RT_SSE2_MEMORY 1
 #endif
 
 #define NEWOS_RUNTIME_ALLOC_LOCK_NONE 0
@@ -223,6 +227,12 @@ typedef size_t RtWord __attribute__((__aligned__(1), __may_alias__));
 typedef unsigned char RtWord;
 #endif
 
+#if defined(RT_SSE2_MEMORY)
+typedef X86Bytes RtCopyLane;
+#else
+typedef RtWord RtCopyLane;
+#endif
+
 static void *rt_copy_forward(void *dst, const void *src, size_t count) {
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
@@ -241,16 +251,16 @@ static void *rt_copy_forward(void *dst, const void *src, size_t count) {
         count -= 32U;
     }
 #else
-    while (count >= 4U * sizeof(RtWord)) {
-        volatile RtWord *to = (volatile RtWord *)out;
-        const volatile RtWord *from = (const volatile RtWord *)in;
+    while (count >= 4U * sizeof(RtCopyLane)) {
+        volatile RtCopyLane *to = (volatile RtCopyLane *)out;
+        const volatile RtCopyLane *from = (const volatile RtCopyLane *)in;
         to[0] = from[0];
         to[1] = from[1];
         to[2] = from[2];
         to[3] = from[3];
-        out += 4U * sizeof(RtWord);
-        in += 4U * sizeof(RtWord);
-        count -= 4U * sizeof(RtWord);
+        out += 4U * sizeof(RtCopyLane);
+        in += 4U * sizeof(RtCopyLane);
+        count -= 4U * sizeof(RtCopyLane);
     }
 #endif
     while (count >= sizeof(RtWord)) {
@@ -280,6 +290,8 @@ int memcmp(const void *left, const void *right, size_t count) {
         if (*left_bytes != *right_bytes) return (int)*left_bytes - (int)*right_bytes;
         return aarch64_compare_bytes(left_bytes, right_bytes, count);
     }
+#elif defined(RT_SSE2_MEMORY)
+    if (count >= 16U) return x86_compare_bytes(left_bytes, right_bytes, count);
 #endif
     size_t index = 0;
     while (count - index >= sizeof(RtWord) &&
@@ -297,6 +309,8 @@ size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
     const unsigned char *p = data;
 #if defined(RT_VECTOR_MEMORY)
     if (length >= 16U) return aarch64_skip_pair(p, length, byte, byte);
+#elif defined(RT_SSE2_MEMORY)
+    if (length >= 16U) return x86_find_byte(p, length, byte);
 #endif
     const size_t ones = (size_t)-1 / 255U;
     size_t i = 0;
@@ -344,18 +358,26 @@ void *memmove(void *dst, const void *src, size_t count) {
 
     out += count;
     in += count;
-    /* Descending order is essential even within a block when the shift is
-       smaller than a word. RtWord permits unaligned, aliasing accesses. */
-    while (count >= 4U * sizeof(RtWord)) {
-        out -= 4U * sizeof(RtWord);
-        in -= 4U * sizeof(RtWord);
-        volatile RtWord *to = (volatile RtWord *)out;
-        const volatile RtWord *from = (const volatile RtWord *)in;
+#if defined(RT_SSE2_MEMORY)
+    /* Avoid split stores in the backward loop without rereading overwritten bytes. */
+    if (count >= 1024U) {
+        while ((uintptr_t)out & (sizeof(RtCopyLane) - 1U)) {
+            *--out = *--in;
+            --count;
+        }
+    }
+#endif
+    /* Descending order is essential even within a block for overlapping shifts. */
+    while (count >= 4U * sizeof(RtCopyLane)) {
+        out -= 4U * sizeof(RtCopyLane);
+        in -= 4U * sizeof(RtCopyLane);
+        volatile RtCopyLane *to = (volatile RtCopyLane *)out;
+        const volatile RtCopyLane *from = (const volatile RtCopyLane *)in;
         to[3] = from[3];
         to[2] = from[2];
         to[1] = from[1];
         to[0] = from[0];
-        count -= 4U * sizeof(RtWord);
+        count -= 4U * sizeof(RtCopyLane);
     }
     while (count >= sizeof(RtWord)) {
         out -= sizeof(RtWord);

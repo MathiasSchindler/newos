@@ -15,16 +15,12 @@ int rt_parse_uint(const char *text, unsigned long long *value_out) {
     }
 
     while (text[i] != '\0') {
-        char ch = text[i];
-
-        if (ch < '0' || ch > '9') {
+        unsigned digit = (unsigned)(text[i] - '0');
+        if (digit > 9U || value > ULLONG_MAX / 10ULL ||
+            (value == ULLONG_MAX / 10ULL && digit > ULLONG_MAX % 10ULL)) {
             return -1;
         }
-
-        if (value > (ULLONG_MAX - (unsigned long long)(ch - '0')) / 10ULL) {
-            return -1;
-        }
-        value = (value * 10ULL) + (unsigned long long)(ch - '0');
+        value = value * 10ULL + digit;
         i += 1;
     }
 

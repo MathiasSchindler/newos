@@ -193,8 +193,8 @@ COMPILER_IMPL_INCLUDES := \
 	src/compiler/source.h \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
-STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h
-MEMORY_HEADERS := src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h
+STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
+MEMORY_HEADERS := src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
 SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS) $(MEMORY_HEADERS)
 IMAGE_SOURCES := $(shell grep -oE '"src/shared/(image/[^"]+|crypto/(sha256|p256))\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 IMAGE_TOOLS := imginfo imgcheck imgmeta c2pa

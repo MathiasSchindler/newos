@@ -134,3 +134,49 @@ One- and four-worker archives with 3, 64 and 145 entries matched byte for
 byte and decoded independently. Also compared substitutions, case folding,
 JSON and NUL output and checked write failures. ARM64 GCC and x86-64
 Linux/Windows Clang syntax checks are not execution tests on those targets.
+
+## Linux x86-64: scans, copies and decimal parsing
+
+1 January 2027, Ryzen 9 7900, 4 KiB pages, GCC 15.2, glibc 2.43.
+Compared the same default `make benchmark-runtime` workload matrix before
+and after the changes (seven rounds, 3 ms calibration, 7,497 timed batches
+per run). Native probes used `-Oz` and LTO. Times are median ns/op; glibc
+is the independent reference from the second run.
+
+| Workload | Before | After | glibc | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `strlen`, 4 KiB | 1517.16 | 44.04 | 16.89 | 34.45x |
+| `strcmp`, equal 4 KiB | 1517.59 | 87.87 | 27.60 | 17.27x |
+| `strncmp`, equal 4 KiB | 1516.85 | 74.12 | 27.10 | 20.46x |
+| Byte search, unaligned 4 KiB miss | 195.76 | 38.66 | 20.89 | 5.06x |
+| `memcmp`, equal 4 KiB | 181.68 | 50.23 | 26.01 | 3.62x |
+| `memcmp`, second span offset by one, 4 KiB | 185.28 | 56.77 | 33.10 | 3.26x |
+| `memcpy`, aligned 4 KiB | 72.04 | 47.59 | 24.70 | 1.51x |
+| `memmove`, 4 KiB left by one | 71.77 | 47.66 | 30.77 | 1.51x |
+| `memmove`, 4 KiB right by one | 77.89 | 46.98 | 29.89 | 1.66x |
+| Parse 20 unsigned decimal digits | 54.42 | 12.95 | 20.39 | 4.20x |
+
+SSE2 scans check the first vector before skipping groups of four. The
+first-byte `strcmp` mismatch took 2.58 vs 2.77 ns; an equal eight-byte
+string took 4.98 vs 3.14 ns. Not every short case improved: an eight-byte
+unaligned search miss rose from 2.03 to 2.77 ns. The decimal check compares
+against a constant quotient and remainder instead of dividing per digit;
+it does not implement all of `strtoull`.
+
+For production commands, compared two GCC `make freestanding` builds
+without LTO, alternating order for 15 runs after checking stdout byte for
+byte. Inputs were warm 16 MiB files of 64 or 4,096 byte records: `x`
+padding followed by `1` and newline, with `2` instead every 1,024th row.
+Times include startup, with output redirected to `/dev/null`.
+
+| Command | 64 B records, before / after (ms) | 4 KiB records, before / after (ms) | File bytes added |
+| --- | ---: | ---: | ---: |
+| `awk '/Y/ {print}'` | 11.57 / 6.46 | 8.20 / 2.75 | 1,152 |
+| `uniq -c` | 4.73 / 3.56 | 2.38 / 1.12 | 832 |
+| `grep -F -c 2` | 3.31 / 2.72 | 3.62 / 2.64 | 1,152 |
+| `wc -l` | 7.83 / 7.78 | 7.62 / 7.75 | 512 |
+| `head -n 1000000` | 8.99 / 9.09 | 8.34 / 8.35 | 512 |
+
+The shared scans did not materially improve `wc -l` or `head`. The 216
+executables grew from 4,721,878 to 4,844,349 bytes (+2.59%). `true`,
+`sort` and `ncc` were unchanged; `basename` grew from 1,841 to 2,495 bytes.
