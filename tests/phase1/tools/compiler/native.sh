@@ -269,6 +269,24 @@ EOF
     cc "$WORK_DIR/arm_host_main.o" "$WORK_DIR/arm_ncc_impl.o" -o "$WORK_DIR/arm_callee"
     assert_command_succeeds "$WORK_DIR/arm_caller"
     assert_command_succeeds "$WORK_DIR/arm_callee"
+
+    kernels="$ROOT_DIR/tests/compiler/arm64_loops.c"
+    cc -O2 -DCHECK_KERNELS -c "$kernels" -o "$WORK_DIR/check_kernels.o"
+    for mode in neon scalar; do
+        set --
+        if [ "$mode" = scalar ]; then set -- -fno-vectorize; fi
+        "$TEST_BIN_DIR/ncc" --strict-integrated "$@" -S "$kernels" -o "$WORK_DIR/$mode.s"
+        "$TEST_BIN_DIR/ncc" --strict-integrated "$@" -c "$kernels" -o "$WORK_DIR/$mode.o"
+        cc "$WORK_DIR/check_kernels.o" "$WORK_DIR/$mode.o" -o "$WORK_DIR/check_$mode"
+        assert_command_succeeds "$WORK_DIR/check_$mode"
+    done
+    assert_file_contains "$WORK_DIR/neon.s" 'uadalp v' "expected a widening NEON byte reduction"
+    assert_file_contains "$WORK_DIR/neon.s" 'str q' "expected a guarded vector store"
+    assert_file_contains "$WORK_DIR/scalar.s" 'umull x' "missing reciprocal division"
+    assert_file_contains "$WORK_DIR/scalar.s" 'str w[0-9]*, \[x[0-9]*, x[0-9]*, lsl #2\]' "missing scaled store"
+    if grep -Eq 'ldr q|str q|[su]div |sp,' "$WORK_DIR/scalar.s"; then
+        fail "scalar integer kernels should not require vectors, division instructions or stack spills"
+    fi
 fi
 
 if [ "$RUN_TARGET" = "linux-x86_64" ]; then

@@ -64,6 +64,8 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `-fno-constant-propagation` — stop tracking local constant values and
   removing their dead stores; literal folding and other simplifications
   remain active
+- `-fno-vectorize` — disable automatic AArch64 NEON loop lowering for
+  diagnosis, retaining the normal scalar optimizations
 - `-fsyntax-only` — check the frontend without optimizing or generating code
   when no IR or code output is requested
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output

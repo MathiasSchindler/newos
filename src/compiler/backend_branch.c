@@ -566,6 +566,10 @@ static int emit_branch_false_range(BackendState *state, const char *start, const
         backend_set_error(state->backend, "branch condition too large for backend");
         return -1;
     }
+    if (backend_is_aarch64(state)) {
+        int result = arm_try_scalar(state, expr, 0, label, ARM_VALUE);
+        if (result) return result < 0 ? -1 : 0;
+    }
     return emit_branch_false_compare(state, expr, label);
 }
 

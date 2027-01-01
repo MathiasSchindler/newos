@@ -600,8 +600,18 @@ static int local_can_use_cached_register(const CompilerIr *ir,
     return store_count >= 1 && reference_count >= 3;
 }
 
-static int arm_cache_candidate(const CompilerIr *ir, size_t decl, const BackendFunctionName *fn,
-                               const char *name, const char *type, int param) {
+typedef struct {
+    size_t end[ARM_SAVED_REGS];
+    size_t first_label;
+    size_t last_branch;
+} ArmIntervals;
+
+static int arm_allocate(const CompilerIr *ir, size_t decl, BackendFunctionName *fn,
+                        const char *name, const char *type, int param, ArmIntervals *ranges, int local_index) {
+    int limit = fn->arm_scalar_leaf ? ARM_LEAF_REGS : ARM_SAVED_REGS;
+    int slot = 0;
+    while (slot < limit && ranges->end[slot] >= decl) ++slot;
+    if (slot == limit) return 0;
     int pointer = text_contains(type, "*");
     if (text_contains(type, "[") || text_contains(type, "__int128") ||
         (!pointer && !names_equal(type, "int") && !names_equal(type, "unsigned int") &&
@@ -609,6 +619,7 @@ static int arm_cache_candidate(const CompilerIr *ir, size_t decl, const BackendF
         (param && fn->wide_param_mask) || local_name_declared_count_in_function(ir, decl, name) > (param ? 0 : 1))
         return 0;
     int uses = 0;
+    size_t last = decl;
     for (size_t i = decl + 1; i < ir->count && !starts_with(ir->lines[i], "endfunc "); ++i) {
         const char *line = ir->lines[i];
         if (!line_references_identifier(line, name)) continue;
@@ -617,8 +628,16 @@ static int arm_cache_candidate(const CompilerIr *ir, size_t decl, const BackendF
         if (!starts_with(line, "store ") && line_modifies_identifier(line, name) && !line_is_direct_identifier_assignment(line, name) &&
             (pointer || !line_is_simple_identifier_incdec(line, name))) return 0;
         ++uses;
+        last = i;
     }
-    return uses >= (fn->has_loop || fn->arm_scalar_leaf ? 1 : 3);
+    if (uses < (fn->has_loop || fn->arm_scalar_leaf ? 1 : 3)) return 0;
+    /* Keep values that could be read again through a backedge alive until
+       the final branch, including continue targets moved by loop rotation. */
+    if (last >= ranges->first_label && last < ranges->last_branch) last = ranges->last_branch;
+    ranges->end[slot] = last;
+    if (slot >= fn->arm_reg_count) fn->arm_reg_count = slot + 1;
+    if (!param) fn->arm_local_regs[local_index] = (unsigned char)slot;
+    return 1;
 }
 
 static int function_line_has_call(const BackendState *state, const char *line, int object_returns_only) {
@@ -822,12 +841,28 @@ static const char *find_ir_separator_outside_quotes(const char *text, const char
 }
 
 
+static int arm_may_call(const char *line) {
+    const char *expr = line;
+    if (starts_with(line, "ret ")) expr += 4;
+    else if (starts_with(line, "eval ")) expr += 5;
+    else if (starts_with(line, "brfalse ")) expr += 8;
+    else if (starts_with(line, "switch ")) expr += 7;
+    for (const char *p = expr; *p; ++p) {
+        if (*p != '(') continue;
+        const char *end = p;
+        while (end > expr && rt_is_space(end[-1])) --end;
+        if (end > expr && (is_identifier_char(end[-1]) || end[-1] == ')' || end[-1] == ']')) return 1;
+    }
+    return 0;
+}
+
 static int prescan_ir(BackendState *state, const CompilerIr *ir) {
     size_t i;
     int in_function = 0;
     char current_function[COMPILER_IR_NAME_CAPACITY];
     int current_param_index = 0;
     int arm_gp = 0;
+    ArmIntervals ranges;
     int current_local_index = 0;
 
     current_function[0] = '\0';
@@ -923,11 +958,15 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 /* x12-x15 are also aggregate-copy scratch. Only scalar leaves
                    without any possible direct or indirect call may retain them. */
                 fn->arm_scalar_leaf = !fn->returns_object;
+                rt_memset(&ranges, 0, sizeof(ranges));
+                ranges.first_label = ir->count;
                 for (size_t j = i + 1; j < ir->count && !starts_with(ir->lines[j], "endfunc "); ++j) {
                     const char *body = ir->lines[j];
+                    if (starts_with(body, "label ") && ranges.first_label == ir->count) ranges.first_label = j;
+                    if (starts_with(body, "jump ") || starts_with(body, "brfalse ")) ranges.last_branch = j;
                     if (starts_with(body, "eval ") && is_void_discard_identifier_expr(body + 5)) continue;
-                    if (text_contains(body, "(") || text_contains(body, "struct:") ||
-                        text_contains(body, "union:") || text_contains(body, "."))
+                    if (arm_may_call(body) || text_contains(body, "struct:") ||
+                        text_contains(body, "union:") || text_contains(body, ".") || text_contains(body, "{"))
                         fn->arm_scalar_leaf = 0;
                     if (starts_with(body, "label for") || starts_with(body, "label while") ||
                         starts_with(body, "label do")) fn->has_loop = 1;
@@ -969,9 +1008,9 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                     }
                     int cache = 0;
                     if (!compiler_ir_mentions_volatile(ir, name) && used_param && function_info &&
-                        current_param_index < 64 && function_info->cached_param_count < 5) {
+                        current_param_index < 64 && (backend_is_aarch64(state) || function_info->cached_param_count < 5)) {
                         if (backend_is_aarch64(state))
-                            cache = incoming_gp < 8 && arm_cache_candidate(ir, i, function_info, name, type_text, 1);
+                            cache = incoming_gp < 8 && arm_allocate(ir, i, function_info, name, type_text, 1, &ranges, 0);
                         else
                             cache = parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index);
                     }
@@ -988,8 +1027,8 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 }
                 int cache_local = 0;
                 if (!compiler_ir_mentions_volatile(ir, name) && names_equal(storage, "local") && function_info != 0 && current_local_index < 64 &&
-                    function_info->cached_param_count + function_info->cached_local_count < 5) {
-                    cache_local = backend_is_aarch64(state) ? arm_cache_candidate(ir, i, function_info, name, type_text, 0)
+                    (backend_is_aarch64(state) || function_info->cached_param_count + function_info->cached_local_count < 5)) {
+                    cache_local = backend_is_aarch64(state) ? arm_allocate(ir, i, function_info, name, type_text, 0, &ranges, current_local_index)
                                                            : local_can_use_cached_register(ir, i, name, type_text);
                 }
                 if (cache_local) {
@@ -1129,7 +1168,8 @@ static int emit_cached_register_save_restore(BackendState *state, int restore) {
 
     if (backend_is_aarch64(state)) {
         static const char pairs[][24] = {
-            "x19, x20, [x29, #-16]", "x21, x22, [x29, #-32]", "x23, xzr, [x29, #-48]"
+            "x19, x20, [x29, #-16]", "x21, x22, [x29, #-32]", "x23, x24, [x29, #-48]",
+            "x25, x26, [x29, #-64]", "x27, x28, [x29, #-80]"
         };
         for (index = 0; index < state->saved_register_count; index += 2) {
             char line[64];
@@ -1187,7 +1227,8 @@ static int begin_function(BackendState *state, const char *name) {
     state->stack_size = 0;
     state->arm_scalar_leaf = backend_is_aarch64(state) && function_info && function_info->arm_scalar_leaf;
     state->saved_register_count = (!state->arm_scalar_leaf && function_info != 0)
-                                      ? function_info->cached_param_count + function_info->cached_local_count
+                                      ? (backend_is_aarch64(state) ? function_info->arm_reg_count :
+                                         function_info->cached_param_count + function_info->cached_local_count)
                                       : 0;
     state->cached_param_count = 0;
     state->cached_local_count = 0;
@@ -1891,7 +1932,8 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         state->local_decl_count += 1;
         if (function_info != 0 && local_decl_index >= 0 && local_decl_index < 64 &&
             (function_info->cached_local_mask & (1ULL << (unsigned int)local_decl_index)) != 0ULL) {
-            int cached_register = function_info->cached_param_count + state->cached_local_count;
+            int cached_register = backend_is_aarch64(state) ? function_info->arm_local_regs[local_decl_index] :
+                                  function_info->cached_param_count + state->cached_local_count;
             const char *cached_reg = backend_is_aarch64(state) ? arm_cached_reg(state, cached_register) :
                                      backend_x86_cached_register_name(cached_register);
 
@@ -1931,6 +1973,7 @@ void compiler_backend_init(CompilerBackend *backend, CompilerTarget target, int 
 
 typedef struct {
     size_t latch;
+    size_t early_step;
     const char *test;
     char body[COMPILER_IR_NAME_CAPACITY];
     char expression[COMPILER_IR_LINE_CAPACITY];
@@ -1969,6 +2012,24 @@ static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
     memcpy(loop->expression, expr, (size_t)(arrow - expr));
     loop->expression[arrow - expr] = '\0';
     if (!arm_try_scalar(state, loop->expression, 0, test, ARM_TEST_ONLY)) return 0;
+    /* In a first-match scan the common path goes back to the increment.
+       Put it before the test to avoid taking two branches on every miss. */
+    if (j == i + 6 && starts_with(ir->lines[i+2], "brfalse ") &&
+        starts_with(ir->lines[i+3], "ret ") && starts_with(ir->lines[i+4], "label ") &&
+        starts_with(ir->lines[i+5], "eval ")) {
+        const char *miss = find_ir_separator_outside_quotes(ir->lines[i+2] + 8, " -> ");
+        const char *step = ir->lines[i+5] + 5;
+        if (miss && names_equal(miss + 4, ir->lines[i+4] + 6)) {
+            if (emit_jump_to_label(state, "b", test) || emit_label(state, miss + 4)) return -1;
+            int handled = arm_try_scalar(state, step, 0, 0, ARM_DISCARD);
+            if (handled < 0 || (!handled && emit_expression(state, step)) || emit_label(state, test) ||
+                arm_try_scalar(state, loop->expression, 0, arrow + 4, ARM_VALUE) != 1) return -1;
+            loop->early_step = i + 4;
+            return 1;
+        }
+    }
+    if (!(ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE) &&
+        arm_vector_loop(state, i + 2, j, loop->expression, test) < 0) return -1;
     loop->latch = j;
     loop->test = test;
     rt_copy_string(loop->body, sizeof(loop->body), "body_");
@@ -1980,6 +2041,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
     static BackendState state;
     ArmLoop loop;
     loop.latch = 0;
+    loop.early_step = 0;
     size_t i;
 
     rt_memset(&state, 0, (size_t)((unsigned char *)state.functions - (unsigned char *)&state));
@@ -2006,6 +2068,11 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
     for (i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
         state.current_ir_index = (int)i;
+        if (loop.early_step && i == loop.early_step) {
+            i += 2;
+            loop.early_step = 0;
+            continue;
+        }
 
         if (starts_with(line, "typedef ")) {
             if (state.alias_count >= COMPILER_MAX_SYMBOLS) {
@@ -2157,6 +2224,12 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 continue;
             }
             if (backend_is_aarch64(&state)) {
+                int scheduled = arm_schedule_loads(&state, i);
+                if (scheduled < 0) return -1;
+                if (scheduled) {
+                    i += (size_t)scheduled - 1;
+                    continue;
+                }
                 int handled = arm_try_scalar(&state, line + 5, 0, 0, ARM_DISCARD);
                 if (handled < 0) return -1;
                 if (handled) continue;
@@ -2334,9 +2407,6 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                     if (merged < 0) return -1;
                     if (merged) { ++i; continue; }
                 }
-                int handled = arm_try_scalar(&state, expr, 0, label, ARM_VALUE);
-                if (handled < 0) return -1;
-                if (handled) continue;
             }
             if (emit_branch_false(&state, expr, label) != 0) {
                 return -1;

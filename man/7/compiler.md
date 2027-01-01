@@ -95,14 +95,27 @@ argument cost, folds calls with constant integer arguments, and removes
 unreferenced internal functions. Address and callback references count as
 uses. Dead instructions are marked in place and compacted once.
 
-On AArch64, the prescan assigns eligible parameters and locals to registers.
-Scalar leaves use caller-saved registers; other functions save and restore
-register pairs. Address-taken and volatile objects retain memory storage.
-`backend_arm64.c` builds a bounded typed plan for simple integer expressions
-before emitting anything. It uses native-width operations, scaled indexed
-loads, conditional increments and multiply-add or shifted arithmetic. More
-complex expressions use the general lowering path. Short eligible loops
-test at the backedge with an initial jump to preserve zero-trip behavior.
+On AArch64 the prescan assigns eligible parameters and locals to registers
+by live interval. A later declaration can reuse a register after its last
+use. Intervals potentially crossing a backedge are conservatively extended.
+Scalar leaves have seven caller-saved slots; other functions use up to ten
+callee-saved slots. Address-taken and volatile objects retain memory storage.
+
+`backend_arm64.c` plans bounded integer expression trees before emitting
+instructions, reusing scratch registers as subtrees finish. It can read
+frame operands, fold scaled or constant offsets into loads and stores,
+and issue independent reduction loads before their updates. For small
+positive constant divisors it uses shifts or reciprocal multiplication,
+preserving signed truncation toward zero. Unsupported expressions, including
+calls and side effects, retain the general lowering path.
+
+Short counted loops can test at the backedge, or fall through from the
+increment to the test for early-return scans. Selected unit-stride unsigned
+loops use two NEON vectors per batch: byte and word reductions, comparisons,
+adjacent-word XOR sums, selected constant remainders and word copy or
+arithmetic stores. The original scalar loop handles short inputs and tails.
+Stores check the source/destination distance before vector execution, and
+volatile operands are excluded. `-fno-vectorize` disables only this pass.
 
 `signature` records the fixed parameter classes for direct calls. AArch64
 uses separate integer and binary64 register banks and packs overflow

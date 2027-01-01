@@ -2768,6 +2768,7 @@ int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled) {
     IrTrackedValue globals[COMPILER_IR_TRACKED_VALUE_CAPACITY], locals[COMPILER_IR_TRACKED_VALUE_CAPACITY];
     size_t i = 0;
 
+    ir->disabled_optimizations = disabled;
     if (!ir->count) return 0;
     if (!(disabled & COMPILER_DISABLE_INLINE) && ir_inline_calls(ir) != 0) {
         return -1;

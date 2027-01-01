@@ -351,7 +351,7 @@ static int parse_target(const char *text, CompilerTarget *target_out) {
 }
 
 static void write_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-o OUTPUT] FILE...");
+    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-fno-vectorize] [-o OUTPUT] FILE...");
     rt_write_cstr(2, "Targets: ");
     compiler_target_write_names(2);
     rt_write_char(2, '\n');
@@ -1604,6 +1604,10 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         }
         if (text_equals(arg, "-fno-constant-propagation")) {
             options->disabled_optimizations |= COMPILER_DISABLE_PROPAGATION;
+            continue;
+        }
+        if (text_equals(arg, "-fno-vectorize")) {
+            options->disabled_optimizations |= COMPILER_DISABLE_VECTORIZE;
             continue;
         }
         if (text_equals(arg, "--strict-integrated")) {

@@ -336,7 +336,7 @@ static void append_pointer_type(char *buffer, size_t buffer_size) {
     buffer[length] = '\0';
 }
 
-static void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_size) {
+void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_size) {
     char first_identifier[64];
     int saw_unsigned = 0;
     int saw_signed = 0;

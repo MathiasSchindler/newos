@@ -345,6 +345,22 @@ for target in macos-aarch64 linux-aarch64; do
     fi
 done
 
+cat > "$WORK_DIR/ordered_loops.c" <<'EOF'
+unsigned observe(volatile unsigned *words, unsigned n) {
+    unsigned sum = 0;
+    for (unsigned i=0; i<n; ++i) sum += words[i];
+    return sum;
+}
+unsigned changing_bound(unsigned *words, unsigned n) {
+    for (unsigned i=0; i<n; ++i) n += words[i];
+    return n;
+}
+EOF
+"$TEST_BIN_DIR/ncc" -S --target macos-aarch64 "$WORK_DIR/ordered_loops.c" -o "$WORK_DIR/ordered_loops.s"
+if grep -q 'ldr q' "$WORK_DIR/ordered_loops.s"; then
+    fail "volatile reads and loop-carried bounds must not be vectorized"
+fi
+
 cat > "$WORK_DIR/pointer_scale.c" <<'EOF'
 long left_index(long *p) {
     return *(p + 2);
@@ -360,8 +376,9 @@ assert_file_contains "$WORK_DIR/pointer_scale_linux.s" 'salq \$3, %rax' "compile
 assert_file_contains "$WORK_DIR/pointer_scale_linux.s" 'salq \$3, %rcx' "compiler x86_64 backend should scale stacked pointer offsets with a shift"
 
 "${TEST_BIN_DIR}/ncc" -S --target macos-aarch64 "$WORK_DIR/pointer_scale.c" -o "$WORK_DIR/pointer_scale_macos.s"
-assert_file_contains "$WORK_DIR/pointer_scale_macos.s" 'lsl x0, x0, #3' "compiler AArch64 backend should scale pointer offsets with a shift"
-assert_file_contains "$WORK_DIR/pointer_scale_macos.s" 'lsl x9, x9, #3' "compiler AArch64 backend should scale stacked pointer offsets with a shift"
+if [ "$(grep -c 'ldr x0, \[x[0-9]*, #16\]' "$WORK_DIR/pointer_scale_macos.s")" != 2 ]; then
+    fail "both orders of long pointer addition should fold the scaled offset into the load"
+fi
 
 cat > "$WORK_DIR/same_value_compare.c" <<'EOF'
 int main(void) {

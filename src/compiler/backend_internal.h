@@ -25,6 +25,8 @@
 #define BACKEND_ARRAY_STACK_BYTES 4096
 #define BACKEND_STRUCT_STACK_BYTES 16384
 #define BACKEND_MAX_OBJECT_STACK_BYTES (4 * 1024 * 1024)
+#define ARM_LEAF_REGS 7
+#define ARM_SAVED_REGS 10
 
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
@@ -38,6 +40,8 @@ typedef struct {
     int has_call;
     int arm_scalar_leaf;
     int has_loop;
+    int arm_reg_count;
+    unsigned char arm_local_regs[64];
     unsigned long long unused_param_mask;
     unsigned long long wide_param_mask;
     unsigned long long cached_param_mask;
@@ -245,6 +249,8 @@ int arm_stack_slot(int *bytes, int size);
 int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const int *sizes, int hidden);
 typedef enum { ARM_VALUE, ARM_DISCARD, ARM_TEST_ONLY, ARM_BACKEDGE, ARM_INCREMENT } ArmUse;
 int arm_try_scalar(BackendState *state, const char *expr, const char *target, const char *branch, ArmUse use);
+int arm_schedule_loads(BackendState *state, size_t first);
+int arm_vector_loop(BackendState *state, size_t first, size_t latch, const char *condition, const char *test);
 const char *lookup_name_type_text(const BackendState *state, const char *name);
 int write_label_name(const BackendState *state, char *buffer, size_t buffer_size, const char *label);
 int emit_pop_to_register(BackendState *state, const char *reg);
@@ -345,6 +351,7 @@ void copy_indexed_result_type(const char *base_type, char *buffer, size_t buffer
 int array_index_scale(const BackendState *state, const char *base_type, int word_index);
 int expr_looks_like_compound_literal(ExprParser *parser);
 int expr_looks_like_cast(ExprParser *parser);
+void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_size);
 void copy_dereferenced_type(const char *base_type, char *buffer, size_t buffer_size);
 void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size);
 void expr_value_type(ExprParser *parser, char *type, int min);

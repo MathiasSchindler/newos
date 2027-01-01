@@ -286,10 +286,91 @@ static int memory_op(ArmObject *obj, const char *op, unsigned int rt, unsigned i
     return word(obj->a, opcode | (unsigned int)(imm >> scale) << 10 | rn << 5 | rt);
 }
 
+static int vector_reg(const char *text, char prefix, const char *shape) {
+    if (text[0] != prefix || text[1] < '0' || text[1] > '9') return -1;
+    int number = text[1] - '0';
+    text += 2;
+    if (*text >= '0' && *text <= '9') number = number * 10 + (*text++ - '0');
+    return number < 32 && eq(text, shape) ? number : -1;
+}
+
+static int neon(ObjectAssembler *a, char **v, int count) {
+    const char *op = v[0];
+    int d, n, m;
+    if (eq(op, "umull") || eq(op, "umull2")) {
+        int high = eq(op, "umull2");
+        d = vector_reg(v[1], 'v', ".2d");
+        n = vector_reg(v[2], 'v', high ? ".4s" : ".2s");
+        m = vector_reg(v[3], 'v', high ? ".4s" : ".2s");
+        if (count != 4 || d < 0 || n < 0 || m < 0) return -1;
+        return word(a, (high ? 0x6ea0c000U : 0x2ea0c000U) |
+                       (unsigned int)m << 16 | (unsigned int)n << 5 | (unsigned int)d);
+    }
+    if (eq(op, "ldr") || eq(op, "str")) {
+        uint64_t offset = 0;
+        d = vector_reg(v[1], 'q', "");
+        n = reg(v[2]);
+        if (d < 0 || n < 0 || (v[2][0] != 'x' && !eq(v[2], "sp")) ||
+            (count != 3 && (count != 4 || number(v[3], &offset))) ||
+            offset % 16 || offset / 16 > 4095) return -1;
+        return word(a, (eq(op, "ldr") ? 0x3dc00000U : 0x3d800000U) |
+                       (unsigned int)(offset / 16) << 10 | (unsigned int)n << 5 | (unsigned int)d);
+    }
+    if (eq(op, "fmov")) {
+        d = reg(v[1]);
+        n = vector_reg(v[2], 's', "");
+        if (count != 3 || d < 0 || v[1][0] != 'w' || n < 0) return -1;
+        return word(a, 0x1e260000U | (unsigned int)n << 5 | (unsigned int)d);
+    }
+    if (eq(op, "addv")) {
+        d = vector_reg(v[1], 's', "");
+        n = vector_reg(v[2], 'v', ".4s");
+        if (count != 3 || d < 0 || n < 0) return -1;
+        return word(a, 0x4eb1b800U | (unsigned int)n << 5 | (unsigned int)d);
+    }
+    int bytes = vector_reg(v[1], 'v', ".16b") >= 0;
+    const char *shape = bytes ? ".16b" : ".4s";
+    d = vector_reg(v[1], 'v', eq(op, "uaddlp") ? ".8h" : shape);
+    if (d < 0) return -1;
+    if (eq(op, "movi") && !bytes && count == 3 && eq(v[2], "#0"))
+        return word(a, 0x4f000400U | (unsigned int)d);
+    if (eq(op, "dup")) {
+        n = reg(v[2]);
+        if (count != 3 || n < 0 || v[2][0] != 'w') return -1;
+        return word(a, (bytes ? 0x4e010c00U : 0x4e040c00U) | (unsigned int)n << 5 | (unsigned int)d);
+    }
+    n = vector_reg(v[2], 'v', eq(op, "uaddlp") ? ".16b" : eq(op, "uadalp") ? ".8h" : shape);
+    if (n < 0) return -1;
+    unsigned int fields = (unsigned int)n << 5 | (unsigned int)d;
+    if (eq(op, "uaddlp") && count == 3) return word(a, 0x6e202800U | fields);
+    if (eq(op, "uadalp") && !bytes && count == 3) return word(a, 0x6e606800U | fields);
+    if (count != 4) return -1;
+    if (eq(op, "ushr") && bytes && eq(v[3], "#7")) return word(a, 0x6f090400U | fields);
+    if (eq(op, "ushr") && !bytes) {
+        uint64_t shift;
+        if (number(v[3], &shift) || !shift || shift > 32) return -1;
+        return word(a, 0x6f000400U | (64U - (unsigned int)shift) << 16 | fields);
+    }
+    m = vector_reg(v[3], 'v', shape);
+    if (m < 0) return -1;
+    fields |= (unsigned int)m << 16;
+    if (eq(op, "cmeq")) return word(a, (bytes ? 0x6e208c00U : 0x6ea08c00U) | fields);
+    if (eq(op, "cmhi")) return word(a, (bytes ? 0x6e203400U : 0x6ea03400U) | fields);
+    if (eq(op, "eor") && bytes) return word(a, 0x6e201c00U | fields);
+    if (eq(op, "add") && !bytes) return word(a, 0x4ea08400U | fields);
+    if (eq(op, "sub") && !bytes) return word(a, 0x6ea08400U | fields);
+    if (eq(op, "uzp2") && !bytes) return word(a, 0x4e805800U | fields);
+    if (eq(op, "mls") && !bytes) return word(a, 0x6ea09400U | fields);
+    return -1;
+}
+
 static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     ObjectAssembler *a = obj->a;
     const char *op = v[0];
     uint64_t imm = 0;
+    if ((count >= 3 && (v[1][0] == 'v' || v[1][0] == 'q')) || eq(op, "addv") ||
+        (eq(op, "fmov") && v[2][0] == 's'))
+        return pre || post ? -1 : neon(a, v, count);
     if (eq(op, "svc") && count == 2 && !number(v[1], &imm) && imm < 65536)
         return word(a, 0xd4000001U | (unsigned int)imm << 5);
     if (eq(op, "ret")) return word(a, 0xd65f03c0U);
@@ -314,7 +395,8 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         return word(a, 0x90000000U | d);
     }
     if (eq(op, "blr")) return word(a, 0xd63f0000U | d << 5);
-    if (eq(op, "cbnz")) return branch(obj, v[2], 19, sf | 0x35000000U | d);
+    if (eq(op, "cbnz") || eq(op, "cbz"))
+        return branch(obj, v[2], 19, sf | (eq(op, "cbnz") ? 0x35000000U : 0x34000000U) | d);
     if (eq(op, "cset")) {
         int cond = condition(v[2]);
         if (cond < 0) return -1;
@@ -400,6 +482,10 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
                        r << 16 | s << 10 | dn);
     }
     unsigned int regs = dn | (unsigned int)rm << 16;
+    if (eq(op, "umull")) {
+        if (!wide || v[2][0] != 'w' || v[3][0] != 'w') return -1;
+        return word(a, 0x9ba07c00U | regs);
+    }
     if (eq(op, "add") || eq(op, "sub")) {
         unsigned int ext = (eq(v[1], "sp") || eq(v[2], "sp")) ? 0x206000U : 0;
         if (count > 4) {
