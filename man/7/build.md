@@ -293,6 +293,14 @@ no-libc Linux binaries, including `ncc` and the linker themselves.
   the build
 - is the main bootstrap-progress check for Linux/x86-64 today
 
+On Linux/x86-64, `make selfhost` defaults to `PARALLEL_JOBS` (normally the
+online CPU count). Use `make -j6 selfhost` to limit both stages to six jobs
+or `make -j1 selfhost` for a serial build. The host compiler and linker share
+runtime objects under `build/host-linux-x86_64/.bootstrap/` but compile their
+linker sources separately with different reporting settings. The second stage
+rebuilds the tools each time, scheduling each source and flag combination
+once across all tools while preserving each tool's link order.
+
 `make selfhost-hosted` retains the older hosted POSIX rebuild for comparison. It
 writes to `build/selfhost-hosted-<os>-<arch>/` and uses the system linker and C
 runtime.

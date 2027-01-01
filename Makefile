@@ -482,10 +482,14 @@ selfhost: $(MACOS_BUILD_DIR)/ncc $(addprefix $(SELFHOST_BUILD_DIR)/bootstrap/,$(
 		--runtime "$(MACOS_PLATFORM_SOURCES)" --tools "$(MACOS_FREESTANDING_TOOLS)" \
 		--group "$(MACOS_FREESTANDING_TUI_TOOLS)" "$(MACOS_FREESTANDING_EDITOR_SOURCES)" \
 		$(foreach group,$(MACOS_SELFHOST_GROUPS),--group "$(MACOS_FREESTANDING_$(group)_TOOLS)" "$(MACOS_FREESTANDING_$(group)_SOURCES)")
+else ifeq ($(strip $(AUTO_PARALLEL) $(PARALLEL_MAKEFLAGS)),)
+selfhost:
+	+@$(MAKE) --no-print-directory AUTO_PARALLEL=1 -j$(PARALLEL_JOBS) selfhost
 else
+SELFHOST_JOBS := $(or $(patsubst -j%,%,$(filter -j%,$(PARALLEL_MAKEFLAGS))),$(PARALLEL_JOBS))
 selfhost: $(DEFAULT_HOST_BUILD_DIR)/ncc $(DEFAULT_HOST_BUILD_DIR)/linker
 	@if [ "$(HOST_OS_NAME)-$(HOST_ARCH_NAME)" != "linux-x86_64" ]; then echo "selfhost: static no-libc self-hosting currently requires Linux/x86-64" >&2; exit 1; fi
-	@WORK="$(abspath $(SELFHOST_BUILD_DIR))" LINKER="$(abspath $(DEFAULT_HOST_BUILD_DIR)/linker)" NEWLINKER_CC="$(abspath $(DEFAULT_HOST_BUILD_DIR)/ncc)" NEWLINKER_AS="$${NEWLINKER_AS:-cc}" PARALLEL_JOBS="$(PARALLEL_JOBS)" TOOLS="$(TOOLS)" bash scripts/build-freestanding-newlinker.sh
+	@WORK="$(abspath $(SELFHOST_BUILD_DIR))" LINKER="$(abspath $(DEFAULT_HOST_BUILD_DIR)/linker)" NEWLINKER_CC="$(abspath $(DEFAULT_HOST_BUILD_DIR)/ncc)" NEWLINKER_AS="$${NEWLINKER_AS:-cc}" PARALLEL_JOBS="$(SELFHOST_JOBS)" TOOLS="$(TOOLS)" bash scripts/build-freestanding-newlinker.sh
 endif
 
 selfhost-hosted: $(DEFAULT_HOST_BUILD_DIR)/ncc
@@ -523,9 +527,6 @@ $(BUILD_DIR)/sh: src/tools/sh.c $(SHARED_SOURCES) $(SHELL_SOURCES) src/shared/ru
 
 $(TARGET_BUILD_DIR)/sh: src/tools/sh.c $(FREESTANDING_REUSABLE_INPUTS) $(SHELL_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/tools/sh/shell_shared.h $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(SHELL_SOURCES) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
-
-$(BUILD_DIR)/ncc: src/tools/ncc.c $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(COMPILER_IMPL_INCLUDES) src/compiler/source_manifest.h $(SHARED_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/compiler/backend.h src/compiler/backend_internal.h src/compiler/compiler.h src/compiler/object_writer.h src/compiler/source.h src/compiler/lexer.h src/compiler/ir.h src/compiler/parser.h src/compiler/preprocessor.h src/compiler/semantic.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
-	mkdir -p $(dir $@) && $(CC) $(HOST_NCC_CFLAGS) $< $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
 
 $(TARGET_BUILD_DIR)/ncc: src/tools/ncc.c $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(COMPILER_IMPL_INCLUDES) src/compiler/source_manifest.h $(TARGET_REUSABLE_OBJECTS) $(TARGET_UNICODE_OBJECT) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/compiler/backend.h src/compiler/backend_internal.h src/compiler/compiler.h src/compiler/object_writer.h src/compiler/source.h src/compiler/lexer.h src/compiler/ir.h src/compiler/parser.h src/compiler/preprocessor.h src/compiler/semantic.h $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) -DCOMPILER_LINKER_ENABLE_REPORTING=0 $< $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(TARGET_REUSABLE_OBJECTS) $(TARGET_UNICODE_OBJECT) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
@@ -608,8 +609,43 @@ MACOS_MAKE_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_MAKE_SOURCES) $(
 MACOS_SERVICE_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_SERVICE_SOURCES) $(MACOS_PLATFORM_SOURCES))
 MACOS_USB_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_USB_SOURCES) $(MACOS_PLATFORM_SOURCES))
 
+ifeq ($(HOST_OS_NAME)-$(HOST_ARCH_NAME),linux-x86_64)
+ifeq ($(findstring ncc,$(CC)),)
+BOOTSTRAP_DIR := $(abspath $(BUILD_DIR)/.bootstrap)
+endif
+endif
+ifdef BOOTSTRAP_DIR
+# Only the runtime is common: ncc and linker compile the linker sources with
+# different reporting policies. Use -MD because -idirafter marks shared headers as system headers.
+bootstrap_objects = $(patsubst %.c,$(BOOTSTRAP_DIR)/$(1)/%.o,$(2))
+BOOTSTRAP_COMMON := $(call bootstrap_objects,common,$(LINKER_SIGNING_SOURCE) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES))
+BOOTSTRAP_NCC := $(call bootstrap_objects,ncc,src/tools/ncc.c $(COMPILER_SOURCES))
+BOOTSTRAP_LINKER := $(call bootstrap_objects,linker,src/tools/linker.c $(LINKER_TOOL_SOURCES) $(PROFILE_RUNTIME_SOURCE))
+BOOTSTRAP_OBJS := $(BOOTSTRAP_COMMON) $(BOOTSTRAP_NCC) $(BOOTSTRAP_LINKER)
+
+$(BOOTSTRAP_COMMON): $(BOOTSTRAP_DIR)/common/%.o: %.c Makefile
+$(BOOTSTRAP_NCC): $(BOOTSTRAP_DIR)/ncc/%.o: %.c Makefile
+$(BOOTSTRAP_LINKER): $(BOOTSTRAP_DIR)/linker/%.o: %.c Makefile
+$(BOOTSTRAP_COMMON): BOOTSTRAP_FLAGS = $(HOST_CFLAGS)
+$(BOOTSTRAP_NCC): BOOTSTRAP_FLAGS = $(HOST_NCC_CFLAGS)
+$(BOOTSTRAP_LINKER): BOOTSTRAP_FLAGS = $(HOST_LINKER_CFLAGS) -DCOMPILER_LINKER_ENABLE_REPORTING=1
+$(BOOTSTRAP_OBJS):
+	@mkdir -p "$(@D)"
+	$(CC) $(filter-out $(HOST_GC_LDFLAGS),$(BOOTSTRAP_FLAGS)) -MD -MP -c $< -o $@
+-include $(BOOTSTRAP_OBJS:.o=.d)
+
+$(BUILD_DIR)/ncc: $(BOOTSTRAP_NCC) $(BOOTSTRAP_COMMON) src/compiler/source_manifest.h
+	$(CC) $(HOST_NCC_CFLAGS) $(filter %.o,$^) -o $@
+
+$(BUILD_DIR)/linker: $(BOOTSTRAP_LINKER) $(BOOTSTRAP_COMMON) src/compiler/source_manifest.h
+	$(CC) $(HOST_LINKER_CFLAGS) $(filter %.o,$^) -o $@
+else
+$(BUILD_DIR)/ncc: src/tools/ncc.c $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(COMPILER_IMPL_INCLUDES) src/compiler/source_manifest.h $(SHARED_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h src/compiler/backend.h src/compiler/backend_internal.h src/compiler/compiler.h src/compiler/object_writer.h src/compiler/source.h src/compiler/lexer.h src/compiler/ir.h src/compiler/parser.h src/compiler/preprocessor.h src/compiler/semantic.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
+	mkdir -p $(dir $@) && $(CC) $(HOST_NCC_CFLAGS) $< $(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
+
 $(BUILD_DIR)/linker: src/tools/linker.c $(LINKER_TOOL_SOURCES) $(LINKER_SIGNING_SOURCE) src/compiler/linker.h src/compiler/compiler.h src/compiler/source.h src/compiler/pe_pack_stub_aarch64.c src/compiler/pe_pack_stub_aarch64.inc src/compiler/generate_pe_pack_stub_aarch64.ps1 $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_LINKER_CFLAGS) -DCOMPILER_LINKER_ENABLE_REPORTING=1 $< $(LINKER_TOOL_SOURCES) $(LINKER_SIGNING_SOURCE) $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@
+endif
 
 $(MACOS_BUILD_DIR)/.obj/newlinker_tiny_start.o: tests/fixtures/macho/newlinker_tiny_start.c | $(MACOS_BUILD_DIR)/.obj
 	mkdir -p $(dir $@) && $(MACOS_FREESTANDING_CC) $(MACOS_CFLAGS) -c $< -o $@

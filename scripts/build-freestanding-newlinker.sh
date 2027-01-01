@@ -230,29 +230,37 @@ object_cache_store() {
 }
 object_cache_prepare
 
-declare -A SOURCE_TO_OBJ
-obj_for() { local s="$1" variant="${2:-}" n; n="${s//\//__}"; n="${n//[/lb}"; n="${n//]/rb}"; if [[ -n "$variant" ]]; then n="${variant}__${n}"; fi; printf '%s/%s.o' "$OBJROOT" "$n"; }
+declare -A SOURCE_TO_OBJ=() COMPILE_ERRORS=()
+COMPILE_QUEUE=()
 first_line() { local f="$1"; grep -m1 -E 'error:|undefined reference|multiple definition|unsupported|relocation|failed|cannot|No such file|not found|too many input files|undefined symbol|exceeds' "$f" || sed -n '1p' "$f"; }
-tool_stem() { local n="$1"; if [[ "$n" == "[" ]]; then printf 'lbracket'; else n="${n//\//_}"; n="${n//[/lb}"; n="${n//]/rb}"; printf '%s' "$n"; fi; }
+tool_stem() {
+  local -n out=$2
+  if [[ "$1" == "[" ]]; then out=lbracket; return; fi
+  out="${1//\//_}"
+  out="${out//[/lb}"
+  out="${out//]/rb}"
+}
 variant_for_tool_source() {
   local tool="$1" src="$2"
+  local -n selected=$3
+  selected=""
   # These tools mostly scan arguments. echo also inlines the escape scanner.
   if [[ "$NEWLINKER_IS_NCC" != 1 && ( "$src" == "$MEMORY_SOURCE" || "$src" == "$STRING_SOURCE" || "$src" == src/tools/echo.c ) ]]; then
     case "$tool" in
       basename|clear|dirname|echo|env|groups|hostname|id|kill|ln|mkdir|mktemp|\
       printenv|printf|pwd|readlink|realpath|rmdir|sleep|sync|touch|truncate|uname|whoami|yes)
-        printf 'compact'; return 0 ;;
+        selected=compact; return 0 ;;
     esac
   fi
   if [[ "$src" == "$MEMORY_SOURCE" ]]; then
-    if tool_needs_allocator_lock "$tool"; then printf 'alloc-lock'; else printf 'alloc-none'; fi
+    if tool_needs_allocator_lock "$tool"; then selected=alloc-lock; else selected=alloc-none; fi
     return 0
   fi
   if [[ "$src" == "src/compiler/linker.c" || "$src" == "src/compiler/linker_"*.c ]]; then
-    if [[ "$tool" == "linker" ]]; then printf 'linker-report'; return 0; fi
-    if [[ "$tool" == "ncc" ]]; then printf 'linker-core'; return 0; fi
+    if [[ "$tool" == "linker" ]]; then selected=linker-report; fi
+    if [[ "$tool" == "ncc" ]]; then selected=linker-core; fi
   fi
-  printf ''
+  return 0
 }
 tool_needs_allocator_lock() {
   case "$1" in
@@ -261,9 +269,9 @@ tool_needs_allocator_lock() {
   esac
 }
 compile_direct() {
-  local src="$1" variant="${2:-}" result="$3" key obj log rc cflags asmflags
+  local src="$1" variant="${2:-}" obj="$3" key log rc cflags asmflags
   key="$variant|$src"
-  obj=$(obj_for "$src" "$variant"); log="$LOGROOT/compile-${obj##*/}.log"; mkdir -p "$(dirname "$obj")"
+  log="$LOGROOT/compile-${obj##*/}.log"
   cflags=("${CFLAGS[@]}"); asmflags=("${ASMFLAGS[@]}")
   case "$variant" in
     alloc-lock) cflags+=(-DNEWOS_RUNTIME_ALLOC_LOCK=1) ;;
@@ -273,7 +281,7 @@ compile_direct() {
   esac
   if [[ "$src" == *.S || "$src" == *.s ]]; then
     if object_cache_restore "$src" "$variant" "$obj" asm; then
-      printf 'ok\t%s\t%s\n' "$key" "$obj" > "$result"
+      printf 'ok\t%s\t%s\n' "$key" "$obj"
       return 0
     fi
     if [[ "$NEWLINKER_IS_NCC" == "1" ]]; then
@@ -283,15 +291,15 @@ compile_direct() {
     fi
   else
     if object_cache_restore "$src" "$variant" "$obj" c; then
-      printf 'ok\t%s\t%s\n' "$key" "$obj" > "$result"
+      printf 'ok\t%s\t%s\n' "$key" "$obj"
       return 0
     fi
     "$NEWLINKER_CC" "${cflags[@]}" -c "$src" -o "$obj" >"$log" 2>&1
   fi
   rc=$?
-  if [[ $rc -ne 0 ]]; then printf 'fail\t%s\t%s|%s\n' "$key" "$src" "$(first_line "$log")" > "$result"; return 0; fi
+  if [[ $rc -ne 0 ]]; then printf 'fail\t%s\t%s|%s\n' "$key" "$src" "$(first_line "$log")"; return 0; fi
   if [[ "$src" == *.S || "$src" == *.s ]]; then object_cache_store "$src" "$variant" "$obj" asm; else object_cache_store "$src" "$variant" "$obj" c; fi
-  printf 'ok\t%s\t%s\n' "$key" "$obj" > "$result"
+  printf 'ok\t%s\t%s\n' "$key" "$obj"
   return 0
 }
 compile_manifest_direct() {
@@ -304,13 +312,25 @@ compile_manifest_direct() {
   esac
   "$NEWLINKER_CC" "${cflags[@]}" -c --compile-manifest "$manifest" >"$log" 2>&1
   rc=$?
-  if [[ $rc -ne 0 ]]; then printf 'fail\tmanifest\t%s\n' "$(first_line "$log")" > "$result"; return 0; fi
+  # ncc stops at the first error. Isolate it without failing unrelated tools
+  # in the shard, but keep a manifest-only failure fatal.
+  if [[ $rc -ne 0 ]]; then
+    echo "Compile batch failed ($log): $(first_line "$log")" >&2
+    while IFS=$'\t' read -r src obj; do
+      compile_direct "$src" "$variant" "$obj"
+    done < "$manifest" > "$result"
+    if grep -q '^fail' "$result"; then return 0; fi
+  fi
   : > "$result"
   while IFS=$'\t' read -r src obj; do
     [[ -n "$src" && -n "$obj" ]] || continue
-    object_cache_store "$src" "$variant" "$obj" c
     key="$variant|$src"
-    printf 'ok\t%s\t%s\n' "$key" "$obj" >> "$result"
+    if [[ $rc -ne 0 ]]; then
+      printf 'fail\t%s\t%s|batch failed: %s\n' "$key" "$manifest" "$log" >> "$result"
+    else
+      object_cache_store "$src" "$variant" "$obj" c
+      printf 'ok\t%s\t%s\n' "$key" "$obj" >> "$result"
+    fi
   done < "$manifest"
   return 0
 }
@@ -319,42 +339,54 @@ use_ncc_manifest_batch() {
   [[ "$NEWLINKER_IS_NCC" == "1" && "$src" == *.c ]] || return 1
   [[ "$NEWLINKER_NCC_BATCH" == "1" || "$NEWLINKER_NCC_BATCH" == "yes" || "$NEWLINKER_NCC_BATCH" == "true" || ( "$NEWLINKER_NCC_BATCH" == "auto" && "$NEWLINKER_COMPILE_JOBS" == "1" ) ]]
 }
-compile_sources() {
+# Record each source/variant once, but retain each tool's original link order.
+queue_sources() {
   local tool="$1"
   local -n sources_ref=$2
   local -n objs_ref=$3
-  local resultroot="$WORK/.compile-results/$(tool_stem "${tool:-reuse}")-$$-$RANDOM"
-  local pending_results=()
-  local pending_manifests=()
-  local active=0
-  local src variant variant_key key obj result fail message kind result_key result_obj manifest log
-  local shard_count shard_index manifest_index rows_for_variant
-  local missing_by_variant=""
+  local src variant key name
 
-  COMPILE_ERROR=""
-  mkdir -p "$resultroot"
   for src in "${sources_ref[@]}"; do
     [[ -f "$src" ]] || continue
-    variant=$(variant_for_tool_source "$tool" "$src")
+    variant_for_tool_source "$tool" "$src" variant
     key="$variant|$src"
-    if [[ -n "${SOURCE_TO_OBJ[$key]:-}" ]]; then
-      continue
+    if [[ -z "${SOURCE_TO_OBJ[$key]:-}" ]]; then
+      name="${src//\//__}"
+      name="${name//[/lb}"
+      name="${name//]/rb}"
+      SOURCE_TO_OBJ[$key]="$OBJROOT/${variant:+${variant}__}$name.o"
+      COMPILE_QUEUE+=("$key")
     fi
+    objs_ref+=("${SOURCE_TO_OBJ[$key]}")
+  done
+}
+
+compile_queued() {
+  local resultroot="$WORK/.compile-results/$1"
+  local -a pending_results=() manifests=()
+  local -A shard_counts=() manifest_variants=()
+  local active=0
+  local src variant group key obj result kind result_key value manifest log shard
+  mkdir -p "$resultroot" || return 1
+  for key in "${COMPILE_QUEUE[@]}"; do
+    variant=${key%%|*}
+    src=${key#*|}
+    obj=${SOURCE_TO_OBJ[$key]}
     if use_ncc_manifest_batch "$src"; then
-      obj=$(obj_for "$src" "$variant")
-      result="$resultroot/${#pending_results[@]}-${obj##*/}.tsv"
-      if object_cache_restore "$src" "$variant" "$obj" c; then
-        printf 'ok\t%s\t%s\n' "$key" "$obj" > "$result"
-        pending_results+=("$result")
-        continue
+      if object_cache_restore "$src" "$variant" "$obj" c; then continue; fi
+      group=${variant:-default}
+      shard=${shard_counts[$group]:-0}
+      shard_counts[$group]=$(((shard + 1) % NEWLINKER_NCC_BATCH_SHARDS))
+      manifest="$resultroot/$group-$shard.manifest"
+      if [[ ! -e "$manifest" ]]; then
+        manifests+=("$manifest")
+        manifest_variants[$manifest]=$variant
       fi
-      variant_key="${variant:-default}"
-      missing_by_variant+="$variant_key"$'\t'"$src"$'\n'
+      printf '%s\t%s\n' "$src" "$obj" >> "$manifest" || return 1
       continue
     fi
-    obj=$(obj_for "$src" "$variant")
-    result="$resultroot/${#pending_results[@]}-${obj##*/}.tsv"
-    compile_direct "$src" "$variant" "$result" &
+    result="$resultroot/${obj##*/}.tsv"
+    compile_direct "$src" "$variant" "$obj" > "$result" &
     pending_results+=("$result")
     active=$((active+1))
     if (( active >= NEWLINKER_COMPILE_JOBS )); then
@@ -363,90 +395,41 @@ compile_sources() {
     fi
   done
 
-  if [[ -n "$missing_by_variant" ]]; then
-    while IFS=$'\t' read -r variant_key; do
-      [[ -n "$variant_key" ]] || continue
-      if [[ "$variant_key" == "default" ]]; then variant=""; else variant="$variant_key"; fi
-      manifest="$resultroot/manifest-${#pending_results[@]}-$(tool_stem "$variant_key").tsv"
-      log="$LOGROOT/compile-manifest-$(tool_stem "${tool:-reuse}")-$variant_key-${#pending_results[@]}.log"
-      result="$resultroot/manifest-${#pending_results[@]}.tsv"
-      rows_for_variant=$(printf '%s' "$missing_by_variant" | awk -F '\t' -v key="$variant_key" '$1 == key { count++ } END { print count + 0 }')
-      shard_count=$NEWLINKER_NCC_BATCH_SHARDS
-      if (( shard_count > rows_for_variant )); then shard_count=$rows_for_variant; fi
-      if (( shard_count < 1 )); then shard_count=1; fi
-      for (( shard_index=0; shard_index<shard_count; shard_index++ )); do
-        manifest_index=${#pending_results[@]}
-        manifest="$resultroot/manifest-$manifest_index-$(tool_stem "$variant_key")-$shard_index.tsv"
-        log="$LOGROOT/compile-manifest-$(tool_stem "${tool:-reuse}")-$variant_key-$manifest_index-$shard_index.log"
-        result="$resultroot/manifest-$manifest_index.tsv"
-        : > "$manifest"
-        awk -F '\t' -v key="$variant_key" -v shard="$shard_index" -v shards="$shard_count" -v objroot="$OBJROOT" -v variant="$variant" '
-          $1 == key {
-            source = $2
-            if ((row % shards) == shard) {
-              name = source
-              gsub(/\//, "__", name)
-              gsub(/\[/, "lb", name)
-              gsub(/\]/, "rb", name)
-              if (variant != "") name = variant "__" name
-              print source "\t" objroot "/" name ".o"
-            }
-            row++
-          }
-        ' <<< "$missing_by_variant" > "$manifest"
-        if [[ ! -s "$manifest" ]]; then
-          continue
-        fi
-        compile_manifest_direct "$variant" "$manifest" "$result" "$log" &
-        pending_results+=("$result")
-        pending_manifests+=("$manifest")
-        active=$((active+1))
-        if (( active >= NEWLINKER_COMPILE_JOBS )); then
-          wait -n || true
-          active=$((active-1))
-        fi
-      done
-    done < <(printf '%s' "$missing_by_variant" | cut -f1 | sort -u)
-  fi
+  for manifest in "${manifests[@]}"; do
+    log="$LOGROOT/compile-$1-${manifest##*/}.log"
+    result="$manifest.tsv"
+    compile_manifest_direct "${manifest_variants[$manifest]}" "$manifest" "$result" "$log" &
+    pending_results+=("$result")
+    active=$((active+1))
+    if (( active >= NEWLINKER_COMPILE_JOBS )); then
+      wait -n || true
+      active=$((active-1))
+    fi
+  done
 
   while (( active > 0 )); do
     wait -n || true
     active=$((active-1))
   done
 
-  fail=""
   for result in "${pending_results[@]}"; do
     if [[ ! -s "$result" ]]; then
-      fail="missing compile result: $result"
-      break
-    fi
-    while IFS=$'\t' read -r kind result_key result_obj; do
-      if [[ "$kind" == "ok" ]]; then
-        SOURCE_TO_OBJ[$result_key]="$result_obj"
-      else
-        fail="$result_obj"
-        break
-      fi
-    done < "$result"
-    [[ -z "$fail" ]] || break
-  done
-  if [[ -n "$fail" ]]; then
-    COMPILE_ERROR="$fail"
-    return 1
-  fi
-
-  for src in "${sources_ref[@]}"; do
-    [[ -f "$src" ]] || continue
-    variant=$(variant_for_tool_source "$tool" "$src")
-    key="$variant|$src"
-    obj="${SOURCE_TO_OBJ[$key]:-}"
-    if [[ -z "$obj" ]]; then
-      COMPILE_ERROR="missing object for $src"
+      echo "missing compile result: $result" >&2
       return 1
     fi
-    objs_ref+=("$obj")
+    while IFS=$'\t' read -r kind result_key value; do
+      if [[ "$kind" != ok ]]; then
+        COMPILE_ERRORS[${SOURCE_TO_OBJ[$result_key]}]="$value"
+      fi
+    done < "$result"
   done
-  return 0
+  for key in "${COMPILE_QUEUE[@]}"; do
+    obj=${SOURCE_TO_OBJ[$key]}
+    if [[ ! -s "$obj" && -z "${COMPILE_ERRORS[$obj]:-}" ]]; then
+      COMPILE_ERRORS[$obj]="missing object: $obj"
+    fi
+  done
+  COMPILE_QUEUE=()
 }
 append_unique_source() {
   local -n arr=$1
@@ -489,11 +472,12 @@ append_dir_sources() {
 }
 
 REUSE_OBJS=()
-REUSE_FAILS=()
 CRT_SOURCES=("$CRT_SRC")
 CRT_OBJS=()
-if ! compile_sources "" CRT_SOURCES CRT_OBJS; then REUSE_FAILS+=("$COMPILE_ERROR"); else CRT_OBJ="${CRT_OBJS[0]}"; fi
-if ! compile_sources "" REUSE_SOURCES REUSE_OBJS; then REUSE_FAILS+=("$COMPILE_ERROR"); fi
+queue_sources "" CRT_SOURCES CRT_OBJS
+queue_sources "" REUSE_SOURCES REUSE_OBJS
+compile_queued runtime || exit 1
+CRT_OBJ=${CRT_OBJS[0]}
 {
   echo "newlinker freestanding build: $WORK"
   echo "compiler: $NEWLINKER_CC"
@@ -513,9 +497,9 @@ if ! compile_sources "" REUSE_SOURCES REUSE_OBJS; then REUSE_FAILS+=("$COMPILE_E
   echo "tools from Makefile: $(wc -w <<<"$TOOLS")"
   echo "reusable sources attempted: ${#REUSE_SOURCES[@]} plus crt0"
 } | tee "$REPORT"
-if (( ${#REUSE_FAILS[@]} > 0 )); then
-  echo "STOPPED: reusable compile failures: ${#REUSE_FAILS[@]}" | tee -a "$REPORT"
-  printf '%s\n' "${REUSE_FAILS[@]}" | sed -n '1,20p' | tee -a "$REPORT"
+if (( ${#COMPILE_ERRORS[@]} > 0 )); then
+  echo "STOPPED: reusable compile failures: ${#COMPILE_ERRORS[@]}" | tee -a "$REPORT"
+  printf '%s\n' "${COMPILE_ERRORS[@]}" | sed -n '1,20p' | tee -a "$REPORT"
   exit 1
 fi
 
@@ -526,6 +510,7 @@ TOOL_OBJROOT="$WORK/.tool-objects"; mkdir -p "$TOOL_OBJROOT"
 TOOL_SRCROOT="$WORK/.tool-sources"; mkdir -p "$TOOL_SRCROOT"
 LINK_RESULTROOT="$WORK/.link-results"; mkdir -p "$LINK_RESULTROOT"
 TOOL_QUEUE=()
+PENDING_TOOLS=()
 ncc_lto_link_enabled() {
   [[ "$NEWLINKER_IS_NCC" == "1" && "$NEWLINKER_LTO" == "1" && "$LINKER_REPORTS" != "1" ]]
 }
@@ -548,7 +533,7 @@ link_one_tool_lto() {
   local args=()
 
   mapfile -t tool_sources < "$sourcefile"
-  stem=$(tool_stem "$tool")
+  tool_stem "$tool" stem
   outbin="$WORK/$tool"
   llog="$LOGROOT/link-lto-$stem.log"
 
@@ -583,7 +568,7 @@ link_one_tool() {
   local tool_objs=()
 
   mapfile -t tool_objs < "$objfile"
-  stem=$(tool_stem "$tool")
+  tool_stem "$tool" stem
   outbin="$WORK/$tool"
   llog="$LOGROOT/link-$stem.log"
   if [[ "$LINKER_REPORTS" == "1" ]]; then
@@ -701,25 +686,38 @@ for tool in $TOOLS; do
   if [[ "$NEWLINKER_PROFILE" == "1" || "$NEWLINKER_PROFILE" == "yes" || "$NEWLINKER_PROFILE" == "true" ]]; then
     append_unique_source tool_sources src/platform/linux/profiler_runtime.c
   fi
+  tool_stem "$tool" stem
   if ncc_lto_link_enabled; then
-    stem=$(tool_stem "$tool")
     printf '%s\n' "${tool_sources[@]}" > "$TOOL_SRCROOT/$stem.list"
     TOOL_QUEUE+=("$tool")
     continue
   fi
   tool_objs=()
-  tfail=""
-  if ! compile_sources "$tool" tool_sources tool_objs; then tfail="$COMPILE_ERROR"; fi
-  if [[ -n "$tfail" ]]; then compile_fail=$((compile_fail+1)); printf 'compile\t%s\t%s\n' "$tool" "$tfail" >> "$FAILFILE"; continue; fi
-  objfile="$TOOL_OBJROOT/$(tool_stem "$tool").list"
-  printf '%s\n' "${tool_objs[@]}" > "$objfile"
+  queue_sources "$tool" tool_sources tool_objs
+  objfile="$TOOL_OBJROOT/$stem.list"
+  printf '%s\n' "${tool_objs[@]}" > "$objfile" || exit 1
   if link_batch_enabled || [[ "$LINKER_REPORTS" == "1" ]]; then
-    full_objfile="$TOOL_OBJROOT/$(tool_stem "$tool").full.list"
+    full_objfile="$TOOL_OBJROOT/$stem.full.list"
     {
       printf '%s\n' "$CRT_OBJ"
       printf '%s\n' "${tool_objs[@]}"
       printf '%s\n' "${REUSE_OBJS[@]}"
-    } > "$full_objfile"
+    } > "$full_objfile" || exit 1
+  fi
+  PENDING_TOOLS+=("$tool")
+done
+
+compile_queued tools || exit 1
+for tool in "${PENDING_TOOLS[@]}"; do
+  if (( ${#COMPILE_ERRORS[@]} )); then
+    tool_stem "$tool" stem
+    while IFS= read -r obj; do
+      if [[ -n "${COMPILE_ERRORS[$obj]:-}" ]]; then
+        compile_fail=$((compile_fail+1))
+        printf 'compile\t%s\t%s\n' "$tool" "${COMPILE_ERRORS[$obj]}" >> "$FAILFILE"
+        continue 2
+      fi
+    done < "$TOOL_OBJROOT/$stem.list"
   fi
   TOOL_QUEUE+=("$tool")
 done
@@ -734,7 +732,7 @@ if link_batch_enabled && (( ${#TOOL_QUEUE[@]} > 0 )); then
   done
   queue_index=0
   for tool in "${TOOL_QUEUE[@]}"; do
-    stem=$(tool_stem "$tool")
+    tool_stem "$tool" stem
     shard=$((queue_index % link_batch_shards))
     printf '%s\t%s\t%s\n' "$tool" "$WORK/$tool" "$TOOL_OBJROOT/$stem.full.list" >> "$LINK_BATCH_ROOT/shard-$shard.tsv"
     queue_index=$((queue_index+1))
@@ -761,19 +759,21 @@ if link_batch_enabled && (( ${#TOOL_QUEUE[@]} > 0 )); then
     if [[ ! -s "$result" ]]; then
       while IFS=$'\t' read -r tool outbin full_objfile; do
         [[ -n "$tool" ]] || continue
-        printf 'link\t%s\t%s\n' "$tool" "missing link batch result" > "$LINK_RESULTROOT/$(tool_stem "$tool").tsv"
+        tool_stem "$tool" stem
+        printf 'link\t%s\t%s\n' "$tool" "missing link batch result" > "$LINK_RESULTROOT/$stem.tsv"
       done < "$LINK_BATCH_ROOT/shard-$shard.tsv"
       continue
     fi
     while IFS=$'\t' read -r kind result_tool result_value; do
       [[ -n "$kind" && -n "$result_tool" ]] || continue
-      printf '%s\t%s\t%s\n' "$kind" "$result_tool" "$result_value" > "$LINK_RESULTROOT/$(tool_stem "$result_tool").tsv"
+      tool_stem "$result_tool" stem
+      printf '%s\t%s\t%s\n' "$kind" "$result_tool" "$result_value" > "$LINK_RESULTROOT/$stem.tsv"
     done < "$result"
   done
 else
   active_links=0
   for tool in "${TOOL_QUEUE[@]}"; do
-    stem=$(tool_stem "$tool")
+    tool_stem "$tool" stem
     if ncc_lto_link_enabled; then
       link_one_tool_lto "$tool" "$TOOL_SRCROOT/$stem.list" "$LINK_RESULTROOT/$stem.tsv" &
     else
@@ -792,7 +792,7 @@ else
 fi
 
 for tool in "${TOOL_QUEUE[@]}"; do
-  stem=$(tool_stem "$tool")
+  tool_stem "$tool" stem
   result="$LINK_RESULTROOT/$stem.tsv"
   if [[ ! -s "$result" ]]; then
     link_fail=$((link_fail+1))
@@ -839,5 +839,9 @@ if [[ -x "$WORK/cat" ]]; then printf 'abc\n' | "$WORK/cat" > "$WORK/cat.out"; rc
 if [[ -s "$SMOKE" ]]; then echo "SMOKE:" | tee -a "$REPORT"; cat "$SMOKE" | tee -a "$REPORT"; fi
 
 if (( compile_fail != 0 || link_fail != 0 )); then
+  exit 1
+fi
+if (( success != $(wc -w <<<"$TOOLS") )); then
+  echo "Incomplete build: only $success tools were produced" >&2
   exit 1
 fi
