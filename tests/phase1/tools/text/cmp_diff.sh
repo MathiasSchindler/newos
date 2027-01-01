@@ -43,6 +43,14 @@ rc=0
 "$TEST_BIN_DIR/cmp" -s "$WORK_DIR/missing" "$WORK_DIR/left.txt" 2>/dev/null || rc=$?
 assert_text_equals "$rc" 2 "cmp must distinguish unreadable files from differing contents"
 
+awk 'BEGIN { for (i = 0; i < 4096; i++) print "1234567" }' > "$WORK_DIR/block"
+{ cat "$WORK_DIR/block"; printf 'ab\nc'; } > "$WORK_DIR/block-a"
+{ cat "$WORK_DIR/block"; printf 'ab\nd'; } > "$WORK_DIR/block-b"
+rc=0
+"$TEST_BIN_DIR/cmp" "$WORK_DIR/block-a" "$WORK_DIR/block-b" > "$WORK_DIR/block.out" || rc=$?
+assert_text_equals "$rc" 1 "cmp missed a difference after an equal block"
+assert_line_equals "$WORK_DIR/block.out" 'cmp: files differ at byte 32772, line 4098' "cmp lost byte or line position"
+
 if "${TEST_BIN_DIR}/diff" -c "$WORK_DIR/left.txt" "$WORK_DIR/other.txt" > "$WORK_DIR/diff_c.out"; then
     fail "diff -c should have reported a change"
 fi

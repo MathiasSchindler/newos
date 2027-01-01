@@ -104,7 +104,6 @@ int sh_call(ShNode *body, const ShCommand *cmd);
 int sh_run_list(ShNode *node);
 int sh_expand(ShCommand *cmd, const char *text, int mode);
 int sh_match(const char *pattern, const char *text);
-int sh_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count);
 int sh_capture(const char *text, ToolByteBuffer *buf);
 int sh_builtin(ShCommand *cmd, ToolBuiltin id, int output_fd);
 ToolBuiltin sh_resolve_builtin(const ShCommand *cmd);

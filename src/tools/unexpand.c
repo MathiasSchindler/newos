@@ -3,7 +3,6 @@
 #include "tool_util.h"
 
 #define UNEXPAND_MAX_TABSTOPS 32
-#define UNEXPAND_OUTPUT_BUFFER_SIZE 256U
 
 typedef struct {
     unsigned long long stops[UNEXPAND_MAX_TABSTOPS];
@@ -18,37 +17,23 @@ static void print_usage(const char *program_name) {
 
 #define parse_tabstop_list(text, options) tool_parse_tabstop_list((text), (options)->stops, UNEXPAND_MAX_TABSTOPS, &(options)->stop_count)
 
-static int append_blank_char(char *buffer, size_t *used, char ch) {
-    if (*used == UNEXPAND_OUTPUT_BUFFER_SIZE) {
-        if (rt_write_all(1, buffer, *used) != 0) {
-            return -1;
-        }
-        *used = 0U;
-    }
-    buffer[*used] = ch;
-    *used += 1U;
-    return 0;
-}
-
-static int write_blank_run(unsigned long long start_column,
+static int write_blank_run(ToolOutputBuffer *out,
+                           unsigned long long column,
                            unsigned long long count,
                            const UnexpandOptions *options) {
-    char output[UNEXPAND_OUTPUT_BUFFER_SIZE];
-    size_t used = 0U;
-    unsigned long long column = start_column;
-
+    if (count == 1ULL) return tool_output_buffer_write_char(out, ' ');
     while (count > 0ULL) {
         unsigned long long stop = tool_next_tabstop(options->stops, options->stop_count, column);
         unsigned long long to_next_stop = stop > column ? stop - column : 1ULL;
 
         if (to_next_stop <= count && to_next_stop > 1ULL) {
-            if (append_blank_char(output, &used, '\t') != 0) {
+            if (tool_output_buffer_write_char(out, '\t') != 0) {
                 return -1;
             }
             column += to_next_stop;
             count -= to_next_stop;
         } else {
-            if (append_blank_char(output, &used, ' ') != 0) {
+            if (tool_output_buffer_write_char(out, ' ') != 0) {
                 return -1;
             }
             column += 1ULL;
@@ -56,10 +41,11 @@ static int write_blank_run(unsigned long long start_column,
         }
     }
 
-    return used == 0U ? 0 : rt_write_all(1, output, used);
+    return 0;
 }
 
 static int unexpand_stream(int fd, const UnexpandOptions *options) {
+    static ToolOutputBuffer out;
     char buffer[4096 + 8];
     size_t carry = 0U;
     unsigned long long column = 0ULL;
@@ -67,121 +53,69 @@ static int unexpand_stream(int fd, const UnexpandOptions *options) {
     int leading = 1;
     long bytes_read;
 
-    while ((bytes_read = platform_read(fd, buffer + carry, sizeof(buffer) - carry)) > 0) {
+    tool_output_buffer_init(&out, 1);
+    do {
+        bytes_read = platform_read(fd, buffer + carry, sizeof(buffer) - carry);
+        if (bytes_read < 0) return -1;
         size_t total = carry + (size_t)bytes_read;
         size_t index = 0U;
 
         carry = 0U;
         while (index < total) {
             RtTextSegment segment;
-            size_t before = index;
+            size_t start = index;
 
-            if (rt_text_next_segment(buffer, total, index, &segment) != 0) {
-                break;
-            }
-            if ((segment.flags & RT_TEXT_SEGMENT_INCOMPLETE) != 0U) {
-                carry = total - index;
-                memmove(buffer, buffer + index, carry);
-                break;
-            }
-
-            if (segment.codepoint == ' ' && (options->convert_all || leading)) {
-                pending_spaces += 1ULL;
-                index = segment.end;
+            if (buffer[index] == ' ' && (options->convert_all || leading)) {
+                while (index < total && buffer[index] == ' ') ++index;
+                pending_spaces += index - start;
                 continue;
             }
 
             if (pending_spaces > 0ULL) {
-                if (write_blank_run(column, pending_spaces, options) != 0) {
+                if (write_blank_run(&out, column, pending_spaces, options) != 0) {
                     return -1;
                 }
                 column += pending_spaces;
                 pending_spaces = 0ULL;
             }
 
+            unsigned char first = options->convert_all ? '!' : ' ';
+            while (index < total && (unsigned char)buffer[index] >= first &&
+                   (unsigned char)buffer[index] <= '~') ++index;
+            if (index != start) {
+                if (tool_output_buffer_write(&out, buffer + start, index - start)) return -1;
+                column += index - start;
+                leading = 0;
+                continue;
+            }
+            if (rt_text_next_segment(buffer, total, index, &segment) != 0) return -1;
+            if (bytes_read && (segment.flags & RT_TEXT_SEGMENT_INCOMPLETE) != 0U) {
+                carry = total - index;
+                memmove(buffer, buffer + index, carry);
+                break;
+            }
+            if (tool_output_buffer_write(&out, buffer + index, segment.end - index)) return -1;
             if (segment.codepoint == '\n' || segment.codepoint == '\r' || (options->zero_terminated && segment.codepoint == 0U)) {
-                if (rt_write_all(1, buffer + segment.start, segment.end - segment.start) != 0) {
-                    return -1;
-                }
                 column = 0ULL;
                 leading = 1;
             } else if (segment.codepoint == '\t') {
-                if (rt_write_all(1, buffer + segment.start, segment.end - segment.start) != 0) {
-                    return -1;
-                }
-                {
-                    unsigned long long stop = tool_next_tabstop(options->stops, options->stop_count, column);
-                    column = stop > column ? stop : column + 1ULL;
-                }
+                unsigned long long stop = tool_next_tabstop(options->stops, options->stop_count, column);
+                column = stop > column ? stop : column + 1ULL;
                 if (!options->convert_all) {
                     leading = 1;
                 }
             } else {
-                if (rt_write_all(1, buffer + segment.start, segment.end - segment.start) != 0) {
-                    return -1;
-                }
                 column = rt_text_apply_segment_width_tabstop(column, &segment, 8U);
-                if ((segment.flags & RT_TEXT_SEGMENT_ANSI) == 0U && !rt_text_segment_is_space(buffer, total, &segment)) {
+                if (leading && !(segment.flags & RT_TEXT_SEGMENT_ANSI) && !rt_text_segment_is_space(buffer, total, &segment)) {
                     leading = 0;
                 }
             }
             index = segment.end;
-            if (index <= before) {
-                index = before + 1U;
-            }
         }
-    }
+    } while (bytes_read);
 
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    if (pending_spaces > 0ULL) {
-        if (write_blank_run(column, pending_spaces, options) != 0) {
-            return -1;
-        }
-    }
-
-    while (carry > 0U) {
-        RtTextSegment segment;
-        if (rt_text_next_segment(buffer, carry, 0U, &segment) != 0) {
-            break;
-        }
-        segment.flags &= ~RT_TEXT_SEGMENT_INCOMPLETE;
-        if (segment.codepoint == ' ' && (options->convert_all || leading)) {
-            pending_spaces += 1ULL;
-        } else {
-            if (pending_spaces > 0ULL) {
-                if (write_blank_run(column, pending_spaces, options) != 0) {
-                    return -1;
-                }
-                column += pending_spaces;
-                pending_spaces = 0ULL;
-            }
-            if (rt_write_all(1, buffer + segment.start, segment.end - segment.start) != 0) {
-                return -1;
-            }
-            column = rt_text_apply_segment_width_tabstop(column, &segment, 8U);
-            if ((segment.flags & RT_TEXT_SEGMENT_ANSI) == 0U && !rt_text_segment_is_space(buffer, carry, &segment)) {
-                leading = 0;
-            }
-        }
-        if (segment.end == 0U) {
-            segment.end = 1U;
-        }
-        if (segment.end < carry) {
-            memmove(buffer, buffer + segment.end, carry - segment.end);
-        }
-        carry -= segment.end;
-    }
-
-    if (pending_spaces > 0ULL) {
-        if (write_blank_run(column, pending_spaces, options) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
+    if (pending_spaces && write_blank_run(&out, column, pending_spaces, options)) return -1;
+    return tool_output_buffer_flush(&out);
 }
 
 int main(int argc, char **argv) {
@@ -222,7 +156,9 @@ int main(int argc, char **argv) {
     }
 
     if (argi == argc) {
-        return unexpand_stream(0, &options) == 0 ? 0 : 1;
+        if (!unexpand_stream(0, &options)) return 0;
+        rt_write_line(2, "unexpand: I/O error on stdin");
+        return 1;
     }
 
     for (; argi < argc; ++argi) {
@@ -236,7 +172,7 @@ int main(int argc, char **argv) {
         }
 
         if (unexpand_stream(fd, &options) != 0) {
-            tool_write_error("unexpand", "read error on ", argv[argi]);
+            tool_write_error("unexpand", "I/O error on ", argv[argi]);
             exit_code = 1;
         }
 

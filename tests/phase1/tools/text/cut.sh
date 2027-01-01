@@ -67,3 +67,16 @@ printf 'ÄÖ\n' > "$WORK_DIR/byte_mode.txt"
 "${TEST_BIN_DIR}/cut" -b 1 "$WORK_DIR/byte_mode.txt" > "$WORK_DIR/byte_mode.out"
 printf '\303\n' > "$WORK_DIR/byte_mode.expected"
 assert_files_equal "$WORK_DIR/byte_mode.expected" "$WORK_DIR/byte_mode.out" "cut -b should operate on bytes, not UTF-8 characters"
+
+printf '%08191déZ\n' 0 > "$WORK_DIR/boundary"
+"$TEST_BIN_DIR/cut" -c 8192 < "$WORK_DIR/boundary" > "$WORK_DIR/boundary.out"
+assert_line_equals "$WORK_DIR/boundary.out" 'é' "cut separated a combining mark from the preceding chunk"
+printf '%08191d👍🏽x\n' 0 | "$TEST_BIN_DIR/cut" -c 8192 > "$WORK_DIR/boundary.out"
+assert_line_equals "$WORK_DIR/boundary.out" '👍🏽' "cut split a multibyte grapheme across reads"
+printf '\342\200\215aX\nZ\342\200\215aX\n' | "$TEST_BIN_DIR/cut" -c 1 > "$WORK_DIR/joiner.out"
+printf '\342\200\215\nZ\342\200\215a\n' > "$WORK_DIR/joiner.expected"
+assert_files_equal "$WORK_DIR/joiner.expected" "$WORK_DIR/joiner.out" "cut confused leading and embedded joiners"
+for mode in -b -c; do
+    printf 'abcdefghijk\n' | "$TEST_BIN_DIR/cut" "$mode" 9-,4-6,2-4,5 --complement > "$WORK_DIR/gaps"
+    assert_line_equals "$WORK_DIR/gaps" 'agh' "cut $mode mishandled unsorted overlapping ranges"
+done

@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/string_scan.h"
 
 #define RG_ENTRY_CAPACITY 1024
 #define RG_LINE_CAPACITY 8192
@@ -49,6 +50,7 @@ typedef struct {
     unsigned long long max_count;
     int max_depth;
     int color_mode;
+    ToolRegexPattern literal;
     const char *patterns[RG_MAX_PATTERNS];
     int pattern_count;
     const char *globs[RG_MAX_GLOBS];
@@ -425,6 +427,9 @@ static int find_next_match(const RgOptions *options,
     int found_any = 0;
     int i;
 
+    if (options->literal.pattern) {
+        return tool_regex_search_prepared(&options->literal, text, search_start, start_out, end_out);
+    }
     for (i = 0; i < options->pattern_count; ++i) {
         size_t start = 0U;
         size_t end = 0U;
@@ -750,23 +755,28 @@ static int rg_stream_file(int fd,
     }
 
     while (!stop && (bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
-        long i;
-        for (i = 0; i < bytes_read && !stop; ++i) {
-            char ch = chunk[i];
-            if (ch == '\0') {
-                if (matched_out != 0) {
-                    *matched_out = 0;
-                }
+        size_t i = 0;
+        while (i < (size_t)bytes_read && !stop) {
+            char *record = chunk + i;
+            size_t n = platform_string_span(record, (size_t)bytes_read - i, '\n');
+            i += n;
+            if (i < (size_t)bytes_read && !chunk[i]) {
+                if (matched_out) *matched_out = 0;
                 return 0;
             }
-            if (ch == '\n') {
+            /* Search whole lines in place. Retain split lines across reads. */
+            if (line_len || i == (size_t)bytes_read || n >= sizeof(line)) {
+                if (n >= sizeof(line) - line_len) n = sizeof(line) - line_len - 1;
+                memcpy(line + line_len, record, n);
+                line_len += n;
+                if (i == (size_t)bytes_read) break;
                 line[line_len] = '\0';
-                if (process_rg_line(options, path, show_path, line_no, line, &match_count, &matched, &heading_printed, &stop) != 0) return -1;
-                line_len = 0U;
-                line_no += 1ULL;
-            } else if (line_len + 1U < sizeof(line)) {
-                line[line_len++] = ch;
+                record = line;
             }
+            chunk[i++] = '\0';
+            if (process_rg_line(options, path, show_path, line_no, record, &match_count, &matched, &heading_printed, &stop) != 0) return -1;
+            line_len = 0;
+            ++line_no;
         }
     }
 
@@ -1347,6 +1357,15 @@ int main(int argc, char **argv) {
         }
         path_start = s.argi;
         apply_smart_case(&options);
+        if (options.fixed_strings && options.pattern_count == 1 && !options.ignore_case && !options.whole_word) {
+            const char *pattern = options.patterns[0];
+            size_t length = rt_strlen(pattern);
+            if (length < RG_LINE_CAPACITY && !rt_utf8_validate(pattern, length) &&
+                tool_regex_prepare_literal(&options.literal, pattern, length, 0)) {
+                tool_write_error("rg", "invalid literal pattern", 0);
+                return 2;
+            }
+        }
     }
 
     path_count = argc - path_start;

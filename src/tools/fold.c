@@ -22,16 +22,8 @@ static void print_usage(const char *program_name) {
 }
 
 
-static int flush_prefix(const char *buffer, size_t count) {
-    if (count == 0U) {
-        return 0;
-    }
-
-    if (rt_write_all(1, buffer, count) != 0 || rt_write_char(1, '\n') != 0) {
-        return -1;
-    }
-
-    return 0;
+static int flush_prefix(ToolOutputBuffer *out, const char *buffer, size_t count) {
+    return tool_output_buffer_write(out, buffer, count) || tool_output_buffer_write_char(out, '\n');
 }
 
 static int next_fold_segment(const char *buffer, size_t count, size_t index, const FoldOptions *options, RtTextSegment *segment) {
@@ -150,11 +142,18 @@ static int line_starts_with_space(const char *buffer, size_t count, const FoldOp
 }
 
 static int fold_stream(int fd, const FoldOptions *options) {
+    static ToolOutputBuffer out;
     char chunk[4096];
-    char line[FOLD_LINE_CAPACITY];
+    char local[FOLD_LINE_CAPACITY];
+    char *line = local;
+    ToolByteBuffer spill = {0};
+    size_t capacity = sizeof(local);
     size_t line_len = 0;
+    unsigned long long units = 0;
+    int simple = !options->break_spaces;
     long bytes_read;
 
+    tool_output_buffer_init(&out, 1);
     while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
         long i;
 
@@ -162,36 +161,56 @@ static int fold_stream(int fd, const FoldOptions *options) {
             char ch = chunk[i];
 
             if (ch == '\n') {
-                if (line_len > 0U && rt_write_all(1, line, line_len) != 0) {
-                    return -1;
-                }
-                if (rt_write_char(1, '\n') != 0) {
-                    return -1;
-                }
+                if (flush_prefix(&out, line, line_len)) goto failed;
                 line_len = 0;
+                units = 0;
+                simple = !options->break_spaces;
                 continue;
             }
 
-            if (line_len + 1U < sizeof(line)) {
-                line[line_len++] = ch;
+            if (line_len == capacity) {
+                if (tool_byte_buffer_reserve(&spill, line_len + 1)) {
+                    tool_write_error("fold", "out of memory", 0);
+                    goto failed;
+                }
+                if (capacity == sizeof(local)) memcpy(spill.data, local, line_len);
+                line = (char *)spill.data;
+                capacity = spill.capacity;
             }
 
-                        while (line_len > 0U &&
-                                     !line_has_incomplete_tail(line, line_len, options) &&
-                                     measure_units(line, line_len, options) > options->width) {
+            /* Only complex lines need the segment-aware split search. */
+            if (simple && (options->count_mode == FOLD_COUNT_BYTES ||
+                           (ch >= ' ' && ch <= '~') || ch == '\t')) {
+                int tab = ch == '\t' && options->count_mode == FOLD_COUNT_COLUMNS;
+                unsigned long long next = units + (tab ? 8U - units % 8U : 1U);
+                if (line_len && next > options->width) {
+                    if (flush_prefix(&out, line, line_len)) goto failed;
+                    line_len = 0;
+                    next = tab ? 8U : 1U;
+                }
+                line[line_len++] = ch;
+                units = next;
+                if (units > options->width) {
+                    if (flush_prefix(&out, line, line_len)) goto failed;
+                    line_len = 0;
+                    units = 0;
+                }
+                continue;
+            }
+            simple = 0;
+            line[line_len++] = ch;
+
+            while (line_len > 0U && !line_has_incomplete_tail(line, line_len, options) &&
+                   measure_units(line, line_len, options) > options->width) {
                 size_t split = find_split_point(line, line_len, options);
 
-                if (flush_prefix(line, split) != 0) {
-                    return -1;
+                if (!split || flush_prefix(&out, line, split)) {
+                    goto failed;
                 }
 
                 if (split < line_len) {
                     size_t keep_len = line_len - split;
-                    size_t j;
-
-                    for (j = 0; j < keep_len; ++j) {
-                        line[j] = line[split + j];
-                    }
+                    memmove(line, line + split, keep_len);
                     line_len = keep_len;
                 } else {
                     line_len = 0;
@@ -199,31 +218,23 @@ static int fold_stream(int fd, const FoldOptions *options) {
 
                 while (options->break_spaces && line_len > 0U) {
                     size_t space_len = 0U;
-                    size_t j;
 
                     if (!line_starts_with_space(line, line_len, options, &space_len)) {
                         break;
                     }
-                    for (j = space_len; j < line_len; ++j) {
-                        line[j - space_len] = line[j];
-                    }
+                    memmove(line, line + space_len, line_len - space_len);
                     line_len -= space_len;
                 }
             }
         }
     }
 
-    if (bytes_read < 0) {
-        return -1;
-    }
-
-    if (line_len > 0U) {
-        if (rt_write_all(1, line, line_len) != 0) {
-            return -1;
-        }
-    }
-
-    return 0;
+    if (bytes_read < 0 || tool_output_buffer_write(&out, line, line_len)) goto failed;
+    tool_byte_buffer_free(&spill);
+    return tool_output_buffer_flush(&out);
+failed:
+    tool_byte_buffer_free(&spill);
+    return -1;
 }
 
 int main(int argc, char **argv) {
@@ -276,7 +287,9 @@ int main(int argc, char **argv) {
     }
 
     if (argi == argc) {
-        return fold_stream(0, &options) == 0 ? 0 : 1;
+        if (!fold_stream(0, &options)) return 0;
+        rt_write_line(2, "fold: I/O error on stdin");
+        return 1;
     }
 
     for (; argi < argc; ++argi) {
@@ -290,7 +303,7 @@ int main(int argc, char **argv) {
         }
 
         if (fold_stream(fd, &options) != 0) {
-            tool_write_error("fold", "read error on ", argv[argi]);
+            tool_write_error("fold", "I/O error on ", argv[argi]);
             exit_code = 1;
         }
 

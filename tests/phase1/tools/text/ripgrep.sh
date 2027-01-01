@@ -56,6 +56,10 @@ assert_files_equal "$WORK_DIR/no_line_number.expected" "$WORK_DIR/no_line_number
 "${TEST_BIN_DIR}/ripgrep" -F 'platform_value' "$WORK_DIR/tree/src/main.c" > "$WORK_DIR/fixed.out"
 assert_file_contains "$WORK_DIR/fixed.out" '^2:    return platform_value;$' "ripgrep -F did not find the literal match"
 
+printf '%08190d\n%08189d\na.b\naxb\na.b' 0 0 > "$WORK_DIR/split"
+"$TEST_BIN_DIR/rg" -F -c 'a.b' < "$WORK_DIR/split" > "$WORK_DIR/split.out"
+assert_line_equals "$WORK_DIR/split.out" 2 "rg lost a split or unterminated fixed match"
+
 printf 'one\ntwo platform\n' | "${TEST_BIN_DIR}/rg" --no-line-number platform > "$WORK_DIR/stdin.out"
 printf 'two platform\n' > "$WORK_DIR/stdin.expected"
 assert_files_equal "$WORK_DIR/stdin.expected" "$WORK_DIR/stdin.out" "rg should search piped stdin when no path is supplied"

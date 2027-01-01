@@ -27,28 +27,13 @@ int sh_match(const char *pattern, const char *text) {
     return !*pattern;
 }
 
-int sh_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count) {
-    size_t capacity = 128U;
-    int directory;
-    for (;;) {
-        *entries = rt_malloc_array(capacity, sizeof(**entries));
-        if (!*entries) return -1;
-        int rc = platform_collect_light_entries(dir, hidden, *entries, capacity, count, &directory);
-        if (!rc && directory) return 0;
-        rt_free(*entries);
-        if (rc != PLATFORM_ENTRIES_FULL) return 1;
-        if (capacity > (size_t)-1 / 2U) return -1;
-        capacity *= 2U;
-    }
-}
-
 static int glob_arg(ShCommand *cmd, const char *arg) {
     const char *base = tool_base_name(arg);
     size_t prefix = (size_t)(base - arg), count;
     char *dir = prefix ? sh_copy(arg, prefix) : 0;
     if (prefix && !dir) return -1;
     PlatformLightDirEntry *entries;
-    int start = cmd->argc, result = sh_directory(dir ? dir : ".", *base == '.', &entries, &count);
+    int start = cmd->argc, result = tool_read_directory(dir ? dir : ".", *base == '.', &entries, &count);
     if (!result) {
         for (size_t i = 0; i < count; ++i) {
             const char *name = entries[i].name;

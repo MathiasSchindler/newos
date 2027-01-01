@@ -2,7 +2,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define FIND_MAX_ENTRIES 1024
 #define FIND_PATH_CAPACITY 1024
 #define FIND_MAX_START_PATHS 64
 #define FIND_MAX_EXEC_ARGS 64
@@ -59,6 +58,8 @@ typedef struct {
 typedef struct {
     const FindOptions *options;
     long long now;
+    ToolOutputBuffer *output;
+    int write_failed;
 } FindWalkContext;
 
 typedef struct {
@@ -283,22 +284,21 @@ static int wildcard_match_casefold(const char *pattern, const char *text) {
 
 static int matches_empty_filter(const char *path, const PlatformDirEntry *entry) {
     if (entry->is_dir) {
-        PlatformDirEntry entries[FIND_MAX_ENTRIES];
+        PlatformLightDirEntry entries[2];
         size_t count = 0U;
         int is_directory = 0;
         size_t i;
 
-        if (platform_collect_entries(path, 1, entries, FIND_MAX_ENTRIES, &count, &is_directory) != 0 || !is_directory) {
+        /* More than "." and ".." is enough to disprove emptiness. */
+        if (platform_collect_light_entries(path, 1, entries, 2, &count, &is_directory) != 0 || !is_directory) {
             return 0;
         }
 
         for (i = 0U; i < count; ++i) {
             if (rt_strcmp(entries[i].name, ".") != 0 && rt_strcmp(entries[i].name, "..") != 0) {
-                platform_free_entries(entries, count);
                 return 0;
             }
         }
-        platform_free_entries(entries, count);
         return 1;
     }
 
@@ -755,7 +755,10 @@ static int find_walk_callback(const char *path, const PlatformDirEntry *entry, i
 
     if (evaluate_node(options->root_node, path, entry, options, context->now, &state) &&
         !options->has_output_action && state.allow_action) {
-        if (tool_write_record_text(1, path, 0) != 0) {
+        if (context->output ? (tool_output_buffer_write_cstr(context->output, path) ||
+                               tool_output_buffer_write_char(context->output, '\n'))
+                            : tool_write_record_text(1, path, 0)) {
+            context->write_failed = 1;
             return -1;
         }
     }
@@ -771,7 +774,8 @@ int main(int argc, char **argv) {
     int start_count = 0;
     FindOptions options;
     FindParser parser;
-    FindWalkContext walk_context;
+    FindWalkContext walk_context = {0};
+    static ToolOutputBuffer output;
     ToolWalkOptions walk_options;
     long long now;
     int i;
@@ -815,10 +819,19 @@ int main(int argc, char **argv) {
     now = platform_get_epoch_time();
     walk_context.options = &options;
     walk_context.now = now;
+    if (!options.has_output_action && !platform_isatty(1)) {
+        walk_context.output = &output;
+        tool_output_buffer_init(&output, 1);
+    }
     walk_options.min_depth = 0;
     walk_options.max_depth = options.has_maxdepth ? options.maxdepth : -1;
     for (i = 0; i < start_count; ++i) {
-        if (tool_walk_path(start_paths[i], &walk_options, find_walk_callback, &walk_context) != 0) {
+        int rc = tool_walk_path(start_paths[i], &walk_options, find_walk_callback, &walk_context);
+        if (walk_context.write_failed || (walk_context.output && tool_output_buffer_flush(&output))) {
+            tool_write_error("find", "write error", 0);
+            return 1;
+        }
+        if (rc != 0) {
             rt_write_cstr(2, "find: cannot access ");
             rt_write_line(2, start_paths[i]);
             return 1;

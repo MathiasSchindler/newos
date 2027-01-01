@@ -49,3 +49,16 @@ printf '界  z\n' > "$WORK_DIR/unexpand_wide.txt"
 "${TEST_BIN_DIR}/unexpand" -a -t 4 "$WORK_DIR/unexpand_wide.txt" > "$WORK_DIR/unexpand_wide.out"
 printf '界\tz\n' > "$WORK_DIR/unexpand_wide.expected"
 assert_files_equal "$WORK_DIR/unexpand_wide.expected" "$WORK_DIR/unexpand_wide.out" "unexpand did not use wide Unicode display columns before spaces"
+
+printf '%020519d界\tz\033[31' 0 > "$WORK_DIR/split"
+printf '%020519d界   z\033[31' 0 > "$WORK_DIR/expanded"
+"$TEST_BIN_DIR/expand" -t 4 < "$WORK_DIR/split" > "$WORK_DIR/split.out"
+assert_files_equal "$WORK_DIR/expanded" "$WORK_DIR/split.out" "expand lost a split wide character or incomplete escape"
+"$TEST_BIN_DIR/unexpand" -a -t 4 < "$WORK_DIR/expanded" > "$WORK_DIR/split.out"
+assert_files_equal "$WORK_DIR/split" "$WORK_DIR/split.out" "unexpand lost a split wide character or incomplete escape"
+for tool in expand unexpand; do
+    if "$TEST_BIN_DIR/$tool" < "$WORK_DIR/wide_tabs.txt" 1<&0 2> "$WORK_DIR/write.err"; then
+        fail "$tool ignored a final flush failure"
+    fi
+    assert_file_contains "$WORK_DIR/write.err" 'I/O error' "$tool did not diagnose write failure"
+done

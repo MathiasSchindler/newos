@@ -2,7 +2,6 @@
 #include "runtime.h"
 #include "tool_util.h"
 
-#define DU_ENTRY_CAPACITY 1024
 #define DU_PATH_CAPACITY 1024
 
 typedef struct {
@@ -83,12 +82,11 @@ static int within_depth(const DuOptions *options, unsigned long long depth) {
 }
 
 static unsigned long long du_path(const char *path, const DuOptions *options, unsigned long long depth, int *ok_out) {
-    PlatformDirEntry entries[DU_ENTRY_CAPACITY];
+    PlatformLightDirEntry *entries;
     PlatformDirEntry current;
     char lookup_path[DU_PATH_CAPACITY];
     const char *scan_path = path;
     size_t count = 0;
-    int is_directory = 0;
     unsigned long long total = 0ULL;
     size_t i;
 
@@ -110,7 +108,7 @@ static unsigned long long du_path(const char *path, const DuOptions *options, un
         return current.size;
     }
 
-    if (platform_collect_entries(scan_path, 1, entries, DU_ENTRY_CAPACITY, &count, &is_directory) != 0 || !is_directory) {
+    if (tool_read_directory(scan_path, 1, &entries, &count)) {
         return 0ULL;
     }
 
@@ -125,13 +123,13 @@ static unsigned long long du_path(const char *path, const DuOptions *options, un
         }
 
         if (tool_join_path(scan_path, entries[i].name, child_path, sizeof(child_path)) != 0) {
-            platform_free_entries(entries, count);
+            rt_free(entries);
             return 0ULL;
         }
 
         total += du_path(child_path, options, depth + 1ULL, &child_ok);
         if (!child_ok) {
-            platform_free_entries(entries, count);
+            rt_free(entries);
             return 0ULL;
         }
     }
@@ -140,7 +138,7 @@ static unsigned long long du_path(const char *path, const DuOptions *options, un
         print_total(total, path, options);
     }
 
-    platform_free_entries(entries, count);
+    rt_free(entries);
     *ok_out = 1;
     return total;
 }

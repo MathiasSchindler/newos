@@ -404,6 +404,8 @@ int tool_path_is_unsafe_relative(const char *path);
 int tool_copy_file(const char *source_path, const char *dest_path);
 int tool_copy_path(const char *source_path, const char *dest_path, int recursive, int preserve_mode, int preserve_symlinks);
 int tool_remove_path(const char *path, int recursive);
+/* Free successful results with rt_free. Returns 1 on directory errors, -1 on allocation failure. */
+int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count);
 
 typedef struct {
     int min_depth;

@@ -136,9 +136,13 @@ static void format_entry_time(long long epoch_seconds, const LsOptions *options,
 static void write_name_text(const char *text, int replace_nonprintable) {
     size_t i = 0;
 
+    if (!replace_nonprintable) {
+        rt_write_cstr(1, text);
+        return;
+    }
     while (text[i] != '\0') {
         unsigned char ch = (unsigned char)text[i];
-        if (replace_nonprintable && (ch < 32U || ch == 127U)) {
+        if (ch < 32U || ch == 127U) {
             rt_write_char(1, '?');
         } else {
             rt_write_char(1, (char)ch);
@@ -419,6 +423,41 @@ static int print_single_path(const char *path, const LsOptions *options) {
     return 0;
 }
 
+static int compare_names(const void *a, const void *b) {
+    const PlatformLightDirEntry *left = a, *right = b;
+    return rt_strcmp(left->name, right->name);
+}
+
+static int list_names(const char *path, const LsOptions *options, int print_header) {
+    static ToolOutputBuffer out;
+    PlatformDirEntry current;
+    PlatformLightDirEntry *entries = 0;
+    size_t count = 0;
+    if (platform_get_path_info(path, &current) ||
+        (current.is_dir && tool_read_directory(path, options->show_all || options->almost_all, &entries, &count))) {
+        tool_write_error("ls", "cannot access ", path);
+        return 1;
+    }
+    tool_output_buffer_init(&out, 1);
+    if (!current.is_dir) {
+        if (tool_output_buffer_write_cstr(&out, current.name) || tool_output_buffer_write_char(&out, '\n')) goto failed;
+    } else if (print_header && (tool_output_buffer_write_cstr(&out, path) ||
+                                tool_output_buffer_write(&out, ":\n", 2))) goto failed;
+    if (count > 1) rt_sort(entries, count, sizeof(*entries), compare_names);
+    for (size_t i = 0; i < count; ++i) {
+        const char *name = entries[options->reverse_order ? count - 1 - i : i].name;
+        if (options->almost_all && !options->show_all && is_dot_or_dotdot(name)) continue;
+        if (tool_output_buffer_write_cstr(&out, name) || tool_output_buffer_write_char(&out, '\n')) goto failed;
+    }
+    if (tool_output_buffer_flush(&out)) goto failed;
+    rt_free(entries);
+    return 0;
+failed:
+    rt_free(entries);
+    tool_write_error("ls", "write error", 0);
+    return 1;
+}
+
 static int list_path(const char *path, const LsOptions *options, int print_header) {
     PlatformDirEntry entries[LS_ENTRY_CAPACITY];
     size_t count = 0;
@@ -427,6 +466,12 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
 
     if (options->directory_as_file) {
         return print_single_path(path, options);
+    }
+
+    if (!options->long_format && !options->show_inode && !options->show_blocks &&
+        !options->recursive && !options->classify && !options->mark_directories &&
+        !options->quote_nonprintable && options->sort_mode == LS_SORT_NAME && !ls_use_color(options)) {
+        return list_names(path, options, print_header);
     }
 
     if (platform_collect_entries(path, options->show_all || options->almost_all, entries, LS_ENTRY_CAPACITY, &count, &is_directory) != 0) {

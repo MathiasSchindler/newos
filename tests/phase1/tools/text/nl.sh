@@ -17,3 +17,7 @@ assert_file_contains "$WORK_DIR/out.txt" '^[[:space:]]*3[[:space:]]third$' "nl d
 "${TEST_BIN_DIR}/nl" -ba -v 10 -i 5 -w 2 -s ': ' "$WORK_DIR/input.txt" > "$WORK_DIR/options.out"
 assert_file_contains "$WORK_DIR/options.out" '^10: first$' "nl did not honor the starting number and separator"
 assert_file_contains "$WORK_DIR/options.out" '^15: $' "nl did not increment over a blank line"
+
+printf 'last\n\\:' | "$TEST_BIN_DIR/nl" -n ln -w 3 > "$WORK_DIR/marker.out"
+printf '1  \tlast\n' > "$WORK_DIR/marker.expected"
+assert_files_equal "$WORK_DIR/marker.expected" "$WORK_DIR/marker.out" "nl lost output before a final section marker"

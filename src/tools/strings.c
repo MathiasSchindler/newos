@@ -108,7 +108,7 @@ static int decode_string_unit(const unsigned char *unit, StringsEncoding encodin
     return 1;
 }
 
-static int flush_sequence(char *buffer,
+static int flush_sequence(ToolOutputBuffer *out, const char *buffer,
                           size_t *length,
                           unsigned long long start_offset,
                           const StringsOptions *options,
@@ -116,19 +116,18 @@ static int flush_sequence(char *buffer,
     if (*length >= options->min_length) {
         char offset_buffer[64];
 
-        buffer[*length] = '\0';
         if (options->print_file_name && file_name != 0) {
-            if (rt_write_cstr(1, file_name) != 0 || rt_write_cstr(1, ": ") != 0) {
+            if (tool_output_buffer_write_cstr(out, file_name) || tool_output_buffer_write(out, ": ", 2)) {
                 return -1;
             }
         }
         if (options->show_offset) {
             tool_format_unsigned_base(start_offset, options->offset_base, 0, offset_buffer, sizeof(offset_buffer));
-            if (rt_write_cstr(1, offset_buffer) != 0 || rt_write_char(1, ' ') != 0) {
+            if (tool_output_buffer_write_cstr(out, offset_buffer) || tool_output_buffer_write_char(out, ' ')) {
                 return -1;
             }
         }
-        if (rt_write_line(1, buffer) != 0) {
+        if (tool_output_buffer_write(out, buffer, *length) || tool_output_buffer_write_char(out, '\n')) {
             return -1;
         }
     }
@@ -137,7 +136,7 @@ static int flush_sequence(char *buffer,
 }
 
 static int strings_range(int fd, const StringsOptions *options, const char *file_name, unsigned long long offset, unsigned long long limit, int bounded) {
-    unsigned char chunk[4096];
+    static ToolOutputBuffer out;
     unsigned char buffered[4096 + 4];
     char current[STRINGS_BUFFER_CAPACITY];
     size_t current_len = 0U;
@@ -151,15 +150,16 @@ static int strings_range(int fd, const StringsOptions *options, const char *file
         return -1;
     }
 
+    tool_output_buffer_init(&out, 1);
     while (!bounded || limit > 0ULL) {
-        size_t request = sizeof(chunk);
+        size_t request = sizeof(buffered) - pending;
         if (bounded && limit < (unsigned long long)request) {
             request = (size_t)limit;
         }
         if (request == 0U) {
             break;
         }
-        bytes_read = platform_read(fd, chunk, request);
+        bytes_read = platform_read(fd, buffered + pending, request);
         if (bytes_read <= 0) {
             break;
         }
@@ -170,11 +170,20 @@ static int strings_range(int fd, const StringsOptions *options, const char *file
         size_t total = pending + (size_t)bytes_read;
         size_t i = 0U;
 
-        memcpy(buffered + pending, chunk, (size_t)bytes_read);
-
         while (i + unit_size <= total) {
             char decoded = '\0';
 
+            if (unit_size == 1 && is_printable_byte(buffered[i])) {
+                size_t start = i;
+                while (i < total && is_printable_byte(buffered[i])) ++i;
+                if (!current_len) start_offset = absolute_offset;
+                size_t n = i - start;
+                if (n > sizeof(current) - 1 - current_len) n = sizeof(current) - 1 - current_len;
+                memcpy(current + current_len, buffered + start, n);
+                current_len += n;
+                absolute_offset += i - start;
+                continue;
+            }
             if (decode_string_unit(buffered + i, options->encoding, &decoded)) {
                 if (current_len == 0U) {
                     start_offset = absolute_offset;
@@ -182,7 +191,7 @@ static int strings_range(int fd, const StringsOptions *options, const char *file
                 if (current_len + 1U < sizeof(current)) {
                     current[current_len++] = decoded;
                 }
-            } else if (flush_sequence(current, &current_len, start_offset, options, file_name) != 0) {
+            } else if (flush_sequence(&out, current, &current_len, start_offset, options, file_name) != 0) {
                 return -1;
             }
 
@@ -200,7 +209,8 @@ static int strings_range(int fd, const StringsOptions *options, const char *file
         return -1;
     }
 
-    return flush_sequence(current, &current_len, start_offset, options, file_name);
+    if (flush_sequence(&out, current, &current_len, start_offset, options, file_name)) return -1;
+    return tool_output_buffer_flush(&out);
 }
 
 static int strings_stream(int fd, const StringsOptions *options, const char *file_name) {
@@ -476,7 +486,9 @@ int main(int argc, char **argv) {
     }
 
     if (argi == argc) {
-        return strings_stream(0, &options, 0) == 0 ? 0 : 1;
+        if (!strings_stream(0, &options, 0)) return 0;
+        rt_write_line(2, "strings: I/O error on stdin");
+        return 1;
     }
 
     for (i = argi; i < argc; ++i) {
@@ -491,7 +503,7 @@ int main(int argc, char **argv) {
         }
 
         if ((options.scan_data_sections ? strings_object_sections(fd, &options, argv[i]) : strings_stream(fd, &options, argv[i])) != 0) {
-            rt_write_cstr(2, "strings: read error on ");
+            rt_write_cstr(2, "strings: I/O error on ");
             rt_write_line(2, argv[i]);
             exit_code = 1;
         }

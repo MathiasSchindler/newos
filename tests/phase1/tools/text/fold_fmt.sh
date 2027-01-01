@@ -12,6 +12,13 @@ printf 'abcd1234\n' > "$WORK_DIR/fold.txt"
 printf 'abcd\n1234\n' > "$WORK_DIR/fold.expected"
 assert_files_equal "$WORK_DIR/fold.expected" "$WORK_DIR/fold.out" "fold did not wrap at the requested width"
 
+printf 'a\tb界cd\n12345678\tX' | "$TEST_BIN_DIR/fold" -w 8 > "$WORK_DIR/mixed.out"
+printf 'a\t\nb界cd\n12345678\n\t\nX' > "$WORK_DIR/mixed.expected"
+assert_files_equal "$WORK_DIR/mixed.expected" "$WORK_DIR/mixed.out" "fold lost column state across tabs and wide text"
+printf '%020000dX' 0 | "$TEST_BIN_DIR/fold" -w 20000 > "$WORK_DIR/wide.out"
+printf '%020000d\nX' 0 > "$WORK_DIR/wide.expected"
+assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/wide.out" "fold dropped text beyond its initial line buffer"
+
 printf 'foo bar baz\n' > "$WORK_DIR/fmt.txt"
 "${TEST_BIN_DIR}/fmt" -w 6 "$WORK_DIR/fmt.txt" > "$WORK_DIR/fmt.out"
 printf 'foo\nbar\nbaz\n' > "$WORK_DIR/fmt.expected"

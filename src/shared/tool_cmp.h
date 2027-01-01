@@ -4,6 +4,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/wc.h"
 
 typedef struct {
     unsigned long long skip[2], limit;
@@ -94,8 +95,11 @@ static int tool_cmp_files(char **paths, const ToolCmpOptions *options) {
             }
             break;
         }
-        if (options->silent) {
-            if (memcmp(p[0], p[1], n)) { status = 1; break; }
+        if (!memcmp(p[0], p[1], n)) {
+            if (!options->silent && !options->list) line += platform_wc_newlines(p[0], n);
+        } else if (options->silent) {
+            status = 1;
+            break;
         } else {
             for (size_t j = 0; j < n; ++j) {
                 if (p[0][j] != p[1][j]) {

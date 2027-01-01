@@ -7,6 +7,17 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 phase1_prepare_workdir "filesystem/ls"
 note "phase1 filesystem ls"
 
+mkdir -p "$WORK_DIR/wide"
+i=1000
+while [ "$i" -lt 2030 ]; do
+    name=file-$i
+    : > "$WORK_DIR/wide/$name"
+    printf '%s\n' "$name"
+    i=$((i + 1))
+done > "$WORK_DIR/wide.expected"
+"$TEST_BIN_DIR/ls" -1 "$WORK_DIR/wide" > "$WORK_DIR/wide.out"
+assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/wide.out" "ls lost or misordered names beyond 1024 entries"
+
 mkdir -p "$WORK_DIR/sortdir" "$WORK_DIR/tree/subdir"
 printf '1\n' > "$WORK_DIR/sortdir/small"
 printf '123456\n' > "$WORK_DIR/sortdir/large"

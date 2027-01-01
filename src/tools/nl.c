@@ -3,7 +3,6 @@
 #include "tool_util.h"
 
 #define NL_LINE_CAPACITY 4096
-#define NL_PADDING_BUFFER_SIZE 128U
 
 typedef enum {
     NL_STYLE_NONEMPTY = 0,
@@ -103,42 +102,25 @@ static int detect_section_marker(const char *line, const NlOptions *options, NlS
     return 0;
 }
 
-static int emit_line(const char *line, int should_number, unsigned long long *line_no, const NlOptions *options) {
-    if (should_number) {
-        size_t digits = tool_count_decimal_digits(*line_no);
-        size_t padding = 0;
-        char fill = options->format == NL_FORMAT_RIGHT_ZERO ? '0' : ' ';
-
-        if (digits < (size_t)options->width) {
-            padding = (size_t)options->width - digits;
-        }
-
-        if (options->format == NL_FORMAT_LEFT) {
-            if (rt_write_uint(1, *line_no) != 0 ||
-                tool_write_repeated_char(1, ' ', padding) != 0 ||
-                (options->separator_len > 0U && rt_write_all(1, options->separator, options->separator_len) != 0) ||
-                rt_write_line(1, line) != 0) {
-                return -1;
-            }
-        } else if (tool_write_repeated_char(1, fill, padding) != 0 ||
-                   rt_write_uint(1, *line_no) != 0 ||
-                   (options->separator_len > 0U && rt_write_all(1, options->separator, options->separator_len) != 0) ||
-                   rt_write_line(1, line) != 0) {
-            return -1;
-        }
-
-        *line_no += options->increment;
-        return 0;
-    }
-
-    return tool_write_repeated_char(1, ' ', (size_t)options->width) == 0 &&
-           (options->separator_len == 0U || rt_write_all(1, options->separator, options->separator_len) == 0) &&
-           rt_write_line(1, line) == 0
-               ? 0
-               : -1;
+static int emit_line(ToolOutputBuffer *out, const char *line, int should_number,
+                     unsigned long long *line_no, const NlOptions *options) {
+    char number[32];
+    size_t digits = should_number ? rt_unsigned_to_string(*line_no, number, sizeof(number)) : 0;
+    size_t padding = options->width > digits ? (size_t)options->width - digits : 0;
+    char fill = should_number && options->format == NL_FORMAT_RIGHT_ZERO ? '0' : ' ';
+    int left = options->format == NL_FORMAT_LEFT;
+    if ((!left && tool_format_pad(out, fill, padding)) ||
+        (digits && tool_output_buffer_write(out, number, digits)) ||
+        (left && tool_format_pad(out, ' ', padding)) ||
+        tool_output_buffer_write(out, options->separator, options->separator_len) ||
+        tool_output_buffer_write_cstr(out, line) ||
+        tool_output_buffer_write_char(out, '\n')) return -1;
+    if (should_number) *line_no += options->increment;
+    return 0;
 }
 
 static int nl_stream(int fd, const NlOptions *options) {
+    static ToolOutputBuffer out;
     char chunk[4096];
     char line[NL_LINE_CAPACITY];
     size_t line_len = 0;
@@ -146,6 +128,7 @@ static int nl_stream(int fd, const NlOptions *options) {
     NlSection section = NL_SECTION_BODY;
     long bytes_read;
 
+    tool_output_buffer_init(&out, 1);
     while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
         long i;
 
@@ -156,7 +139,7 @@ static int nl_stream(int fd, const NlOptions *options) {
                 int should_number;
                 line[line_len] = '\0';
 
-                if (detect_section_marker(line, options, &section)) {
+                if (line[0] == options->delimiters[0] && detect_section_marker(line, options, &section)) {
                     if (section == NL_SECTION_HEADER) {
                         line_no = options->start;
                     }
@@ -165,7 +148,7 @@ static int nl_stream(int fd, const NlOptions *options) {
                 }
 
                 should_number = should_number_line(current_section_style(options, section), line_len);
-                if (emit_line(line, should_number, &line_no, options) != 0) {
+                if (emit_line(&out, line, should_number, &line_no, options) != 0) {
                     return -1;
                 }
                 line_len = 0;
@@ -184,16 +167,16 @@ static int nl_stream(int fd, const NlOptions *options) {
         line[line_len] = '\0';
 
         if (detect_section_marker(line, options, &section)) {
-            return 0;
+            return tool_output_buffer_flush(&out);
         }
 
         should_number = should_number_line(current_section_style(options, section), line_len);
-        if (emit_line(line, should_number, &line_no, options) != 0) {
+        if (emit_line(&out, line, should_number, &line_no, options) != 0) {
             return -1;
         }
     }
 
-    return 0;
+    return tool_output_buffer_flush(&out);
 }
 
 int main(int argc, char **argv) {
@@ -329,7 +312,9 @@ int main(int argc, char **argv) {
     }
 
     if (argi == argc) {
-        return nl_stream(0, &options) == 0 ? 0 : 1;
+        if (!nl_stream(0, &options)) return 0;
+        rt_write_line(2, "nl: I/O error on stdin");
+        return 1;
     }
 
     for (; argi < argc; ++argi) {
@@ -343,7 +328,7 @@ int main(int argc, char **argv) {
         }
 
         if (nl_stream(fd, &options) != 0) {
-            tool_write_error("nl", "read error on ", argv[argi]);
+            tool_write_error("nl", "I/O error on ", argv[argi]);
             exit_code = 1;
         }
 

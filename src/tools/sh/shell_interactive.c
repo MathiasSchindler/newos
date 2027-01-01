@@ -380,7 +380,7 @@ static void shell_collect_path_matches(const char *token, ShCompletionMatch *mat
     }
 
     include_hidden = prefix[0] == '.';
-    if (sh_directory(dir_path, include_hidden, &entries, &entry_count)) return;
+    if (tool_read_directory(dir_path, include_hidden, &entries, &entry_count)) return;
 
     for (i = 0; i < entry_count; ++i) {
         char candidate[SH_MAX_LINE];
@@ -413,7 +413,7 @@ static void shell_collect_commands_from_dir(const char *dir, const char *prefix,
     size_t entry_count = 0;
     size_t i;
 
-    if (sh_directory(dir, prefix[0] == '.', &entries, &entry_count)) return;
+    if (tool_read_directory(dir, prefix[0] == '.', &entries, &entry_count)) return;
 
     for (i = 0; i < entry_count; ++i) {
         char full_path[SH_MAX_LINE];

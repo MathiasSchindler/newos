@@ -174,18 +174,33 @@ int tool_remove_path(const char *path, int recursive) {
     return platform_remove_directory(path) == 0 ? 0 : -1;
 }
 
+int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count) {
+    size_t capacity = 128U;
+    int directory;
+    for (;;) {
+        *entries = rt_malloc_array(capacity, sizeof(**entries));
+        if (!*entries) return -1;
+        int rc = platform_collect_light_entries(dir, hidden, *entries, capacity, count, &directory);
+        if (!rc && directory) return 0;
+        rt_free(*entries);
+        *entries = 0;
+        if (rc != PLATFORM_ENTRIES_FULL) return 1;
+        if (capacity > (size_t)-1 / 2U) return -1;
+        capacity *= 2U;
+    }
+}
+
 static int tool_walk_path_impl(const char *path,
                                const ToolWalkOptions *options,
                                ToolWalkCallback callback,
                                void *user_data,
                                int depth) {
-    enum { TOOL_WALK_ENTRY_CAPACITY = 1024, TOOL_WALK_PATH_CAPACITY = 2048 };
+    enum { TOOL_WALK_PATH_CAPACITY = 2048 };
     PlatformDirEntry current;
     ToolWalkControl control;
-    PlatformDirEntry entries[TOOL_WALK_ENTRY_CAPACITY];
+    PlatformLightDirEntry *entries;
     size_t count = 0U;
     size_t i;
-    int is_directory = 0;
 
     if (platform_get_path_info(path, &current) != 0) {
         return -1;
@@ -200,7 +215,7 @@ static int tool_walk_path_impl(const char *path,
         return 0;
     }
 
-    if (platform_collect_entries(path, 1, entries, TOOL_WALK_ENTRY_CAPACITY, &count, &is_directory) != 0 || !is_directory) {
+    if (tool_read_directory(path, 1, &entries, &count)) {
         return -1;
     }
 
@@ -212,12 +227,12 @@ static int tool_walk_path_impl(const char *path,
         }
         if (tool_join_path(path, entries[i].name, child_path, sizeof(child_path)) != 0 ||
             tool_walk_path_impl(child_path, options, callback, user_data, depth + 1) != 0) {
-            platform_free_entries(entries, count);
+            rt_free(entries);
             return -1;
         }
     }
 
-    platform_free_entries(entries, count);
+    rt_free(entries);
     return 0;
 }
 
