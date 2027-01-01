@@ -404,6 +404,11 @@ int is_function_name(const BackendState *state, const char *name) {
     return find_function_index(state, name) >= 0;
 }
 
+unsigned long long function_wide_parameters(const BackendState *state, const char *name) {
+    int index = find_function_index(state, name);
+    return index < 0 ? 0 : state->functions[index].wide_param_mask;
+}
+
 int function_returns_object(const BackendState *state, const char *name) {
     int index = find_function_index(state, name);
     return index >= 0 ? state->functions[index].returns_object : 0;

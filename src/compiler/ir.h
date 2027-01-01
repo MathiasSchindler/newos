@@ -14,13 +14,20 @@ typedef struct {
     size_t capacity;
     unsigned int temp_counter;
     unsigned int label_counter;
+    unsigned long long volatile_names[64];
     char error_message[COMPILER_ERROR_CAPACITY];
 } CompilerIr;
 
 void compiler_ir_init(CompilerIr *ir);
+void compiler_ir_mark_volatile(CompilerIr *ir, const char *name);
+int compiler_ir_mentions_volatile(const CompilerIr *ir, const char *text);
 void compiler_ir_destroy(CompilerIr *ir);
 int compiler_ir_make_label(CompilerIr *ir, const char *prefix, char *buffer, size_t buffer_size);
-int compiler_ir_optimize(CompilerIr *ir);
+enum {
+    COMPILER_DISABLE_INLINE = 1,
+    COMPILER_DISABLE_PROPAGATION = 2
+};
+int compiler_ir_optimize(CompilerIr *ir, unsigned int disabled);
 int compiler_ir_emit_function_begin(CompilerIr *ir, const char *name, const CompilerType *type);
 int compiler_ir_emit_function_end(CompilerIr *ir, const char *name);
 int compiler_ir_emit_constant(CompilerIr *ir, const char *name, long long value);

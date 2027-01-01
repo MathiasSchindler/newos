@@ -1,6 +1,7 @@
 /* Expression tokenization and syntax classification helpers. */
 
 #include "backend_internal.h"
+#include "ir_internal.h"
 
 static int expr_read_punctuator_width(const char *cursor) {
     if ((cursor[0] == '<' && cursor[1] == '<' && cursor[2] == '=') ||
@@ -112,6 +113,22 @@ void expr_next(ExprParser *parser) {
                    length + 1 < sizeof(parser->current.text)) {
                 parser->current.text[length++] = *cursor++;
             }
+            if (*cursor == '.') {
+                parser->current.number_is_floating = 1;
+                if (length + 1 < sizeof(parser->current.text)) parser->current.text[length++] = *cursor++;
+                while (((*cursor >= '0' && *cursor <= '9') ||
+                        (*cursor >= 'a' && *cursor <= 'f') ||
+                        (*cursor >= 'A' && *cursor <= 'F')) && length + 1 < sizeof(parser->current.text))
+                    parser->current.text[length++] = *cursor++;
+            }
+            if (*cursor == 'p' || *cursor == 'P') {
+                parser->current.number_is_floating = 1;
+                if (length + 1 < sizeof(parser->current.text)) parser->current.text[length++] = *cursor++;
+                if ((*cursor == '+' || *cursor == '-') && length + 1 < sizeof(parser->current.text))
+                    parser->current.text[length++] = *cursor++;
+                while (*cursor >= '0' && *cursor <= '9' && length + 1 < sizeof(parser->current.text))
+                    parser->current.text[length++] = *cursor++;
+            }
         } else {
             while (*cursor >= '0' && *cursor <= '9' && length + 1 < sizeof(parser->current.text)) {
                 parser->current.text[length++] = *cursor++;
@@ -164,7 +181,15 @@ void expr_next(ExprParser *parser) {
             }
             cursor += 1;
         }
-        (void)parse_signed_value(parser->current.text, &parser->current.number_value);
+        if (!parser->current.number_is_floating) {
+            IrInteger integer;
+            if (ir_evaluate_integer(parser->current.text, 0, &integer)) {
+                parser->current.kind = EXPR_TOKEN_INVALID;
+            } else {
+                parser->current.number_value = integer.value;
+                parser->current.number_is_unsigned = integer.type == IR_UINT || integer.type == IR_ULONG;
+            }
+        }
         parser->cursor = cursor;
         return;
     }

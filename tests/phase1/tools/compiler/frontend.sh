@@ -43,6 +43,21 @@ EOF
 "${TEST_BIN_DIR}/ncc" --dump-ir "$WORK_DIR/constant_fold.c" > "$WORK_DIR/constant_fold_ir.out"
 assert_file_contains "$WORK_DIR/constant_fold_ir.out" '^ret 39$' "compiler IR optimizer did not fold a pure integer expression"
 
+cat > "$WORK_DIR/diagnostic.c" <<'EOF'
+static int add(int x) { return x+1; }
+int local(void) { int n=3; return n+4; }
+int main(int argc, char **argv) { return add(argc); }
+EOF
+"$TEST_BIN_DIR/ncc" --dump-ir "$WORK_DIR/diagnostic.c" > "$WORK_DIR/default.ir"
+"$TEST_BIN_DIR/ncc" --dump-ir -fno-inline "$WORK_DIR/diagnostic.c" > "$WORK_DIR/noinline.ir"
+"$TEST_BIN_DIR/ncc" --dump-ir -fno-constant-propagation "$WORK_DIR/diagnostic.c" > "$WORK_DIR/noprop.ir"
+assert_file_contains "$WORK_DIR/default.ir" '^ret .*argc.*+.*1' "default inlining did not run"
+assert_file_contains "$WORK_DIR/default.ir" '^ret 7$' "default propagation did not run"
+assert_file_contains "$WORK_DIR/noinline.ir" '^ret add(argc)$' "diagnostic flag did not disable inlining"
+assert_file_contains "$WORK_DIR/noinline.ir" '^ret 7$' "disabling inlining also disabled propagation"
+assert_file_contains "$WORK_DIR/noprop.ir" '^ret n.*+.*4$' "diagnostic flag did not disable propagation"
+assert_file_contains "$WORK_DIR/noprop.ir" '^ret .*argc.*+.*1' "disabling propagation also disabled inlining"
+
 cat > "$WORK_DIR/constant_branch.c" <<'EOF'
 int main(void) {
     if (1 < 2) {

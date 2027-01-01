@@ -47,6 +47,16 @@ choices are isolated in the backend and target-description layers under
 
 ## OPTIONS
 
+`ncc` uses one optimized pipeline by default. `-O0`, `-O2`, `-Os` and
+other `-O` spellings are accepted for build compatibility; they do not
+select a different pipeline. To diagnose a suspected miscompilation, disable
+an individual pass and compare `--dump-ir` or the executable's result.
+
+- `-fno-inline` — disable IR call inlining
+- `-fno-constant-propagation` — stop tracking local constant values; literal
+  folding and other simplifications remain active
+- `-fsyntax-only` — check the frontend without optimizing or generating code
+  when no IR or code output is requested
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output
 - `-S`, `--emit-asm` — compile to assembly output
 - `-c` — compile to object file without linking
@@ -72,6 +82,9 @@ choices are isolated in the backend and target-description layers under
   links still fall back for cases such as local statics or ambiguous local
   shadowing of file-scope static names
 - not a complete ISO C implementation; the supported subset is aimed at the project's own code
+- bit-fields are limited to named `unsigned int` fields. `__int128` lowering
+  covers selected integer operations and register arguments, not a complete
+  wide-integer ABI or general division
 - final executable linking usually delegates to the host toolchain, but Linux
   x86-64 `-nostdlib -static` builds can use the in-tree native ELF linker
 - target-specific linker-option compatibility is intentionally small; for

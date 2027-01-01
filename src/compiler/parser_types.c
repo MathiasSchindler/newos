@@ -1,22 +1,22 @@
 /* Type, enum, and constant-expression parsing helpers. */
 
 #include "parser_internal.h"
+#include "ir_internal.h"
 
 #include <limits.h>
 
 /* Forward declarations for mutually-recursive static helpers. */
 int parse_integer_constant_expression(CompilerParser *parser, long long *value_out);
-static int parse_constant_unary(CompilerParser *parser, long long *value_out);
-static int parse_constant_multiplicative(CompilerParser *parser, long long *value_out);
-static int parse_constant_additive(CompilerParser *parser, long long *value_out);
-static int parse_constant_shift(CompilerParser *parser, long long *value_out);
-static int parse_constant_relational(CompilerParser *parser, long long *value_out);
-static int parse_constant_equality(CompilerParser *parser, long long *value_out);
-static int parse_constant_bitand(CompilerParser *parser, long long *value_out);
-static int parse_constant_bitxor(CompilerParser *parser, long long *value_out);
-static int parse_constant_bitor(CompilerParser *parser, long long *value_out);
-static int parse_constant_logical_and(CompilerParser *parser, long long *value_out);
-static int parse_constant_logical_or(CompilerParser *parser, long long *value_out);
+static int parse_typed_constant(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_multiplicative(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_additive(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_shift(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_relational(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_equality(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_bitand(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_bitxor(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_bitor(CompilerParser *parser, IrInteger *value_out);
+static int parse_constant_logical_and(CompilerParser *parser, IrInteger *value_out);
 
 static unsigned long long align_up(unsigned long long value, unsigned long long alignment) {
     if (alignment <= 1ULL) {
@@ -364,6 +364,14 @@ static int emit_pending_aggregate_layout(CompilerParser *parser, const CompilerT
             continue;
         }
         format_layout_type(&parser->aggregate_fields[i].type, type_text, sizeof(type_text));
+        if (parser->aggregate_fields[i].bit_width) {
+            rt_copy_string(type_text, sizeof(type_text), "unsigned int:");
+            rt_unsigned_to_string(parser->aggregate_fields[i].bit_offset, digits, sizeof(digits));
+            rt_copy_string(type_text + rt_strlen(type_text), sizeof(type_text) - rt_strlen(type_text), digits);
+            rt_copy_string(type_text + rt_strlen(type_text), sizeof(type_text) - rt_strlen(type_text), ":");
+            rt_unsigned_to_string(parser->aggregate_fields[i].bit_width, digits, sizeof(digits));
+            rt_copy_string(type_text + rt_strlen(type_text), sizeof(type_text) - rt_strlen(type_text), digits);
+        }
         rt_copy_string(detail, sizeof(detail), layout->name);
         rt_copy_string(detail + rt_strlen(detail), sizeof(detail) - rt_strlen(detail), " ");
         rt_copy_string(detail + rt_strlen(detail), sizeof(detail) - rt_strlen(detail), parser->aggregate_fields[i].name);
@@ -388,6 +396,7 @@ int parser_emit_type_layout_notes(CompilerParser *parser, const CompilerType *ty
 static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type_out, int is_union) {
     int layout_index;
     CompilerAggregateLayout *layout;
+    unsigned int packed_bits = 0;
 
     layout_index = ensure_aggregate_layout(parser, type_out, is_union);
     if (layout_index < 0) {
@@ -411,6 +420,28 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
         }
 
         if (current_is_punct(parser, ";")) {
+            if (field_base.aggregate_layout_id && !field_base.aggregate_name[0]) {
+                const CompilerAggregateLayout *inner = &parser->aggregate_layouts[field_base.aggregate_layout_id - 1];
+                unsigned long long base = is_union ? 0 : align_up(layout->size_bytes, inner->align_bytes);
+                if (base > ULLONG_MAX - inner->size_bytes ||
+                    inner->field_count > COMPILER_MAX_AGGREGATE_FIELDS - parser->aggregate_field_count) {
+                    set_error(parser, "anonymous aggregate exceeds compiler limits");
+                    return -1;
+                }
+                size_t end = parser->aggregate_field_count;
+                for (size_t i = inner->field_start; i < end; ++i) {
+                    if (parser->aggregate_fields[i].layout_id != field_base.aggregate_layout_id) continue;
+                    CompilerAggregateField *field = &parser->aggregate_fields[parser->aggregate_field_count++];
+                    *field = parser->aggregate_fields[i];
+                    field->layout_id = (unsigned short)(layout_index + 1);
+                    field->offset_bytes += base;
+                    rt_copy_string(field->aggregate_name, sizeof(field->aggregate_name), layout->name);
+                    ++layout->field_count;
+                }
+                if (layout->size_bytes < base + inner->size_bytes) layout->size_bytes = base + inner->size_bytes;
+                if (layout->align_bytes < inner->align_bytes) layout->align_bytes = inner->align_bytes;
+                packed_bits = 0;
+            }
             if (advance(parser) != 0) {
                 return -1;
             }
@@ -423,6 +454,7 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
             unsigned long long field_align;
             unsigned long long field_size;
             unsigned long long offset;
+            long long width = 0;
 
             if (parse_declarator(parser, &declarator, 0) != 0) {
                 return -1;
@@ -432,6 +464,8 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
                 return -1;
             }
             member_type.is_function = declarator.is_function;
+            if (member_type.is_volatile || declarator.is_volatile)
+                compiler_ir_mark_volatile(&parser->ir, declarator.name);
             member_type.is_array = declarator.is_array;
             member_type.pointer_to_array = declarator.pointer_to_array;
             member_type.array_length = declarator.array_length;
@@ -447,7 +481,18 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
                 field_size = 1ULL;
             }
 
-            if (layout->is_union) {
+            if (current_is_punct(parser, ":")) {
+                if (!member_type.is_unsigned || member_type.base != COMPILER_BASE_INT || field_size != 4 ||
+                    member_type.is_array || member_type.pointer_depth || advance(parser) ||
+                    parse_integer_constant_expression(parser, &width) || width < 1 || width > 32) {
+                    set_error(parser, "expected unsigned int bit-field of width 1 to 32");
+                    return -1;
+                }
+            }
+            if (!width || packed_bits + width > 32 || is_union) packed_bits = 0;
+            if (packed_bits) {
+                offset = layout->size_bytes - 4;
+            } else if (layout->is_union) {
                 offset = 0ULL;
                 if (field_size > layout->size_bytes) {
                     layout->size_bytes = field_size;
@@ -479,6 +524,9 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
                 parser->aggregate_fields[parser->aggregate_field_count].layout_id = (unsigned short)(layout_index + 1);
                 parser->aggregate_fields[parser->aggregate_field_count].offset_bytes = offset;
                 parser->aggregate_fields[parser->aggregate_field_count].size_bytes = field_size;
+                parser->aggregate_fields[parser->aggregate_field_count].bit_offset = (unsigned char)packed_bits;
+                parser->aggregate_fields[parser->aggregate_field_count].bit_width = (unsigned char)width;
+                packed_bits += (unsigned int)width;
                 parser->aggregate_field_count += 1U;
                 layout->field_count += 1U;
             }
@@ -543,7 +591,9 @@ int parse_declaration_specifiers(CompilerParser *parser, int *is_typedef_out, in
         } else if (current_is_keyword(parser, "static") && is_static_out != 0) {
             *is_static_out = 1;
         } else if (type_out != 0) {
-            if (current_is_keyword(parser, "void")) {
+            if (current_is_keyword(parser, "volatile")) {
+                type_out->is_volatile = 1;
+            } else if (current_is_keyword(parser, "void")) {
                 type_out->base = COMPILER_BASE_VOID;
                 type_out->scalar_bytes = 0U;
                 saw_explicit_base = 1;
@@ -563,7 +613,7 @@ int parse_declaration_specifiers(CompilerParser *parser, int *is_typedef_out, in
                 } else if (current_is_keyword(parser, "long") ||
                            (current_is_identifier(parser) && token_text_equals(&parser->current, "__int128"))) {
                     type_out->scalar_bytes = token_text_equals(&parser->current, "__int128") ? 16U : 8U;
-                } else {
+                } else if (!saw_explicit_base || !type_out->scalar_bytes) {
                     type_out->scalar_bytes = 4U;
                 }
                 saw_explicit_base = 1;
@@ -580,6 +630,7 @@ int parse_declaration_specifiers(CompilerParser *parser, int *is_typedef_out, in
 
                 copy_token_text(&parser->current, typedef_name, sizeof(typedef_name));
                 if (compiler_semantic_lookup_typedef(&parser->semantic, typedef_name, &resolved_type) == 0) {
+                    resolved_type.is_volatile |= type_out->is_volatile;
                     *type_out = resolved_type;
                 }
                 saw_explicit_base = 1;
@@ -766,52 +817,6 @@ int parse_type_name(CompilerParser *parser) {
     return 0;
 }
 
-static int parse_number_token_value(const CompilerToken *token, long long *value_out) {
-    char text[64];
-    size_t length;
-    unsigned long long value = 0;
-    unsigned int base = 10U;
-    const char *digits;
-
-    copy_token_text(token, text, sizeof(text));
-    length = rt_strlen(text);
-    while (length > 0 &&
-           (text[length - 1] == 'u' || text[length - 1] == 'U' ||
-            text[length - 1] == 'l' || text[length - 1] == 'L')) {
-        text[length - 1] = '\0';
-        length -= 1U;
-    }
-
-    digits = text;
-    if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
-        base = 16U;
-        digits += 2;
-    } else if (digits[0] == '0' && digits[1] >= '0' && digits[1] <= '7') {
-        base = 8U;
-    }
-
-    while (*digits != '\0') {
-        unsigned int digit;
-        if (*digits >= '0' && *digits <= '9') {
-            digit = (unsigned int)(*digits - '0');
-        } else if (*digits >= 'a' && *digits <= 'f') {
-            digit = 10U + (unsigned int)(*digits - 'a');
-        } else if (*digits >= 'A' && *digits <= 'F') {
-            digit = 10U + (unsigned int)(*digits - 'A');
-        } else {
-            return -1;
-        }
-        if (digit >= base) {
-            return -1;
-        }
-        value = value * (unsigned long long)base + (unsigned long long)digit;
-        digits += 1;
-    }
-
-    *value_out = (long long)value;
-    return 0;
-}
-
 static int parse_char_token_value(const CompilerToken *token, long long *value_out) {
     const char *text = token->start;
     const char *cursor;
@@ -870,62 +875,21 @@ static int parse_char_token_value(const CompilerToken *token, long long *value_o
     return 0;
 }
 
-static int apply_constant_binary_op(CompilerParser *parser, const char *op, long long lhs, long long rhs, long long *value_out) {
-    if (rt_strcmp(op, "*") == 0) {
-        *value_out = lhs * rhs;
-    } else if (rt_strcmp(op, "/") == 0) {
-        if (rhs == 0) {
-            set_error(parser, "division by zero in constant expression");
-            return -1;
-        }
-        *value_out = lhs / rhs;
-    } else if (rt_strcmp(op, "%") == 0) {
-        if (rhs == 0) {
-            set_error(parser, "division by zero in constant expression");
-            return -1;
-        }
-        *value_out = lhs % rhs;
-    } else if (rt_strcmp(op, "+") == 0) {
-        *value_out = lhs + rhs;
-    } else if (rt_strcmp(op, "-") == 0) {
-        *value_out = lhs - rhs;
-    } else if (rt_strcmp(op, "<<") == 0) {
-        *value_out = lhs << rhs;
-    } else if (rt_strcmp(op, ">>") == 0) {
-        *value_out = (long long)(((unsigned long long)lhs) >> (unsigned int)rhs);
-    } else if (rt_strcmp(op, "<") == 0) {
-        *value_out = lhs < rhs;
-    } else if (rt_strcmp(op, ">") == 0) {
-        *value_out = lhs > rhs;
-    } else if (rt_strcmp(op, "<=") == 0) {
-        *value_out = lhs <= rhs;
-    } else if (rt_strcmp(op, ">=") == 0) {
-        *value_out = lhs >= rhs;
-    } else if (rt_strcmp(op, "==") == 0) {
-        *value_out = lhs == rhs;
-    } else if (rt_strcmp(op, "!=") == 0) {
-        *value_out = lhs != rhs;
-    } else if (rt_strcmp(op, "&") == 0) {
-        *value_out = lhs & rhs;
-    } else if (rt_strcmp(op, "^") == 0) {
-        *value_out = lhs ^ rhs;
-    } else if (rt_strcmp(op, "|") == 0) {
-        *value_out = lhs | rhs;
-    } else if (rt_strcmp(op, "&&") == 0) {
-        *value_out = (lhs && rhs) ? 1 : 0;
-    } else if (rt_strcmp(op, "||") == 0) {
-        *value_out = (lhs || rhs) ? 1 : 0;
-    } else {
-        set_error(parser, "unsupported constant expression operator");
+static int apply_constant_binary_op(CompilerParser *parser, const char *op, IrInteger lhs, IrInteger rhs, IrInteger *value_out) {
+    if (ir_apply_binary_op(op, lhs, rhs, value_out)) {
+        set_error(parser, !rhs.value && (*op == '/' || *op == '%') ?
+                  "division by zero in constant expression" : "invalid integer constant operation");
         return -1;
     }
-
     return 0;
 }
 
-static int parse_constant_primary(CompilerParser *parser, long long *value_out) {
+static int parse_constant_primary(CompilerParser *parser, IrInteger *value_out) {
+    value_out->type = IR_INT;
     if (parser->current.kind == COMPILER_TOKEN_NUMBER) {
-        if (parse_number_token_value(&parser->current, value_out) != 0) {
+        char text[COMPILER_IR_NAME_CAPACITY];
+        copy_token_text(&parser->current, text, sizeof(text));
+        if (parser->current.length >= sizeof(text) || ir_evaluate_integer(text, 0, value_out)) {
             set_error(parser, "invalid integer constant");
             return -1;
         }
@@ -933,7 +897,7 @@ static int parse_constant_primary(CompilerParser *parser, long long *value_out) 
     }
 
     if (parser->current.kind == COMPILER_TOKEN_CHAR) {
-        if (parse_char_token_value(&parser->current, value_out) != 0) {
+        if (parse_char_token_value(&parser->current, &value_out->value) != 0) {
             set_error(parser, "invalid character constant");
             return -1;
         }
@@ -943,15 +907,16 @@ static int parse_constant_primary(CompilerParser *parser, long long *value_out) 
     if (current_is_identifier(parser)) {
         char name[COMPILER_TYPEDEF_NAME_CAPACITY];
         copy_token_text(&parser->current, name, sizeof(name));
-        if (compiler_semantic_lookup_constant(&parser->semantic, name, value_out) != 0) {
+        if (compiler_semantic_lookup_constant(&parser->semantic, name, &value_out->value) != 0) {
             set_error(parser, "expected integer constant expression");
             return -1;
         }
+        if (value_out->value > INT_MAX || value_out->value < INT_MIN) value_out->type = IR_LONG;
         return advance(parser);
     }
 
     if (current_is_punct(parser, "(")) {
-        if (advance(parser) != 0 || parse_integer_constant_expression(parser, value_out) != 0 || expect_punct(parser, ")") != 0) {
+        if (advance(parser) != 0 || parse_typed_constant(parser, value_out) != 0 || expect_punct(parser, ")") != 0) {
             return -1;
         }
         return 0;
@@ -961,7 +926,7 @@ static int parse_constant_primary(CompilerParser *parser, long long *value_out) 
     return -1;
 }
 
-static int parse_constant_unary(CompilerParser *parser, long long *value_out) {
+static int parse_constant_unary(CompilerParser *parser, IrInteger *value_out) {
     if (current_is_punct(parser, "+")) {
         if (advance(parser) != 0) {
             return -1;
@@ -975,14 +940,9 @@ static int parse_constant_unary(CompilerParser *parser, long long *value_out) {
         if (advance(parser) != 0 || parse_constant_unary(parser, value_out) != 0) {
             return -1;
         }
-        if (rt_strcmp(op, "-") == 0) {
-            *value_out = -*value_out;
-        } else if (rt_strcmp(op, "!") == 0) {
-            *value_out = !*value_out;
-        } else {
-            *value_out = ~*value_out;
-        }
-        return 0;
+        IrInteger operand = {op[0] == '~' ? -1 : 0, IR_INT};
+        return apply_constant_binary_op(parser, op[0] == '~' ? "^" : op[0] == '!' ? "==" : "-",
+                                        operand, *value_out, value_out);
     }
 
     return parse_constant_primary(parser, value_out);
@@ -1046,8 +1006,8 @@ static const char *match_constant_binary_op(const CompilerParser *parser, int le
     return 0;
 }
 
-static int parse_constant_binary_chain(CompilerParser *parser, int level, long long *value_out) {
-    long long lhs;
+static int parse_constant_binary_chain(CompilerParser *parser, int level, IrInteger *value_out) {
+    IrInteger lhs;
     char op[4];
 
     switch (level) {
@@ -1104,7 +1064,7 @@ static int parse_constant_binary_chain(CompilerParser *parser, int level, long l
     }
 
     for (;;) {
-        long long rhs;
+        IrInteger rhs;
         const char *matched = match_constant_binary_op(parser, level);
 
         if (matched == 0) {
@@ -1178,64 +1138,71 @@ static int parse_constant_binary_chain(CompilerParser *parser, int level, long l
     return 0;
 }
 
-static int parse_constant_multiplicative(CompilerParser *parser, long long *value_out) {
+static int parse_constant_multiplicative(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 0, value_out);
 }
 
-static int parse_constant_additive(CompilerParser *parser, long long *value_out) {
+static int parse_constant_additive(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 1, value_out);
 }
 
-static int parse_constant_shift(CompilerParser *parser, long long *value_out) {
+static int parse_constant_shift(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 2, value_out);
 }
 
-static int parse_constant_relational(CompilerParser *parser, long long *value_out) {
+static int parse_constant_relational(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 3, value_out);
 }
 
-static int parse_constant_equality(CompilerParser *parser, long long *value_out) {
+static int parse_constant_equality(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 4, value_out);
 }
 
-static int parse_constant_bitand(CompilerParser *parser, long long *value_out) {
+static int parse_constant_bitand(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 5, value_out);
 }
 
-static int parse_constant_bitxor(CompilerParser *parser, long long *value_out) {
+static int parse_constant_bitxor(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 6, value_out);
 }
 
-static int parse_constant_bitor(CompilerParser *parser, long long *value_out) {
+static int parse_constant_bitor(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 7, value_out);
 }
 
-static int parse_constant_logical_and(CompilerParser *parser, long long *value_out) {
+static int parse_constant_logical_and(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 8, value_out);
 }
 
-static int parse_constant_logical_or(CompilerParser *parser, long long *value_out) {
+static int parse_constant_logical_or(CompilerParser *parser, IrInteger *value_out) {
     return parse_constant_binary_chain(parser, 9, value_out);
 }
 
-int parse_integer_constant_expression(CompilerParser *parser, long long *value_out) {
+static int parse_typed_constant(CompilerParser *parser, IrInteger *value_out) {
     if (parse_constant_logical_or(parser, value_out) != 0) {
         return -1;
     }
 
     if (current_is_punct(parser, "?")) {
-        long long true_value;
-        long long false_value;
+        IrInteger true_value;
+        IrInteger false_value;
 
         if (advance(parser) != 0 ||
-            parse_integer_constant_expression(parser, &true_value) != 0 ||
+            parse_typed_constant(parser, &true_value) != 0 ||
             expect_punct(parser, ":") != 0 ||
-            parse_integer_constant_expression(parser, &false_value) != 0) {
+            parse_typed_constant(parser, &false_value) != 0) {
             return -1;
         }
-        *value_out = *value_out ? true_value : false_value;
+        *value_out = ir_select_integer(value_out->value, true_value, false_value);
     }
 
+    return 0;
+}
+
+int parse_integer_constant_expression(CompilerParser *parser, long long *value_out) {
+    IrInteger result;
+    if (parse_typed_constant(parser, &result)) return -1;
+    *value_out = result.value;
     return 0;
 }
 
@@ -1279,7 +1246,7 @@ int parse_enum_specifier(CompilerParser *parser) {
             return -1;
         }
 
-        next_value = value + 1;
+        next_value = (long long)((unsigned long long)value + 1);
         if (!current_is_punct(parser, ",")) {
             break;
         }

@@ -64,6 +64,7 @@ typedef struct {
     int function_sections;
     int data_sections;
     int lto;
+    unsigned int disabled_optimizations;
     int time_report;
     char include_dirs[COMPILER_MAX_INCLUDE_DIRS][COMPILER_PATH_CAPACITY];
     size_t include_dir_count;
@@ -336,7 +337,7 @@ static int parse_target(const char *text, CompilerTarget *target_out) {
 }
 
 static void write_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-o OUTPUT] FILE...");
+    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-o OUTPUT] FILE...");
     rt_write_cstr(2, "Targets: ");
     compiler_target_write_names(2);
     rt_write_char(2, '\n');
@@ -498,6 +499,8 @@ static int driver_ir_append_line(CompilerIr *dst, const char *line) {
 
 static int driver_ir_append_module(CompilerIr *dst, const CompilerIr *src) {
     size_t i;
+    for (i = 0; i < sizeof(dst->volatile_names) / sizeof(dst->volatile_names[0]); ++i)
+        dst->volatile_names[i] |= src->volatile_names[i];
 
     for (i = 0; i < src->count; ++i) {
         if (driver_ir_append_line(dst, src->lines[i]) != 0) {
@@ -980,6 +983,10 @@ static int lto_rename_module_internal_symbols(CompilerIr *module, size_t module_
     if (lto_module_has_shadowed_static_name(module, &map)) {
         return 1;
     }
+    for (i = 0; i < map.count; ++i) {
+        if (compiler_ir_mentions_volatile(module, map.old_names[i]))
+            compiler_ir_mark_volatile(module, map.new_names[i]);
+    }
     for (i = 0; i < module->count; ++i) {
         if (lto_rewrite_module_line(module, i, &map) != 0) {
             return 1;
@@ -1125,7 +1132,7 @@ static int parse_lto_input_to_ir(
         rt_write_line(2, compiler_parser_error_message(&parser));
         return 1;
     }
-    if (compiler_ir_optimize(&parser.ir) != 0) {
+    if (compiler_ir_optimize(&parser.ir, options->disabled_optimizations) != 0) {
         tool_write_error(options->program_name, "failed while optimizing LTO IR: ", compiler_ir_error_message(&parser.ir));
         return 1;
     }
@@ -1207,7 +1214,7 @@ static CompilerLtoBuildStatus compile_c_inputs_to_lto_object(
         }
     }
 
-    if (compiler_ir_optimize(&combined_ir) != 0) {
+    if (compiler_ir_optimize(&combined_ir, options->disabled_optimizations) != 0) {
         tool_write_error(options->program_name, "failed while optimizing combined LTO IR: ", compiler_ir_error_message(&combined_ir));
         compiler_ir_destroy(&combined_ir);
         return COMPILER_LTO_BUILD_FAILED;
@@ -1544,6 +1551,14 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         }
         if (text_equals(arg, "--dump-ir") || text_equals(arg, "--ir")) {
             options->dump_ir = 1;
+            continue;
+        }
+        if (text_equals(arg, "-fno-inline")) {
+            options->disabled_optimizations |= COMPILER_DISABLE_INLINE;
+            continue;
+        }
+        if (text_equals(arg, "-fno-constant-propagation")) {
+            options->disabled_optimizations |= COMPILER_DISABLE_PROPAGATION;
             continue;
         }
         if (text_equals(arg, "--time") || text_equals(arg, "-ftime-report")) {
@@ -1974,7 +1989,8 @@ static int parse_translation_unit(const CompilerOptions *options) {
     }
     after_parse = platform_get_monotonic_time_ns();
 
-    if (compiler_ir_optimize(&parser.ir) != 0) {
+    if ((!options->syntax_only || options->dump_ir || options->emit_assembly || options->compile_only) &&
+        compiler_ir_optimize(&parser.ir, options->disabled_optimizations) != 0) {
         if (should_close) {
             (void)platform_close(out_fd);
         }

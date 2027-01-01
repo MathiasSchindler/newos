@@ -82,6 +82,7 @@ static int parse_parameter_declaration(CompilerParser *parser, CompilerDeclarato
     parameter_type.is_function = 0;
     parameter_type.is_array = declarator.is_array;
     parameter_type.pointer_to_array = declarator.pointer_to_array;
+    parameter_type.is_volatile |= declarator.is_volatile;
     parameter_type.array_length = declarator.array_length;
     parameter_type.array_inner_length = declarator.array_inner_length;
     parameter_type.array_stride = declarator.array_stride;
@@ -345,25 +346,29 @@ static int apply_array_length_value(CompilerParser *parser,
             return -1;
         }
     } else if (pending_op == '/') {
-        if (value != 0) {
-            *term_io /= value;
+        if (value == 0 || (value == -1 && *term_io == LLONG_MIN)) {
+            set_error(parser, "invalid division in array bound");
+            return -1;
         }
+        *term_io /= value;
     } else if (pending_op == '<') {
         if (value < 0 || value >= 63) {
             set_error(parser, "array bound is too large");
             return -1;
         }
-        if (*term_io > (LLONG_MAX >> value)) {
+        if (*term_io < 0 || *term_io > (LLONG_MAX >> value)) {
             set_error(parser, "array bound is too large");
             return -1;
         }
         *term_io <<= value;
     } else if (pending_op == '>') {
-        if (value >= 0 && value < 63) {
-            *term_io >>= value;
+        if (value < 0 || value >= 64) {
+            set_error(parser, "invalid shift in array bound");
+            return -1;
         }
+        *term_io >>= value;
     } else if (pending_op == '-') {
-        if (checked_add_long_long(*sum_io, *term_io, &next_sum) != 0) {
+        if (value == LLONG_MIN || checked_add_long_long(*sum_io, *term_io, &next_sum) != 0) {
             set_error(parser, "array bound is too large");
             return -1;
         }
@@ -677,11 +682,6 @@ static int parse_direct_declarator(CompilerParser *parser, CompilerDeclarator *d
             if (array_value > 0ULL) {
                 if (!declarator->is_array && declarator->array_length == 0ULL) {
                     declarator->array_length = array_value;
-                } else if (declarator->array_length == 0ULL) {
-                    if (declarator->array_inner_length == 0ULL) {
-                        declarator->array_inner_length = array_value;
-                    }
-                    declarator->array_stride = array_value;
                 } else if (declarator->array_stride == 0ULL) {
                     if (declarator->array_inner_length == 0ULL) {
                         declarator->array_inner_length = array_value;
@@ -726,6 +726,7 @@ int parse_declarator(CompilerParser *parser, CompilerDeclarator *declarator, int
         while (current_is_keyword(parser, "const") ||
                current_is_keyword(parser, "volatile") ||
                current_is_keyword(parser, "restrict")) {
+            if (current_is_keyword(parser, "volatile")) declarator->is_volatile = 1;
             if (advance(parser) != 0) {
                 return -1;
             }
@@ -757,6 +758,7 @@ static int declare_symbol(
     symbol_type.is_function = declarator->is_function;
     symbol_type.is_array = declarator->is_array;
     symbol_type.pointer_to_array = declarator->pointer_to_array;
+    symbol_type.is_volatile |= declarator->is_volatile;
     symbol_type.array_length = declarator->array_length;
     symbol_type.array_inner_length = declarator->array_inner_length;
     symbol_type.array_stride = declarator->array_stride;
@@ -769,6 +771,7 @@ static int declare_symbol(
     }
 
     if (is_typedef) {
+        if (symbol_type.is_volatile) compiler_ir_mark_volatile(&parser->ir, declarator->name);
         if ((symbol_type.base == COMPILER_BASE_STRUCT || symbol_type.base == COMPILER_BASE_UNION) &&
             symbol_type.aggregate_name[0] == '\0') {
             rt_copy_string(symbol_type.aggregate_name, sizeof(symbol_type.aggregate_name), declarator->name);

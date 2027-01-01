@@ -469,7 +469,10 @@ static int emit_branch_false_compare(BackendState *state, const char *expr, cons
     if (lhs[0] == '\0' || rhs[0] == '\0') {
         return emit_branch_false_fallback(state, expr, label);
     }
-    if (branch_expr_is_double(state, lhs) || branch_expr_is_double(state, rhs)) {
+    if (branch_expr_is_double(state, lhs) || branch_expr_is_double(state, rhs) ||
+        text_contains(lookup_name_type_text(state, lhs), "__int128") ||
+        text_contains(expr, "__int128") ||
+        expr_text_looks_unsigned(state, lhs) != expr_text_looks_unsigned(state, rhs)) {
         return emit_branch_false_fallback(state, expr, label);
     }
     {

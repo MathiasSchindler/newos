@@ -1,18 +1,7 @@
 #include "ir_internal.h"
+#include <limits.h>
 
-static int ir_parse_conditional_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_logical_or_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_logical_and_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_bitor_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_bitxor_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_bitand_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_equality_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_relational_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_shift_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_additive_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_multiplicative_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_unary_expr(IrConstParser *parser, long long *value_out);
-static int ir_parse_primary_expr(IrConstParser *parser, long long *value_out);
+static int ir_parse_conditional_expr(IrConstParser *parser, IrInteger *value_out);
 
 static int ir_parse_punctuator_width(const char *cursor) {
     if ((cursor[0] == '<' && cursor[1] == '<' && cursor[2] == '=') ||
@@ -58,35 +47,32 @@ static int ir_parse_unsigned_value(const char *text, int base, unsigned long lon
         } else {
             break;
         }
-        if ((int)digit >= base) {
+        if ((int)digit >= base || value > (ULLONG_MAX - digit) / (unsigned int)base) {
             return -1;
         }
         value = value * (unsigned long long)base + (unsigned long long)digit;
         i += 1U;
     }
 
+    if (!i || text[i]) return -1;
     *value_out = value;
     return 0;
 }
 
-static int ir_parse_number_value(const char *text, long long *value_out) {
+static int ir_parse_number_value(const char *text, int uns, int wide, IrInteger *out) {
     unsigned long long magnitude = 0;
-    int negative = 0;
     int base = 10;
 
     if (text == 0 || text[0] == '\0') {
         return -1;
     }
-    if (*text == '-') {
-        negative = 1;
-        text += 1;
-    }
     if (text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        base = 16;
         if (ir_parse_unsigned_value(text + 2, 16, &magnitude) != 0) {
             return -1;
         }
     } else {
-        if (text[0] == '0' && text[1] >= '0' && text[1] <= '7') {
+        if (text[0] == '0' && text[1]) {
             base = 8;
         }
         if (ir_parse_unsigned_value(text, base, &magnitude) != 0) {
@@ -94,7 +80,12 @@ static int ir_parse_number_value(const char *text, long long *value_out) {
         }
     }
 
-    *value_out = negative ? -(long long)magnitude : (long long)magnitude;
+    if (!wide && magnitude <= INT_MAX) out->type = uns ? IR_UINT : IR_INT;
+    else if (!wide && magnitude <= UINT_MAX && (uns || base != 10)) out->type = IR_UINT;
+    else if (!uns && magnitude <= LLONG_MAX) out->type = IR_LONG;
+    else if (uns || base != 10) out->type = IR_ULONG;
+    else return -1;
+    out->value = (long long)magnitude;
     return 0;
 }
 
@@ -148,7 +139,8 @@ void ir_const_next(IrConstParser *parser) {
     parser->cursor = cursor;
     parser->current.kind = IR_CONST_TOKEN_EOF;
     parser->current.text[0] = '\0';
-    parser->current.number_value = 0;
+    parser->current.integer.value = 0;
+    parser->current.integer.type = IR_INT;
 
     if (*cursor == '\0') {
         return;
@@ -189,10 +181,18 @@ void ir_const_next(IrConstParser *parser) {
             }
         }
         parser->current.text[length] = '\0';
-        while (*cursor == 'u' || *cursor == 'U' || *cursor == 'l' || *cursor == 'L') {
-            cursor += 1;
+        int uns = *cursor == 'u' || *cursor == 'U';
+        if (uns) ++cursor;
+        int wide = *cursor == 'l' || *cursor == 'L';
+        if (wide) {
+            char suffix = *cursor++;
+            if (*cursor == suffix) ++cursor;
         }
-        if (ir_parse_number_value(parser->current.text, &parser->current.number_value) != 0) {
+        if (!uns && (*cursor == 'u' || *cursor == 'U')) {
+            uns = 1;
+            ++cursor;
+        }
+        if (ir_parse_number_value(parser->current.text, uns, wide, &parser->current.integer) != 0) {
             parser->current.kind = IR_CONST_TOKEN_INVALID;
         }
         parser->cursor = cursor;
@@ -218,7 +218,7 @@ void ir_const_next(IrConstParser *parser) {
         if (*cursor == '\'') {
             cursor += 1;
         }
-        parser->current.number_value = (long long)(unsigned char)ch;
+        parser->current.integer.value = (long long)(unsigned char)ch;
         parser->cursor = cursor;
         return;
     }
@@ -254,23 +254,20 @@ void ir_const_next(IrConstParser *parser) {
     parser->cursor = cursor + 1;
 }
 
-int ir_lookup_value(const IrOptimizerState *state, const char *name, long long *value_out) {
+int ir_lookup_value(const IrOptimizerState *state, const char *name, IrInteger *value_out) {
     size_t i;
 
-    if (ir_text_equals(name, "NULL")) {
-        *value_out = 0;
-        return 0;
-    }
+    if (!state) return -1;
 
     for (i = state->local_value_count; i > 0; --i) {
         if (ir_text_equals(state->local_values[i - 1U].name, name)) {
-            *value_out = state->local_values[i - 1U].value;
+            *value_out = state->local_values[i - 1U].integer;
             return 0;
         }
     }
     for (i = state->global_constant_count; i > 0; --i) {
         if (ir_text_equals(state->global_constants[i - 1U].name, name)) {
-            *value_out = state->global_constants[i - 1U].value;
+            *value_out = state->global_constants[i - 1U].integer;
             return 0;
         }
     }
@@ -278,59 +275,75 @@ int ir_lookup_value(const IrOptimizerState *state, const char *name, long long *
     return -1;
 }
 
-int ir_apply_binary_op(const char *op, long long lhs, long long rhs, long long *value_out) {
-    if (ir_text_equals(op, "*")) {
-        *value_out = lhs * rhs;
-    } else if (ir_text_equals(op, "/")) {
-        if (rhs == 0) {
-            return -1;
-        }
-        *value_out = lhs / rhs;
-    } else if (ir_text_equals(op, "%")) {
-        if (rhs == 0) {
-            return -1;
-        }
-        *value_out = lhs % rhs;
-    } else if (ir_text_equals(op, "+")) {
-        *value_out = lhs + rhs;
-    } else if (ir_text_equals(op, "-")) {
-        *value_out = lhs - rhs;
-    } else if (ir_text_equals(op, "<<")) {
-        *value_out = lhs << rhs;
-    } else if (ir_text_equals(op, ">>")) {
-        *value_out = (long long)(((unsigned long long)lhs) >> (unsigned int)rhs);
-    } else if (ir_text_equals(op, "<")) {
-        *value_out = lhs < rhs;
-    } else if (ir_text_equals(op, ">")) {
-        *value_out = lhs > rhs;
-    } else if (ir_text_equals(op, "<=")) {
-        *value_out = lhs <= rhs;
-    } else if (ir_text_equals(op, ">=")) {
-        *value_out = lhs >= rhs;
-    } else if (ir_text_equals(op, "==")) {
-        *value_out = lhs == rhs;
-    } else if (ir_text_equals(op, "!=")) {
-        *value_out = lhs != rhs;
-    } else if (ir_text_equals(op, "&")) {
-        *value_out = lhs & rhs;
-    } else if (ir_text_equals(op, "^")) {
-        *value_out = lhs ^ rhs;
-    } else if (ir_text_equals(op, "|")) {
-        *value_out = lhs | rhs;
-    } else if (ir_text_equals(op, "&&")) {
-        *value_out = (lhs != 0 && rhs != 0) ? 1 : 0;
-    } else if (ir_text_equals(op, "||")) {
-        *value_out = (lhs != 0 || rhs != 0) ? 1 : 0;
-    } else {
-        return -1;
-    }
+static IrIntegerType common_type(IrIntegerType a, IrIntegerType b) {
+    /* signed long represents every unsigned int on LP64. */
+    return a > b ? a : b;
+}
 
+static long long convert(unsigned long long bits, IrIntegerType type) {
+    if (type == IR_INT) return (int)bits;
+    if (type == IR_UINT) return (unsigned int)bits;
+    return (long long)bits;
+}
+
+int ir_apply_binary_op(const char *op, IrInteger left, IrInteger right, IrInteger *out) {
+    int shift = ir_text_equals(op, "<<") || ir_text_equals(op, ">>");
+    IrIntegerType type = shift ? left.type : common_type(left.type, right.type);
+    int uns = type == IR_UINT || type == IR_ULONG;
+    long long lhs = convert((unsigned long long)left.value, type);
+    long long rhs = shift ? right.value : convert((unsigned long long)right.value, type);
+    unsigned long long a = (unsigned long long)lhs, b = (unsigned long long)rhs;
+    unsigned long long bits;
+    long long limit = type == IR_INT ? INT_MAX : LLONG_MAX;
+    if (shift) {
+        if (b >= (type == IR_INT || type == IR_UINT ? 32U : 64U)) return -1;
+        if (*op == '<') {
+            if (!uns && (lhs < 0 || a > ((unsigned long long)limit >> b))) return -1;
+            bits = a << b;
+        } else bits = uns ? a >> b : (unsigned long long)(lhs >> b);
+    } else if (ir_text_equals(op, "+") || ir_text_equals(op, "-")) {
+        int add = *op == '+';
+        bits = add ? a + b : a - b;
+        if (!uns) {
+            unsigned long long sign = (unsigned long long)limit + 1U;
+            if ((a ^ bits) & (add ? ~(a ^ b) : a ^ b) & sign) return -1;
+        }
+    } else if (ir_text_equals(op, "*")) {
+        if (!uns) {
+            unsigned long long x = lhs < 0 ? 0ULL - a : a;
+            unsigned long long y = rhs < 0 ? 0ULL - b : b;
+            unsigned long long max = (unsigned long long)limit + ((lhs < 0) != (rhs < 0));
+            if (y && x > max / y) return -1;
+        }
+        bits = a * b;
+    } else if (ir_text_equals(op, "/") || ir_text_equals(op, "%")) {
+        if (!rhs || (!uns && lhs == -limit - 1 && rhs == -1)) return -1;
+        if (uns) bits = *op == '/' ? a / b : a % b;
+        else bits = (unsigned long long)(*op == '/' ? lhs / rhs : lhs % rhs);
+    } else if (ir_text_equals(op, "&")) bits = a & b;
+    else if (ir_text_equals(op, "^")) bits = a ^ b;
+    else if (ir_text_equals(op, "|")) bits = a | b;
+    else {
+        int cmp = uns ? (a > b) - (a < b) : (lhs > rhs) - (lhs < rhs);
+        type = IR_INT;
+        if (ir_text_equals(op, "<")) bits = cmp < 0;
+        else if (ir_text_equals(op, ">")) bits = cmp > 0;
+        else if (ir_text_equals(op, "<=")) bits = cmp <= 0;
+        else if (ir_text_equals(op, ">=")) bits = cmp >= 0;
+        else if (ir_text_equals(op, "==")) bits = cmp == 0;
+        else if (ir_text_equals(op, "!=")) bits = cmp != 0;
+        else if (ir_text_equals(op, "&&")) bits = left.value && right.value;
+        else if (ir_text_equals(op, "||")) bits = left.value || right.value;
+        else return -1;
+    }
+    out->type = type;
+    out->value = convert(bits, type);
     return 0;
 }
 
-static int ir_parse_primary_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_primary_expr(IrConstParser *parser, IrInteger *value_out) {
     if (parser->current.kind == IR_CONST_TOKEN_NUMBER || parser->current.kind == IR_CONST_TOKEN_CHAR) {
-        *value_out = parser->current.number_value;
+        *value_out = parser->current.integer;
         ir_const_next(parser);
         return 0;
     }
@@ -355,7 +368,7 @@ static int ir_parse_primary_expr(IrConstParser *parser, long long *value_out) {
     return -1;
 }
 
-static int ir_parse_unary_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_unary_expr(IrConstParser *parser, IrInteger *value_out) {
     char op[4];
 
     if (parser->current.kind == IR_CONST_TOKEN_PUNCT &&
@@ -369,11 +382,13 @@ static int ir_parse_unary_expr(IrConstParser *parser, long long *value_out) {
             return -1;
         }
         if (ir_text_equals(op, "-")) {
-            *value_out = -*value_out;
+            IrInteger zero = {0, IR_INT};
+            return ir_apply_binary_op("-", zero, *value_out, value_out);
         } else if (ir_text_equals(op, "!")) {
-            *value_out = (*value_out == 0) ? 1 : 0;
+            value_out->type = IR_INT;
+            value_out->value = !value_out->value;
         } else if (ir_text_equals(op, "~")) {
-            *value_out = ~*value_out;
+            value_out->value = convert(~(unsigned long long)value_out->value, value_out->type);
         }
         return 0;
     }
@@ -381,7 +396,7 @@ static int ir_parse_unary_expr(IrConstParser *parser, long long *value_out) {
     return ir_parse_primary_expr(parser, value_out);
 }
 
-static int ir_parse_multiplicative_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_multiplicative_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_unary_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -391,7 +406,7 @@ static int ir_parse_multiplicative_expr(IrConstParser *parser, long long *value_
             ir_text_equals(parser->current.text, "/") ||
             ir_text_equals(parser->current.text, "%"))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
         rt_copy_string(op, sizeof(op), parser->current.text);
         ir_const_next(parser);
         if (ir_parse_unary_expr(parser, &rhs) != 0 || ir_apply_binary_op(op, *value_out, rhs, value_out) != 0) {
@@ -402,7 +417,7 @@ static int ir_parse_multiplicative_expr(IrConstParser *parser, long long *value_
     return 0;
 }
 
-static int ir_parse_additive_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_additive_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_multiplicative_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -410,7 +425,7 @@ static int ir_parse_additive_expr(IrConstParser *parser, long long *value_out) {
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT &&
            (ir_text_equals(parser->current.text, "+") || ir_text_equals(parser->current.text, "-"))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
         rt_copy_string(op, sizeof(op), parser->current.text);
         ir_const_next(parser);
         if (ir_parse_multiplicative_expr(parser, &rhs) != 0 || ir_apply_binary_op(op, *value_out, rhs, value_out) != 0) {
@@ -421,7 +436,7 @@ static int ir_parse_additive_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_shift_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_shift_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_additive_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -429,7 +444,7 @@ static int ir_parse_shift_expr(IrConstParser *parser, long long *value_out) {
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT &&
            (ir_text_equals(parser->current.text, "<<") || ir_text_equals(parser->current.text, ">>"))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
         rt_copy_string(op, sizeof(op), parser->current.text);
         ir_const_next(parser);
         if (ir_parse_additive_expr(parser, &rhs) != 0 || ir_apply_binary_op(op, *value_out, rhs, value_out) != 0) {
@@ -440,7 +455,7 @@ static int ir_parse_shift_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_relational_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_relational_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_shift_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -451,7 +466,7 @@ static int ir_parse_relational_expr(IrConstParser *parser, long long *value_out)
             ir_text_equals(parser->current.text, "<=") ||
             ir_text_equals(parser->current.text, ">="))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
         rt_copy_string(op, sizeof(op), parser->current.text);
         ir_const_next(parser);
         if (ir_parse_shift_expr(parser, &rhs) != 0 || ir_apply_binary_op(op, *value_out, rhs, value_out) != 0) {
@@ -462,7 +477,7 @@ static int ir_parse_relational_expr(IrConstParser *parser, long long *value_out)
     return 0;
 }
 
-static int ir_parse_equality_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_equality_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_relational_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -470,7 +485,7 @@ static int ir_parse_equality_expr(IrConstParser *parser, long long *value_out) {
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT &&
            (ir_text_equals(parser->current.text, "==") || ir_text_equals(parser->current.text, "!="))) {
         char op[4];
-        long long rhs;
+        IrInteger rhs;
         rt_copy_string(op, sizeof(op), parser->current.text);
         ir_const_next(parser);
         if (ir_parse_relational_expr(parser, &rhs) != 0 || ir_apply_binary_op(op, *value_out, rhs, value_out) != 0) {
@@ -481,13 +496,13 @@ static int ir_parse_equality_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_bitand_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_bitand_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_equality_expr(parser, value_out) != 0) {
         return -1;
     }
 
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT && ir_text_equals(parser->current.text, "&")) {
-        long long rhs;
+        IrInteger rhs;
         ir_const_next(parser);
         if (ir_parse_equality_expr(parser, &rhs) != 0 || ir_apply_binary_op("&", *value_out, rhs, value_out) != 0) {
             return -1;
@@ -497,13 +512,13 @@ static int ir_parse_bitand_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_bitxor_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_bitxor_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_bitand_expr(parser, value_out) != 0) {
         return -1;
     }
 
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT && ir_text_equals(parser->current.text, "^")) {
-        long long rhs;
+        IrInteger rhs;
         ir_const_next(parser);
         if (ir_parse_bitand_expr(parser, &rhs) != 0 || ir_apply_binary_op("^", *value_out, rhs, value_out) != 0) {
             return -1;
@@ -513,7 +528,7 @@ static int ir_parse_bitxor_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_bitor_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_bitor_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_bitxor_expr(parser, value_out) != 0) {
         return -1;
     }
@@ -521,7 +536,7 @@ static int ir_parse_bitor_expr(IrConstParser *parser, long long *value_out) {
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT &&
            ir_text_equals(parser->current.text, "|") &&
            !ir_text_equals(parser->current.text, "||")) {
-        long long rhs;
+        IrInteger rhs;
         ir_const_next(parser);
         if (ir_parse_bitxor_expr(parser, &rhs) != 0 || ir_apply_binary_op("|", *value_out, rhs, value_out) != 0) {
             return -1;
@@ -531,13 +546,13 @@ static int ir_parse_bitor_expr(IrConstParser *parser, long long *value_out) {
     return 0;
 }
 
-static int ir_parse_logical_and_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_logical_and_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_bitor_expr(parser, value_out) != 0) {
         return -1;
     }
 
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT && ir_text_equals(parser->current.text, "&&")) {
-        long long rhs;
+        IrInteger rhs;
         ir_const_next(parser);
         if (ir_parse_bitor_expr(parser, &rhs) != 0 || ir_apply_binary_op("&&", *value_out, rhs, value_out) != 0) {
             return -1;
@@ -547,13 +562,13 @@ static int ir_parse_logical_and_expr(IrConstParser *parser, long long *value_out
     return 0;
 }
 
-static int ir_parse_logical_or_expr(IrConstParser *parser, long long *value_out) {
+static int ir_parse_logical_or_expr(IrConstParser *parser, IrInteger *value_out) {
     if (ir_parse_logical_and_expr(parser, value_out) != 0) {
         return -1;
     }
 
     while (parser->current.kind == IR_CONST_TOKEN_PUNCT && ir_text_equals(parser->current.text, "||")) {
-        long long rhs;
+        IrInteger rhs;
         ir_const_next(parser);
         if (ir_parse_logical_and_expr(parser, &rhs) != 0 || ir_apply_binary_op("||", *value_out, rhs, value_out) != 0) {
             return -1;
@@ -563,9 +578,15 @@ static int ir_parse_logical_or_expr(IrConstParser *parser, long long *value_out)
     return 0;
 }
 
-static int ir_parse_conditional_expr(IrConstParser *parser, long long *value_out) {
-    long long true_value;
-    long long false_value;
+IrInteger ir_select_integer(long long condition, IrInteger yes, IrInteger no) {
+    IrInteger result;
+    result.type = common_type(yes.type, no.type);
+    result.value = convert(condition ? yes.value : no.value, result.type);
+    return result;
+}
+
+static int ir_parse_conditional_expr(IrConstParser *parser, IrInteger *value_out) {
+    IrInteger true_value, false_value;
 
     if (ir_parse_logical_or_expr(parser, value_out) != 0) {
         return -1;
@@ -583,13 +604,13 @@ static int ir_parse_conditional_expr(IrConstParser *parser, long long *value_out
         if (ir_parse_conditional_expr(parser, &false_value) != 0) {
             return -1;
         }
-        *value_out = (*value_out != 0) ? true_value : false_value;
+        *value_out = ir_select_integer(value_out->value, true_value, false_value);
     }
 
     return 0;
 }
 
-int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out) {
+int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out) {
     IrConstParser parser;
 
     parser.cursor = expr != 0 ? expr : "";
@@ -603,4 +624,11 @@ int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *st
     }
 
     return parser.current.kind == IR_CONST_TOKEN_EOF ? 0 : -1;
+}
+
+int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out) {
+    IrInteger integer;
+    if (ir_evaluate_integer(expr, state, &integer)) return -1;
+    *value_out = integer.value;
+    return 0;
 }

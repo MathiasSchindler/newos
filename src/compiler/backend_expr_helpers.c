@@ -446,6 +446,10 @@ void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size
             } else {
                 rt_copy_string(buffer, buffer_size, "unsigned long");
             }
+        } else if (parser->current.kind == EXPR_TOKEN_NUMBER &&
+                   (text_contains(parser->current.text, "l") || text_contains(parser->current.text, "L") ||
+                    parser->current.number_value > 2147483647LL)) {
+            rt_copy_string(buffer, buffer_size, "long");
         } else {
             rt_copy_string(buffer, buffer_size, "int");
         }

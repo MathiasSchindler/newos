@@ -19,33 +19,45 @@ int backend_parse_double_literal_bits(const char *text, long long *bits_out) {
     if (text == 0 || bits_out == 0) {
         return -1;
     }
-    while (*text >= '0' && *text <= '9') {
-        value = value * 10.0 + (double)(*text - '0');
+    int hex = text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    int radix = hex ? 16 : 10;
+    if (hex) text += 2;
+    int digit;
+    int digits = 0;
+    while ((digit = hex_digit_value(*text)) >= 0 && digit < radix) {
+        value = value * radix + digit;
+        ++digits;
         text += 1;
     }
     if (*text == '.') {
         text += 1;
-        while (*text >= '0' && *text <= '9') {
-            value += (double)(*text - '0') * fraction;
-            fraction *= 0.1;
+        if (hex) fraction = 0.0625;
+        while ((digit = hex_digit_value(*text)) >= 0 && digit < radix) {
+            value += digit * fraction;
+            fraction *= hex ? 0.0625 : 0.1;
+            ++digits;
             text += 1;
         }
     }
-    if (*text == 'e' || *text == 'E') {
+    if (!digits) return -1;
+    if (hex ? (*text == 'p' || *text == 'P') : (*text == 'e' || *text == 'E')) {
         text += 1;
         if (*text == '+' || *text == '-') {
             exponent_negative = *text == '-';
             text += 1;
         }
+        if (*text < '0' || *text > '9') return -1;
         while (*text >= '0' && *text <= '9') {
+            if (exponent > 4096) return -1;
             exponent = exponent * 10 + (int)(*text - '0');
             text += 1;
         }
         while (exponent > 0) {
-            value = exponent_negative ? value / 10.0 : value * 10.0;
+            double factor = hex ? 2.0 : 10.0;
+            value = exponent_negative ? value / factor : value * factor;
             exponent -= 1;
         }
-    }
+    } else if (hex) return -1;
     if (*text == 'f' || *text == 'F' || *text == 'l' || *text == 'L') {
         text += 1;
     }
@@ -193,6 +205,17 @@ static int copy_pointer_to_array_element_type(const char *base_type, char *buffe
 int backend_type_access_size(const char *type_text, int word_index) {
     BackendTypeInfo info = analyze_backend_type(type_text);
 
+    if (starts_with(info.text, "unsigned int:")) {
+        const char *p = info.text + 13;
+        int offset = 0;
+        int width = 0;
+        while (*p >= '0' && *p <= '9' && offset < 32) offset = offset * 10 + *p++ - '0';
+        if (*p == ':') {
+            ++p;
+            while (*p >= '0' && *p <= '9' && width < 32) width = width * 10 + *p++ - '0';
+            if (!*p && width > 0 && offset + width <= 32) return BACKEND_BIT_FIELD(offset, width);
+        }
+    }
     if (info.text[0] == '\0') {
         return word_index ? 0 : -1;
     }
@@ -821,7 +844,8 @@ long long backend_type_storage_bytes(const BackendState *state, const char *type
     }
 
     if (info.has_pointer) {
-        return backend_stack_slot_size(state);
+        /* All supported ABIs have 64-bit pointers, even with 16-byte stack slots. */
+        return 8;
     }
     aggregate_size = named_aggregate_element_size(state, type);
     if (aggregate_size > 0) {

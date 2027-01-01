@@ -239,7 +239,7 @@ int parse_signed_value(const char *text, long long *value_out) {
         return -1;
     }
 
-    *value_out = negative ? -(long long)magnitude : (long long)magnitude;
+    *value_out = (long long)(negative ? 0ULL - magnitude : magnitude);
     return 0;
 }
 
@@ -638,7 +638,24 @@ int emit_load_from_address_into_register(BackendState *state, const char *addres
     return emit_instruction(state, line);
 }
 
+static int field_immediate(BackendState *state, const char *prefix, unsigned int value, const char *suffix) {
+    char line[64];
+    rt_copy_string(line, sizeof(line), prefix);
+    rt_unsigned_to_string(value, line + rt_strlen(line), sizeof(line) - rt_strlen(line));
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), suffix);
+    return emit_instruction(state, line);
+}
+
 int emit_load_from_address_register(BackendState *state, const char *reg, int byte_value) {
+    if (byte_value >= BACKEND_BIT_FIELD(0, 1)) {
+        int arm = backend_is_aarch64(state);
+        unsigned int offset = BACKEND_BIT_OFFSET(byte_value);
+        unsigned int width = BACKEND_BIT_WIDTH(byte_value);
+        if (emit_load_from_address_into_register(state, reg, arm ? "x0" : "%rax", 4)) return -1;
+        if (offset && field_immediate(state, arm ? "lsr w0, w0, #" : "shrl $", offset, arm ? "" : ", %eax")) return -1;
+        if (width == 32) return 0;
+        return field_immediate(state, arm ? "and w0, w0, #" : "andl $", (1U << width) - 1, arm ? "" : ", %eax");
+    }
     return emit_load_from_address_into_register(state, reg, backend_is_aarch64(state) ? "x0" : "%rax", byte_value);
 }
 
@@ -718,6 +735,7 @@ static int backend_local_can_use_block_cache(const BackendState *state, int loca
     return !backend_is_aarch64(state) &&
            local_index >= 0 &&
            local_index < (int)state->local_count &&
+           !compiler_ir_mentions_volatile(state->ir, state->locals[local_index].name) &&
            state->locals[local_index].cached_register < 0 &&
            !state->locals[local_index].static_storage &&
            !state->locals[local_index].is_array;
@@ -825,6 +843,29 @@ int emit_store_to_address_register(BackendState *state, const char *reg, int byt
 }
 
 int emit_pop_address_and_store(BackendState *state, int byte_value) {
+    if (byte_value >= BACKEND_BIT_FIELD(0, 1)) {
+        unsigned int offset = BACKEND_BIT_OFFSET(byte_value);
+        unsigned int width = BACKEND_BIT_WIDTH(byte_value);
+        unsigned int mask = (unsigned int)((1ULL << width) - 1);
+        backend_invalidate_block_cache(state);
+        if (backend_is_aarch64(state)) {
+            if (emit_pop_to_register(state, "x1")) return -1;
+            if (width == 32) return emit_instruction(state, "str w0, [x1]");
+            if (field_immediate(state, "and w0, w0, #", mask, "") ||
+                emit_instruction(state, "ldr w2, [x1]") ||
+                field_immediate(state, "and w2, w2, #", ~(mask << offset), "") ||
+                field_immediate(state, "orr w2, w2, w0, lsl #", offset, "")) return -1;
+            return emit_instruction(state, "str w2, [x1]");
+        }
+        if (emit_pop_to_register(state, "%rcx") ||
+            field_immediate(state, "andl $", mask, ", %eax") ||
+            emit_instruction(state, "movl %eax, %edx") ||
+            field_immediate(state, "shll $", offset, ", %edx") ||
+            emit_instruction(state, "movl (%rcx), %r8d") ||
+            field_immediate(state, "andl $", ~(mask << offset), ", %r8d") ||
+            emit_instruction(state, "orl %edx, %r8d")) return -1;
+        return emit_instruction(state, "movl %r8d, (%rcx)");
+    }
     backend_invalidate_block_cache(state);
     return emit_pop_to_register(state, backend_is_aarch64(state) ? "x1" : "%rcx") == 0 &&
            emit_store_to_address_register(state, backend_is_aarch64(state) ? "x1" : "%rcx", byte_value) == 0 ? 0 : -1;

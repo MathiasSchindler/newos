@@ -29,6 +29,8 @@ typedef struct {
     char name[COMPILER_SYMBOL_NAME_CAPACITY];
     CompilerType type;
     unsigned short layout_id;
+    unsigned char bit_offset;
+    unsigned char bit_width;
     unsigned long long offset_bytes;
     unsigned long long size_bytes;
 } CompilerAggregateField;

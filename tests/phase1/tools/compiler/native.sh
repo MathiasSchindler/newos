@@ -1990,7 +1990,6 @@ EOF
 
 compile_and_check_native "$WORK_DIR/u32_shift_widens_after_wrap.c" "$WORK_DIR/u32_shift_widens_after_wrap_bin" "0" "compiler widened unsigned 32-bit shift results before wrapping"
 
-if [ "$RUN_TARGET" = "linux-x86_64" ]; then
 cat > "$WORK_DIR/atomic_builtins.c" <<'EOF'
 int main(void) {
     int value = 1;
@@ -2033,7 +2032,6 @@ int main(void) {
 EOF
 
 compile_and_check_native "$WORK_DIR/atomic_member_width.c" "$WORK_DIR/atomic_member_width_bin" "0" "compiler widened a 32-bit member compare-exchange"
-fi
 
 cat > "$WORK_DIR/char_escape_folding.c" <<'EOF'
 int main(void) {

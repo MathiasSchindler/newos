@@ -567,6 +567,8 @@ void compiler_parser_init(CompilerParser *parser, const CompilerSource *source, 
             rt_strcmp(builtin_types[i], "time_t") == 0 ||
             rt_strcmp(builtin_types[i], "usize") == 0) {
             type.scalar_bytes = 8U;
+            type.is_unsigned = rt_strcmp(builtin_types[i], "size_t") == 0 ||
+                               rt_strcmp(builtin_types[i], "uintptr_t") == 0;
         } else if (rt_strcmp(builtin_types[i], "FILE") == 0 ||
                    rt_strcmp(builtin_types[i], "DIR") == 0) {
             type.base = COMPILER_BASE_STRUCT;

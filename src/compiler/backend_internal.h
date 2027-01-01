@@ -34,6 +34,7 @@ typedef struct {
     int callret_bytes;
     int has_call;
     unsigned long long unused_param_mask;
+    unsigned long long wide_param_mask;
     unsigned long long cached_param_mask;
     unsigned long long cached_local_mask;
     int cached_param_count;
@@ -156,7 +157,8 @@ typedef enum {
     EXPR_TOKEN_NUMBER,
     EXPR_TOKEN_CHAR,
     EXPR_TOKEN_STRING,
-    EXPR_TOKEN_PUNCT
+    EXPR_TOKEN_PUNCT,
+    EXPR_TOKEN_INVALID
 } ExprTokenKind;
 
 typedef struct {
@@ -202,6 +204,7 @@ int add_function_name(BackendState *state, const char *name, int global, const c
 int should_prefer_word_index(const char *name, const char *type_text);
 int is_function_name(const BackendState *state, const char *name);
 int function_returns_object(const BackendState *state, const char *name);
+unsigned long long function_wide_parameters(const BackendState *state, const char *name);
 const char *function_return_type(const BackendState *state, const char *name);
 int find_global(const BackendState *state, const char *name);
 int find_constant(const BackendState *state, const char *name);
@@ -237,6 +240,11 @@ void backend_invalidate_block_cache_name(BackendState *state, const char *name);
 int backend_seed_block_cache_from_register(BackendState *state, int local_index, const char *src_reg);
 int emit_store_to_address_register(BackendState *state, const char *reg, int byte_value);
 int emit_pop_address_and_store(BackendState *state, int byte_value);
+/* Scalar access widths are at most 8. Bit-field accesses also encode
+   the start and width within an unsigned 32-bit allocation unit. */
+#define BACKEND_BIT_FIELD(offset, width) (((width) << 8) | (offset))
+#define BACKEND_BIT_WIDTH(access) ((access) >> 8)
+#define BACKEND_BIT_OFFSET(access) ((access) & 255)
 int backend_type_access_size(const char *type_text, int word_index);
 int backend_parse_double_literal_bits(const char *text, long long *bits_out);
 char backend_decode_escaped_char(const char **cursor_inout);

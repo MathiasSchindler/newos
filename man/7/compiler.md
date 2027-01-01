@@ -60,6 +60,16 @@ control-flow before any backend-specific assembly is emitted. Backend code
 generation also applies small target-specific instruction selections, such as
 shift-based scaling for power-of-two pointer offsets.
 
+There is one default optimization pipeline, including for `-O0`. Diagnostic
+switches `-fno-inline` and `-fno-constant-propagation` apply both to individual
+inputs and to the combined `-flto` pass. A syntax-only invocation skips it.
+The integer folder models LP64 signed and unsigned arithmetic and declines
+unsafe folds. Indirect writes invalidate local facts. The textual IR tracks
+potentially volatile names conservatively, so a shadowed name or hash
+collision may inhibit a rewrite without disabling unrelated optimizations.
+Object layout uses eight-byte pointers on both architectures, independently
+of the stack slots used for temporary values.
+
 ## SELF-HOSTING STAGES
 
 The practical progression looks like this:

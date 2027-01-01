@@ -197,7 +197,7 @@ static int emit_data_integer(BackendState *state, int size_bytes, long long valu
     rt_copy_string(line, sizeof(line), directive);
     if (value < 0) {
         rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "-");
-        rt_unsigned_to_string((unsigned long long)(-value), digits, sizeof(digits));
+        rt_unsigned_to_string(0ULL - (unsigned long long)value, digits, sizeof(digits));
     } else {
         rt_unsigned_to_string((unsigned long long)value, digits, sizeof(digits));
     }
@@ -585,7 +585,7 @@ int decl_alignment_bytes(const BackendState *state, const char *type_text) {
     char element_type[128];
 
     if (backend_type_is_pointer_like(type)) {
-        return backend_stack_slot_size(state);
+        return 8;
     }
 
     while (*open != '\0' && *open != '[') {
@@ -608,11 +608,10 @@ int decl_alignment_bytes(const BackendState *state, const char *type_text) {
     if (text_contains(type, "short")) {
         return 2;
     }
+    if (text_contains(type, "__int128")) return 16;
+    if (text_contains(type, "long") || text_contains(type, "double")) return 8;
     if (text_contains(type, "int") || starts_with(type, "enum")) {
         return 4;
-    }
-    if (text_contains(type, "long") || text_contains(type, "double")) {
-        return backend_stack_slot_size(state);
     }
     if (starts_with(type, "struct") || starts_with(type, "union")) {
         return backend_stack_slot_size(state);
@@ -700,6 +699,7 @@ static unsigned long long count_string_initializer_bytes(const char *expr) {
 static unsigned long long count_top_level_initializer_items(const char *expr) {
     const char *cursor = skip_spaces(expr != 0 ? expr : "");
     unsigned long long count = 0ULL;
+    unsigned long long maximum = 0ULL;
     int brace_depth = 0;
     int paren_depth = 0;
     int bracket_depth = 0;
@@ -780,6 +780,17 @@ static unsigned long long count_top_level_initializer_items(const char *expr) {
             continue;
         }
         if (*cursor == '[') {
+            if (brace_depth == 1 && !paren_depth && !bracket_depth && !saw_item) {
+                ExprParser parser;
+                parser.state = 0;
+                parser.cursor = cursor + 1;
+                expr_next(&parser);
+                if ((parser.current.kind == EXPR_TOKEN_CHAR || parser.current.kind == EXPR_TOKEN_NUMBER) &&
+                    parser.current.number_value >= 0 && parser.current.number_value < BACKEND_MAX_OBJECT_STACK_BYTES) {
+                    if (count > maximum) maximum = count;
+                    count = (unsigned long long)parser.current.number_value;
+                }
+            }
             saw_item = 1;
             bracket_depth += 1;
             cursor += 1;
@@ -796,7 +807,7 @@ static unsigned long long count_top_level_initializer_items(const char *expr) {
         cursor += 1;
     }
 
-    return count;
+    return count > maximum ? count : maximum;
 }
 
 void maybe_apply_array_initializer_length(char *type_text, size_t type_text_size, const char *expr) {

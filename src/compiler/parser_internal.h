@@ -10,6 +10,7 @@ typedef struct {
     int is_array;
     int pointer_to_array;
     int pointer_depth;
+    int is_volatile;
     unsigned long long array_length;
     unsigned long long array_inner_length;
     unsigned long long array_stride;

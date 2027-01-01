@@ -180,6 +180,7 @@ TOOL_SOURCES := $(addprefix src/tools/,$(addsuffix .c,$(TOOL_SOURCE_TOOLS)))
 COMPILER_SOURCES := $(shell grep -oE '"src/compiler/[^"]+\.c"' src/compiler/source_manifest.h | tr -d '"')
 COMPILER_IMPL_INCLUDES := \
 	src/compiler/backend_internal.h \
+	src/compiler/ir_internal.h \
 	src/compiler/parser_internal.h \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
@@ -320,6 +321,10 @@ NEWOS_TEST_BUILD_DIR ?= $(TEST_FREESTANDING_BUILD_DIR)
 .PHONY: test-phase1 benchmark-startup benchmark-startup-cold benchmark-launch benchmark-loader
 test-phase1:
 	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" PHASE1_JOBS=$(PHASE1_JOBS) sh tests/phase1/run_phase1_tests.sh $(PHASE1_FILTER)
+
+.PHONY: test-compiler-differential
+test-compiler-differential: $(NEWOS_TEST_BUILD_DIR)/ncc
+	python3 tests/compiler/differential.py "$(NEWOS_TEST_BUILD_DIR)/ncc"
 
 benchmark-startup:
 	NEWOS_TEST_BUILD_DIR="$(abspath $(NEWOS_TEST_BUILD_DIR))" sh tests/benchmarks/startup.sh
@@ -550,6 +555,7 @@ MACOS_PGPQUERY_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_PGPQUERY_SOU
 MACOS_PDF_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_PDF_SOURCES) $(MACOS_PLATFORM_SOURCES))
 MACOS_XML_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_XML_SOURCES) $(MACOS_PLATFORM_SOURCES))
 MACOS_NCC_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_NCC_SOURCES) src/platform/macos/freestanding.c $(MACOS_RUNTIME_SHIM_SOURCE) $(MACOS_PROFILE_RUNTIME_SOURCE))
+$(call macos_objects,$(COMPILER_SOURCES)): $(COMPILER_IMPL_INCLUDES) src/compiler/ir.h src/compiler/parser.h src/compiler/semantic.h
 MACOS_SSH_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_SSH_SOURCES) src/platform/macos/freestanding.c $(MACOS_RUNTIME_SHIM_SOURCE) $(MACOS_PROFILE_RUNTIME_SOURCE))
 MACOS_SSHD_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_SSHD_SOURCES) src/platform/macos/freestanding.c $(MACOS_RUNTIME_SHIM_SOURCE) $(MACOS_PROFILE_RUNTIME_SOURCE))
 MACOS_HTTPD_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_HTTPD_SOURCES) src/platform/macos/freestanding.c $(MACOS_RUNTIME_SHIM_SOURCE) $(MACOS_PROFILE_RUNTIME_SOURCE))

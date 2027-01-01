@@ -7,9 +7,19 @@
 #define COMPILER_IR_TRACKED_VALUE_CAPACITY 256
 #define COMPILER_IR_INITIAL_LINE_CAPACITY 1024U
 
+/* All targets are LP64. Narrow objects promote to int before arithmetic. */
+typedef enum {
+    IR_INT, IR_UINT, IR_LONG, IR_ULONG
+} IrIntegerType;
+
+typedef struct {
+    long long value;
+    IrIntegerType type;
+} IrInteger;
+
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
-    long long value;
+    IrInteger integer;
 } IrTrackedValue;
 
 typedef struct {
@@ -17,6 +27,9 @@ typedef struct {
     size_t global_constant_count;
     IrTrackedValue local_values[COMPILER_IR_TRACKED_VALUE_CAPACITY];
     size_t local_value_count;
+    const CompilerIr *ir;
+    size_t position;
+    unsigned int disabled;
 } IrOptimizerState;
 
 typedef enum {
@@ -31,7 +44,7 @@ typedef enum {
 typedef struct {
     IrConstTokenKind kind;
     char text[COMPILER_IR_NAME_CAPACITY];
-    long long number_value;
+    IrInteger integer;
 } IrConstToken;
 
 typedef struct {
@@ -45,8 +58,10 @@ int ir_starts_with(const char *text, const char *prefix);
 const char *ir_skip_spaces(const char *text);
 int ir_is_identifier_char(char ch);
 void ir_const_next(IrConstParser *parser);
-int ir_lookup_value(const IrOptimizerState *state, const char *name, long long *value_out);
-int ir_apply_binary_op(const char *op, long long lhs, long long rhs, long long *value_out);
+int ir_lookup_value(const IrOptimizerState *state, const char *name, IrInteger *value_out);
+int ir_apply_binary_op(const char *op, IrInteger lhs, IrInteger rhs, IrInteger *value_out);
+IrInteger ir_select_integer(long long condition, IrInteger yes, IrInteger no);
+int ir_evaluate_integer(const char *expr, const IrOptimizerState *state, IrInteger *value_out);
 int ir_evaluate_constant_expression(const char *expr, const IrOptimizerState *state, long long *value_out);
 
 #endif

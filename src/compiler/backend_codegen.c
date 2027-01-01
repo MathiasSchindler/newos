@@ -936,11 +936,14 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 int used_param = 1;
 
                 if (names_equal(storage, "param")) {
+                    if (function_info && current_param_index < 64 && text_contains(type_text, "__int128") &&
+                        !text_contains(type_text, "*") && !text_contains(type_text, "["))
+                        function_info->wide_param_mask |= 1ULL << current_param_index;
                     used_param = parameter_is_used_after_decl(ir, i, name);
                     if (!used_param && function_info != 0 && current_param_index < 64) {
                         function_info->unused_param_mask |= 1ULL << (unsigned int)current_param_index;
                     }
-                    if (used_param && function_info != 0 && current_param_index < 64 && function_info->cached_param_count < 5 &&
+                    if (!compiler_ir_mentions_volatile(ir, name) && used_param && function_info != 0 && current_param_index < 64 && function_info->cached_param_count < 5 &&
                         (parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index) ||
                          indirect_parameter_can_use_cached_register(state, ir, i, current_function, name, type_text, current_param_index))) {
                         function_info->cached_param_mask |= 1ULL << (unsigned int)current_param_index;
@@ -953,7 +956,7 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                 if (names_equal(storage, "param") && !used_param) {
                     continue;
                 }
-                if (names_equal(storage, "local") && function_info != 0 && current_local_index < 64 &&
+                if (!compiler_ir_mentions_volatile(ir, name) && names_equal(storage, "local") && function_info != 0 && current_local_index < 64 &&
                     function_info->cached_param_count + function_info->cached_local_count < 5 &&
                     local_can_use_cached_register(state, ir, i, name, type_text)) {
                     function_info->cached_local_mask |= 1ULL << (unsigned int)current_local_index;
@@ -1568,6 +1571,35 @@ static int emit_decl_instruction(BackendState *state, const char *line) {
         int double_param = text_contains(type_text, "double") &&
                    !text_contains(type_text, "*") && !text_contains(type_text, "[");
 
+        if (text_contains(type_text, "__int128") && !pointer_depth && !text_contains(type_text, "[")) {
+            if (backend_is_aarch64(state) && !backend_is_darwin(state)) index = (index + 1) & ~1;
+            if (index + 1 >= backend_register_arg_limit(state)) {
+                backend_set_error(state->backend, "stack __int128 parameters are not supported");
+                return -1;
+            }
+            state->gpr_param_count = index + 2;
+            ++state->param_count;
+            if (function_info && source_param_index >= 0 && source_param_index < 64 &&
+                (function_info->unused_param_mask & (1ULL << source_param_index))) return 0;
+            if (allocate_local(state, name, type_text, 16, 0, 0, 0, 1)) return -1;
+            int offset = state->locals[find_local(state, name)].offset;
+            if (backend_is_aarch64(state)) {
+                if (emit_local_address(state, offset, "x10")) return -1;
+                rt_copy_string(asm_line, sizeof(asm_line), "stp x0, x1, [x10]");
+                asm_line[5] = (char)('0' + index);
+                asm_line[9] = (char)('1' + index);
+                return emit_instruction(state, asm_line);
+            }
+            if (emit_local_address(state, offset, "%r11")) return -1;
+            for (int i = 0; i < 2; ++i) {
+                rt_copy_string(asm_line, sizeof(asm_line), "movq ");
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line), x86_arg_regs[index + i]);
+                rt_copy_string(asm_line + rt_strlen(asm_line), sizeof(asm_line) - rt_strlen(asm_line),
+                               i ? ", 8(%r11)" : ", (%r11)");
+                if (emit_instruction(state, asm_line)) return -1;
+            }
+            return 0;
+        }
         if (function_info != 0 && source_param_index >= 0 && source_param_index < 64 &&
             (function_info->unused_param_mask & (1ULL << (unsigned int)source_param_index)) != 0ULL) {
             state->param_count += 1;
