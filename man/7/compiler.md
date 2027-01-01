@@ -140,6 +140,12 @@ their normal evaluation path.
 
 The AArch64 emitter combines temporary stack transfers with pre/post-indexed
 address updates and uses unscaled loads and stores for nearby frame slots.
+The general expression evaluator holds pending scalar values and addresses
+in `x5`-`x7`. Deeper nesting spills to aligned slots. Calls and exclusive
+atomic updates save and restore live temporaries separately from ABI slots.
+Constant subscripts can use direct byte offsets. The AArch64 target defines
+`__NCC_UNALIGNED_WORD__` for the runtime's byte-aligned, aliasing scalar
+word accesses. This does not advertise general NEON intrinsic support.
 Constant materialization chooses a zero or inverted initial halfword and
 patches only the remaining differing halfwords. When the frame consists of
 callee saves alone, paired stores and loads also adjust the stack pointer.
@@ -148,6 +154,11 @@ Framed functions with multiple returns share their restore sequence.
 `signature` records the fixed parameter classes for direct calls. AArch64
 uses separate integer and binary64 register banks and packs overflow
 arguments by declared width on Darwin or in eight-byte Linux slots.
+The backend plans eligible fixed arguments before emitting them, reserving
+each assigned register so later argument evaluation cannot overwrite it.
+Single scalar arguments can use the result register directly. Calls requiring
+stack arguments, indirect targets, aggregate results or unsupported argument
+expressions retain the staged ABI path.
 Supported flat integer structures of 4, 8, 12 or 16 bytes use general-purpose
 registers when available. For larger indirect arguments, the caller supplies
 a private copy. Indirect results use `x8`. This is not a complete

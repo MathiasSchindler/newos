@@ -178,7 +178,8 @@ int compiler_target_apply_preprocessor_defaults(CompilerPreprocessor *preprocess
     }
 
     if (info->is_aarch64) {
-        if (compiler_preprocessor_define(preprocessor, "__aarch64__", "1") != 0) {
+        if (compiler_preprocessor_define(preprocessor, "__aarch64__", "1") != 0 ||
+            compiler_preprocessor_define(preprocessor, "__NCC_UNALIGNED_WORD__", "1") != 0) {
             return -1;
         }
     } else {

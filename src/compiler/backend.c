@@ -342,7 +342,10 @@ int write_label_name(const BackendState *state, char *buffer, size_t buffer_size
 int emit_pop_to_register(BackendState *state, const char *reg) {
     char line[64];
     if (backend_is_aarch64(state)) {
-        return arm_stack_transfer(state, 0, arm_register(reg));
+        int dst = arm_register(reg);
+        int src = arm_take_operand(state, dst);
+        if (src < 0) return -1;
+        return src == dst ? 0 : arm_regs(state, A64_MOV, 1, dst, src, 0, 0);
     }
     rt_copy_string(line, sizeof(line), "popq ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), reg);
@@ -793,8 +796,12 @@ int emit_pop_address_and_store(BackendState *state, int byte_value) {
         return byte_value & BACKEND_BIT_SIGNED ? extend_signed_field(state, width) : 0;
     }
     backend_invalidate_block_cache(state);
-    return emit_pop_to_register(state, backend_is_aarch64(state) ? "x1" : "%rcx") == 0 &&
-           emit_store_to_address_register(state, backend_is_aarch64(state) ? "x1" : "%rcx", byte_value) == 0 ? 0 : -1;
+    if (backend_is_aarch64(state)) {
+        int address = arm_take_operand(state, 1);
+        return address < 0 ? -1 : arm_memory(state, 1, byte_value, 0, address, ARM_NO_REG, 0);
+    }
+    return emit_pop_to_register(state, "%rcx") == 0 &&
+           emit_store_to_address_register(state, "%rcx", byte_value) == 0 ? 0 : -1;
 }
 
 
@@ -897,22 +904,24 @@ int emit_load_string_literal(BackendState *state, const char *text) {
     return emit_load_string_literal_bytes(state, text, rt_strlen(text != 0 ? text : ""));
 }
 
+int arm_load_literal(BackendState *state, int reg, const char *text, size_t length) {
+    char symbol[128];
+    int index = add_string_literal_bytes(state, text, length);
+    if (index < 0) return -1;
+    rt_copy_string(symbol, sizeof(symbol), backend_literal_prefix(state));
+    rt_copy_string(symbol + rt_strlen(symbol), sizeof(symbol) - rt_strlen(symbol), state->strings[index].label);
+    return arm_global_address(state, reg, symbol, 0);
+}
+
 int emit_load_string_literal_bytes(BackendState *state, const char *text, size_t length) {
+    if (backend_is_aarch64(state)) return arm_load_literal(state, 0, text, length);
     char line[128];
     int index = add_string_literal_bytes(state, text, length);
-    const char *label;
-
     if (index < 0) {
         return -1;
     }
-    label = state->strings[index].label;
-    if (backend_is_aarch64(state)) {
-        rt_copy_string(line, sizeof(line), backend_literal_prefix(state));
-        rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
-        return arm_global_address(state, 0, line, 0);
-    }
     rt_copy_string(line, sizeof(line), "leaq .L");
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), label);
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), state->strings[index].label);
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "(%rip), %rax");
     return emit_instruction(state, line);
 }
@@ -1569,7 +1578,7 @@ int emit_load_immediate(BackendState *state, long long value) {
 
 int emit_push_value(BackendState *state) {
     if (backend_is_aarch64(state)) {
-        return arm_stack_transfer(state, 1, 0);
+        return arm_save_operand(state, 0);
     }
     return emit_instruction(state, "pushq %rax");
 }

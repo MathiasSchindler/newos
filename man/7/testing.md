@@ -41,6 +41,9 @@ changes.
 - `make benchmark-compiler-size` on macOS arm64 — rebuild the self-hosted
   tool tree with link maps and save a [per-executable size report](../../tests/compiler/README.md#self-hosted-executable-size)
   to `build/selfhost-macos-aarch64/sizes.csv`
+- `make benchmark-generated-code` on macOS arm64 — compare the self-hosted
+  and Clang-built newos utilities, recording [wall times and instruction counts](../../tests/compiler/README.md#generated-utility-performance)
+  separately from compiler throughput
 - `tests/suites/userland.sh` — isolated shell-session checks run through
   `scripts/test.sh` and `scripts/run-userland.sh`
 - `tests/benchmarks/` — performance comparisons against host-system tools

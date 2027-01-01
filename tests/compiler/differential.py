@@ -187,6 +187,62 @@ PROGRAMS = {
         }
         int main(void){return f(-1,2,3,4,5)+f(0,3,4,5,6)+f(1,4,5,6,7);}
     """,
+    "cast_indexed_struct_assignment": """
+        typedef struct {const char *data; long n;} Slice;
+        typedef struct {void *data; int count; Slice last;} List;
+        int read_slice(Slice v){return v.data[0]=='y' && v.n==3;}
+        int main(void){
+            Slice rows[2]={{0}}; List l={rows,0,{"yes",3}};
+            ((Slice *)l.data)[l.count++]=l.last;
+            return l.count==1 && read_slice(((Slice *)l.data)[0]) && !rows[1].n;
+        }
+    """,
+    "size_t_byte_broadcast": """
+        #include <stddef.h>
+        typedef unsigned long Word;
+        Word pattern(unsigned char b){return (Word)(((size_t)-1 / 255U) * b);}
+        int main(void){return pattern(0xa5)==0xa5a5a5a5a5a5a5a5UL;}
+    """,
+    "fallback_spill_depth": """
+        typedef struct {long x;} T;
+        long f(T *p){return p[0].x-(p[1].x-(p[2].x-(p[3].x-(p[4].x-p[5].x))));}
+        int main(void){T a[6]={{31},{16},{8},{4},{2},{1}};return f(a);}
+    """,
+    "direct_argument_order": """
+        int use(int a,int b,int c,int d,int e,int f,int g,int h) {
+            return a-b+2*c+3*d+4*e+f-g+h;
+        }
+        int call(int a,int b,int c){return use(c,b,a,a+b,b*c,c-a,a^c,b+3);}
+        int main(void){return call(7,13,3);}
+    """,
+    "direct_mixed_call": """
+        int check(long x,double a,const char *s,double b,unsigned char d,short e,int *ptr) {
+            return x==77 && a==1.25 && s[1]=='b' && b==3.5 && d==2 && e==-1 && *ptr==43;
+        }
+        int f(long n,double x,double y){int q=43;return check(n+2,x,"abc",y,258,65535,&q);}
+        int main(void){return f(75,1.25,3.5);}
+    """,
+    "nested_call_operands": """
+        int plus(int x){return x+3;}
+        int combine(int a,int b,int c){return a*4+b*2+c;}
+        int f(int x){return x+combine(plus(x),plus(plus(x)),x*2);}
+        int main(void){return f(7);}
+    """,
+    "deep_call_operands": """
+        int run(int x){return x+12;}
+        int f(int a,int b,int c,int d,int (*fn)(int)){
+            return a-(b-(c-(d-(a+fn(b)))));
+        }
+        int main(void){return f(17,5,2,4,run);}
+    """,
+    "small_aggregate_expression_assignment": """
+        typedef struct {const char *data; long n;} Slice;
+        int main(void){
+            Slice v={0}; v=(Slice){"yes",3};
+            Slice w={0}; w=v.n ? v : (Slice){"no",2};
+            return w.n==3 && w.data[1]=='e';
+        }
+    """,
     "grouped_address": """
         int f(int x){int *p=&((x)); *p=17; return x+x;}
         int main(void){return f(3);}

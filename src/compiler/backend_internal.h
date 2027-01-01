@@ -150,6 +150,7 @@ typedef struct {
     int local_decl_count;
     int block_cache_local;
     int current_ir_index;
+    int arm_temp_depth;
     unsigned int label_counter;
     /* Only live entries are initialized. Keep these tables after the reset prefix. */
     BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];
@@ -232,6 +233,7 @@ int arm_load_object(BackendState *state, int bytes);
 int arm_save_result(BackendState *state, const char *type, int count);
 int arm_stack_slot(int *bytes, int size);
 int arm_move_arguments(BackendState *state, int *count, unsigned long long doubles, const int *sizes, int hidden);
+int arm_direct_arguments(ExprParser *parser, const char *signature);
 typedef enum { ARM_VALUE, ARM_DISCARD, ARM_TEST_ONLY, ARM_BACKEDGE, ARM_INCREMENT } ArmUse;
 int arm_try_scalar(BackendState *state, IrRange expr, const char *target, const char *branch, ArmUse use);
 int arm_schedule_loads(BackendState *state, size_t first);
@@ -295,6 +297,7 @@ int emit_string_literals(BackendState *state);
 int emit_address_of_name(BackendState *state, const char *name);
 int emit_load_string_literal(BackendState *state, const char *text);
 int emit_load_string_literal_bytes(BackendState *state, const char *text, size_t length);
+int arm_load_literal(BackendState *state, int reg, const char *text, size_t length);
 int emit_load_name_into_register(BackendState *state, const char *name, const char *dst_reg);
 int emit_load_name(BackendState *state, const char *name);
 int emit_store_name(BackendState *state, const char *name);

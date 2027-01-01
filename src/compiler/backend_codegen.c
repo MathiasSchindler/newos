@@ -1442,6 +1442,10 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
     for (i = 0; i < ir->count; ++i) {
         const char *line = ir->lines[i];
         const IrInstruction *op = &ir->instructions[i];
+        if (state.arm_temp_depth > 0) {
+            backend_set_error_with_line(backend, "unbalanced AArch64 expression", ir->lines[state.current_ir_index]);
+            return -1;
+        }
         state.current_ir_index = (int)i;
         IrRange range = {ir->instructions[i].operands, 0};
         if (loop.early_step && i == loop.early_step) {
@@ -1533,6 +1537,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 const char *target_base = skip_spaces(target_type);
                 int is_aggregate_target =
                     decl_requires_object_storage(target_base) &&
+                    !text_contains(target_base, "[") &&
                     (starts_with(target_base, "struct:") || starts_with(target_base, "union:"));
 
                 if (*expr == '{') {

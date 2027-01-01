@@ -149,8 +149,8 @@ static int emit_branch_false_compare(BackendState *state, IrRange range, IrOpera
     }
     if (emit_expression_range(state, lhs) || emit_push_value(state) || emit_expression_range(state, rhs)) return -1;
     if (backend_is_aarch64(state)) {
-        if (arm_regs(state, A64_MOV, 1, 2, 0, 0, 0) || emit_pop_to_register(state, "x1") ||
-            arm_regs(state, A64_CMP, 1, 1, 2, 0, 0)) return -1;
+        int left = arm_take_operand(state, 1);
+        if (left < 0 || arm_regs(state, A64_CMP, 1, left, 0, 0, 0)) return -1;
     } else if (emit_instruction(state, "movq %rax, %rcx") || emit_pop_to_register(state, "%rax") ||
                emit_instruction(state, "cmpq %rcx, %rax")) return -1;
     return emit_jump_to_label(state, mnemonic, label);

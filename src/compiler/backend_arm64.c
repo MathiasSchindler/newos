@@ -89,7 +89,7 @@ unsigned arm_encode_unscaled(int store, int access, unsigned reg, unsigned base,
     return opcode | ((unsigned)offset & 511U) << 12 | update | base << 5 | reg;
 }
 
-int arm_stack_transfer(BackendState *s, int push, int reg) {
+static int stack_transfer(BackendState *s, int push, int reg) {
     if (s->backend->arm_word)
         return machine(s, arm_encode_unscaled(push, 8, reg, ARM_SP, push ? -16 : 16,
                                              push ? A64_PRE_INDEX : A64_POST_INDEX));
@@ -98,6 +98,46 @@ int arm_stack_transfer(BackendState *s, int push, int reg) {
     append_reg(line, reg, 1);
     append(line, push ? ", [sp, #-16]!" : ", [sp], #16");
     return emit_instruction(s, line);
+}
+
+/* General expression lowering uses x0-x4 and x9-x11 for computation.
+   Keep pending operands in x5-x7, separate from physical ABI slots. */
+int arm_save_operand(BackendState *s, int reg) {
+    int slot = s->arm_temp_depth++;
+    if (slot < 3) return arm_regs(s, A64_MOV, 1, 5 + slot, reg, 0, 0);
+    return stack_transfer(s, 1, reg);
+}
+
+int arm_take_operand(BackendState *s, int scratch) {
+    if (!s->arm_temp_depth) {
+        backend_set_error(s->backend, "missing AArch64 expression operand");
+        return -1;
+    }
+    if (--s->arm_temp_depth < 3) return 5 + s->arm_temp_depth;
+    return stack_transfer(s, 0, scratch) ? -1 : scratch;
+}
+
+int arm_push_argument(BackendState *s) {
+    return stack_transfer(s, 1, 0);
+}
+
+int arm_suspend_operands(BackendState *s) {
+    int depth = s->arm_temp_depth;
+    if (depth >= 2 && arm_pair(s, 1, 5, 6, ARM_SP, -16, A64_PRE_INDEX)) return -1;
+    if ((depth == 1 || depth >= 3) && stack_transfer(s, 1, depth == 1 ? 5 : 7)) return -1;
+    s->arm_temp_depth = 0;
+    return depth;
+}
+
+int arm_resume_operands(BackendState *s, int depth) {
+    if (s->arm_temp_depth) {
+        backend_set_error(s->backend, "unbalanced AArch64 call operands");
+        return -1;
+    }
+    if ((depth == 1 || depth >= 3) && stack_transfer(s, 0, depth == 1 ? 5 : 7)) return -1;
+    if (depth >= 2 && arm_pair(s, 0, 5, 6, ARM_SP, 16, A64_POST_INDEX)) return -1;
+    s->arm_temp_depth = depth;
+    return 0;
 }
 
 int arm_frame_access(BackendState *s, int store, int access, int reg, int offset) {
@@ -575,9 +615,9 @@ int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, 
     for (int i = hidden; i < *count; ++i) {
         if (sizes[i] >= 0) continue;
         int source = bytes + (*count - 1 - i) * 16;
-        if (emit_aarch64_offset_address(s, "x0", "sp", copy, "x9") || emit_push_value(s) ||
-            stack_access(s, 0, 8, 0, source + 16) ||
-            emit_copy_object_to_pushed_address(s, -sizes[i]) ||
+        if (emit_aarch64_offset_address(s, "x0", "sp", copy, "x9") ||
+            stack_access(s, 0, 8, 12, source) ||
+            arm_regs(s, A64_MOV, 1, 13, 0, 0, 0) || arm_bulk(s, -sizes[i], 13, 12) ||
             stack_access(s, 1, 8, 0, source)) return -1;
         copy += (15 - sizes[i]) & ~15;
     }
@@ -629,6 +669,7 @@ static const BackendLocal *cached(BackendState *state, const char *name) {
 }
 
 static IrIntegerType integer_type(const char *type) {
+    if (text_contains(type, "char") || text_contains(type, "short")) return IR_INT;
     int uns = starts_with(type, "unsigned ");
     if (text_contains(type, "long")) return uns ? IR_ULONG : IR_LONG;
     return uns ? IR_UINT : IR_INT;
@@ -648,6 +689,14 @@ static int precedence(const char *op) {
 
 static ArmValue *binary(ArmPlan *plan, ArmValue *lhs, const char *op, ArmValue *rhs) {
     if (!lhs || !rhs) return 0;
+    if (lhs->op[0] == '#' && rhs->op[0] == '#') {
+        IrInteger a = {lhs->literal, lhs->type}, b = {rhs->literal, rhs->type}, result;
+        if (!ir_apply_binary_op(op, a, b, &result) && (unsigned long long)result.value <= 0xffffffffULL) {
+            lhs->literal = (unsigned)result.value;
+            lhs->type = result.type;
+            return lhs;
+        }
+    }
     ArmValue *v = node(plan);
     if (!v) return 0;
     v->lhs = lhs;
@@ -678,7 +727,9 @@ static int element_access(const BackendLocal *local, IrIntegerType *type) {
 static int scalar_local(const BackendLocal *local) {
     const char *t = local->type_text;
     return !local->static_storage && !local->is_array && !local->pointer_depth &&
-           (names_equal(t, "int") || names_equal(t, "unsigned int") ||
+           (names_equal(t, "char") || names_equal(t, "signed char") || names_equal(t, "unsigned char") ||
+            names_equal(t, "short") || names_equal(t, "unsigned short") ||
+            names_equal(t, "int") || names_equal(t, "unsigned int") ||
             names_equal(t, "long") || names_equal(t, "unsigned long"));
 }
 
@@ -761,7 +812,12 @@ static ArmValue *parse(ArmPlan *plan, int min, int depth) {
     } else {
         v = node(plan);
         if (!v) return 0;
-        if (p->current.kind == EXPR_TOKEN_NUMBER && !p->current.number_is_floating &&
+        if (p->current.kind == EXPR_TOKEN_CHAR) {
+            v->literal = (unsigned)p->current.number_value;
+            v->op[0] = '#';
+            v->type = IR_INT;
+            expr_next(p);
+        } else if (p->current.kind == EXPR_TOKEN_NUMBER && !p->current.number_is_floating &&
             (unsigned long long)p->current.number_value <= 0xffffffffULL) {
             v->literal = (unsigned int)p->current.number_value;
             v->op[0] = '#';
@@ -769,6 +825,19 @@ static ArmValue *parse(ArmPlan *plan, int min, int depth) {
                        (!p->current.number_is_unsigned && v->literal > 0x7fffffffU);
             v->type = p->current.number_is_unsigned ? (wide ? IR_ULONG : IR_UINT) : (wide ? IR_LONG : IR_INT);
             expr_next(p);
+        } else if (p->current.kind == EXPR_TOKEN_IDENTIFIER && names_equal(p->current.text, "sizeof")) {
+            expr_next(p);
+            if (!expr_match_punct(p, "(") || p->current.kind != EXPR_TOKEN_IDENTIFIER ||
+                find_local(p->state, p->current.text) >= 0) return 0;
+            const char *alias = backend_alias_type(p->state, p->current.text);
+            if (!alias || text_contains(alias, "[") || text_contains(alias, ":")) return 0;
+            long long bytes = type_storage_bytes_text(p->state, alias);
+            if (bytes <= 0 || bytes > 16) return 0;
+            expr_next(p);
+            if (!expr_match_punct(p, ")")) return 0;
+            v->literal = (unsigned)bytes;
+            v->op[0] = '#';
+            v->type = IR_ULONG;
         } else if (p->current.kind == EXPR_TOKEN_IDENTIFIER) {
             int index = find_local(p->state, p->current.text);
             if (index < 0) return 0;
@@ -1050,6 +1119,90 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
     if (rhs_reg ? arm_regs(s, code, wide, v->reg, v->lhs->reg, v->rhs->reg, 0) :
         arm_immediate(s, code, wide, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
     return common == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+}
+
+typedef struct {
+    ArmValue *value;
+    const BackendLocal *local;
+    const ExprToken *literal;
+    int address;
+    int reg;
+} ArmArgument;
+
+static int argument_conversion(BackendState *s, char code, int dst, const ArmValue *v) {
+    int src = v->reg;
+    if (code == 'b') {
+        if (arm_immediate(s, A64_CMP, v->type >= IR_LONG, src, 0, 0)) return -1;
+        return arm_regs(s, A64_CSET, 0, dst, 0, 0, A64_NE);
+    }
+    if (code == 'c' || code == 'C' || code == 's' || code == 'S') {
+        ArmOp op = code == 'c' ? A64_SXTB : code == 'C' ? A64_UXTB : code == 's' ? A64_SXTH : A64_UXTH;
+        return arm_regs(s, op, code == 'c' || code == 's', dst, src, 0, 0);
+    }
+    int width = code == 'i' && v->type != IR_INT ? -4 : code == 'I' && v->type != IR_UINT ? 4 : 0;
+    return copy_reg(s, dst, src, width);
+}
+
+/* Preflight the entire argument list before emitting anything. Previously
+   assigned argument registers are below the scratch-register watermark. */
+int arm_direct_arguments(ExprParser *parser, const char *signature) {
+    BackendState *s = parser->state;
+    ArmPlan plan;
+    plan.parser = *parser;
+    plan.count = 0;
+    ExprParser *p = &plan.parser;
+    ArmArgument args[16] = {0};
+    int count = 0, gp = 0, fp = 0;
+    for (;;) {
+        char code = signature[count];
+        if (!code || count == 16 || code == '.' || code == 'a' || code == 'q' || code == 'Q') return 0;
+        ArmArgument *arg = &args[count++];
+        arg->reg = code == 'd' ? fp++ : gp++;
+        if (arg->reg >= 8) return 0;
+        if (code == 'p' && p->current.kind == EXPR_TOKEN_STRING) {
+            arg->literal = &p->operand->token;
+            expr_next(p);
+        } else if (code == 'd' || (code == 'p' && p->current.kind != EXPR_TOKEN_NUMBER)) {
+            arg->address = code == 'p' && expr_match_punct(p, "&");
+            if (p->current.kind != EXPR_TOKEN_IDENTIFIER) return 0;
+            int i = find_local(s, p->current.text);
+            if (i < 0) return 0;
+            const BackendLocal *local = &s->locals[i];
+            if (local->static_storage || local->indirect_object || compiler_ir_mentions_volatile(s->ir, local->name))
+                return 0;
+            if (code == 'd') {
+                if (!names_equal(local->type_text, "double")) return 0;
+            } else if (arg->address || local->is_array) {
+                if (local->cached_register >= 0) return 0;
+                arg->address = 1;
+            } else if (!local->pointer_depth) return 0;
+            arg->local = local;
+            expr_next(p);
+        } else {
+            plan.temps = arg->reg;
+            arg->value = parse(&plan, 1, 0);
+            if (!arg->value || !assign_regs(&plan, arg->value, arg->reg)) return 0;
+        }
+        if (!expr_match_punct(p, ",")) break;
+    }
+    if (p->current.kind != EXPR_TOKEN_PUNCT || !names_equal(p->current.text, ")") || signature[count]) return 0;
+    for (int i = 0; i < count; ++i) {
+        ArmArgument *arg = &args[i];
+        int dst = arg->reg;
+        if (arg->value) {
+            if (lower(s, arg->value, 0, ARM_VALUE) ||
+                argument_conversion(s, signature[i], dst, arg->value)) return -1;
+        } else if (arg->literal) {
+            if (arm_load_literal(s, dst, arg->literal->text, arg->literal->text_length)) return -1;
+        } else if (signature[i] == 'd') {
+            if (arm_frame_access(s, 0, 8, 9, arg->local->offset) ||
+                arm_float(s, A64_TO_DOUBLE, dst, 9, 0)) return -1;
+        } else if (arg->address) {
+            if (emit_local_address(s, arg->local->offset, xregs[dst])) return -1;
+        } else if (emit_load_name_into_register(s, arg->local->name, xregs[dst])) return -1;
+    }
+    *parser = *p;
+    return 1;
 }
 
 static int store_indexed(ArmPlan *plan, ArmValue *address) {

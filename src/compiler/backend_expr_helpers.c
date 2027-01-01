@@ -402,6 +402,12 @@ void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_si
         const char *alias = backend_alias_type(parser->state, first_identifier);
         if (alias) {
             rt_copy_string(buffer, buffer_size, alias);
+        } else if (names_equal(first_identifier, "size_t") || names_equal(first_identifier, "uintptr_t") ||
+                   names_equal(first_identifier, "usize")) {
+            rt_copy_string(buffer, buffer_size, "unsigned long");
+        } else if (names_equal(first_identifier, "ssize_t") || names_equal(first_identifier, "intptr_t") ||
+                   names_equal(first_identifier, "ptrdiff_t")) {
+            rt_copy_string(buffer, buffer_size, "long");
         } else if (lookup_aggregate_size(parser->state, aggregate_name) > 0) {
             rt_copy_string(buffer, buffer_size, aggregate_name);
         } else {
@@ -519,27 +525,24 @@ void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size
             }
             if (!expr_skip_group(parser)) return;
         }
+    } else {
+        return;
+    }
 
-        while (parser->current.kind == EXPR_TOKEN_PUNCT &&
-               (names_equal(parser->current.text, "[") || names_equal(parser->current.text, ".") ||
-                names_equal(parser->current.text, "->"))) {
-            if (names_equal(parser->current.text, "[")) {
-                char indexed[128];
-                if (!expr_skip_group(parser)) return;
-                copy_indexed_result_type(buffer, indexed, sizeof(indexed));
-                rt_copy_string(buffer, buffer_size, indexed);
-                continue;
-            }
+    while (parser->current.kind == EXPR_TOKEN_PUNCT &&
+           (names_equal(parser->current.text, "[") || names_equal(parser->current.text, ".") ||
+            names_equal(parser->current.text, "->"))) {
+        char result[128];
+        if (names_equal(parser->current.text, "[")) {
+            if (!expr_skip_group(parser)) return;
+            copy_indexed_result_type(buffer, result, sizeof(result));
+        } else {
             expr_next(parser);
-            if (parser->current.kind == EXPR_TOKEN_IDENTIFIER) {
-                char member_type[128];
-                copy_member_result_type(parser->state, buffer, parser->current.text, member_type, sizeof(member_type));
-                rt_copy_string(buffer, buffer_size, member_type);
-                expr_next(parser);
-            } else {
-                break;
-            }
+            if (parser->current.kind != EXPR_TOKEN_IDENTIFIER) return;
+            copy_member_result_type(parser->state, buffer, parser->current.text, result, sizeof(result));
+            expr_next(parser);
         }
+        rt_copy_string(buffer, buffer_size, result);
     }
 }
 
@@ -695,7 +698,7 @@ int emit_scale_top_of_stack(BackendState *state, int scale) {
                    arm_regs(state, A64_MUL, 1, 9, 9, 10, 0)) {
             return -1;
         }
-        if (arm_stack_transfer(state, 1, 9)) {
+        if (arm_save_operand(state, 9)) {
             return -1;
         }
         return 0;
@@ -816,19 +819,13 @@ long long guess_identifier_size(const BackendState *state, const char *name) {
 
 int emit_index_address(BackendState *state, int element_scale) {
     if (backend_is_aarch64(state)) {
-        if (arm_regs(state, A64_MOV, 1, 2, 0, 0, 0) || emit_pop_to_register(state, "x1")) return -1;
-        if (element_scale > 1) {
-            int shift = scale_shift_amount(element_scale);
-            if (shift > 0) {
-                if (emit_shift_register_left(state, "x2", shift) != 0) return -1;
-            } else {
-                if (emit_load_immediate_register(state, "x3", element_scale) != 0 ||
-                    arm_regs(state, A64_MUL, 1, 2, 2, 3, 0)) {
-                    return -1;
-                }
-            }
-        }
-        return arm_regs(state, A64_ADD, 1, 0, 1, 2, 0);
+        int base = arm_take_operand(state, 1);
+        if (base < 0) return -1;
+        int shift = scale_shift_amount(element_scale);
+        if (element_scale <= 1 || shift)
+            return arm_regs(state, A64_ADD, 1, 0, base, 0, shift);
+        if (arm_constant(state, 3, element_scale)) return -1;
+        return arm_regs(state, A64_MADD, 1, 0, 0, 3, base);
     }
 
     if (emit_instruction(state, "movq %rax, %rcx") != 0 || emit_pop_to_register(state, "%rax") != 0) {

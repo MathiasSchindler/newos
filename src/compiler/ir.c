@@ -2778,9 +2778,11 @@ static int ir_finalize(CompilerIr *ir, IrInstruction *ops) {
         op->previous = op->constant_target = 0;
         ir->lines[live] = ir->lines[i];
         if (op->operands) {
-            for (IrOperand *v = op->operands; v; v = v->next) {
+            IrOperand *prev = 0;
+            for (IrOperand *v = op->operands; v; prev = v, v = v->next) {
                 if (!punct(v->next, "(")) continue;
-                if (punct(v, ")") || punct(v, "]")) op->indirect_call = 1;
+                /* (T *)(expr) is a cast, not a call through a pointer. */
+                if ((punct(v, ")") && !punct(prev, "*")) || punct(v, "]")) op->indirect_call = 1;
                 if (v->token.kind == EXPR_TOKEN_IDENTIFIER && !ir_text_equals(v->token.text, "sizeof")) {
                     v->next_call = op->calls;
                     op->calls = v;

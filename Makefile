@@ -352,6 +352,7 @@ endif
 
 test-selfhost: selfhost
 ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+	python3 tests/compiler/userland.py "$(SELFHOST_BUILD_DIR)" "$(MACOS_BUILD_DIR)"
 	python3 tests/compiler/differential.py "$(SELFHOST_BUILD_DIR)/ncc" --project-link
 else
 	NEWOS_INCEPTION_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" sh ./tests/suites/inception.sh
@@ -455,7 +456,11 @@ endif
 endif
 
 ifeq ($(LOCAL_MACOS_FREESTANDING),1)
-.PHONY: benchmark-compiler-size
+.PHONY: benchmark-compiler-size benchmark-generated-code
+test-selfhost: $(addprefix $(MACOS_BUILD_DIR)/,awk wc grep sort uniq base64 cut)
+benchmark-generated-code: selfhost $(addprefix $(MACOS_BUILD_DIR)/,$(MACOS_FREESTANDING_TOOLS))
+	python3 tests/compiler/userland.py "$(SELFHOST_BUILD_DIR)" "$(MACOS_BUILD_DIR)" --benchmark
+
 benchmark-compiler-size: SELFHOST_SIZE_REPORT := --size-report
 benchmark-compiler-size: selfhost
 

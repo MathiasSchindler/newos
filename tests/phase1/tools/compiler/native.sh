@@ -388,6 +388,14 @@ EOF
     assert_command_succeeds "$WORK_DIR/arm_caller"
     assert_command_succeeds "$WORK_DIR/arm_callee"
 
+    cc -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables \
+        -I"$ROOT_DIR/src/shared" -c "$ROOT_DIR/tests/compiler/arm64_memory.c" -o "$WORK_DIR/check_memory.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -I"$ROOT_DIR/src/shared" \
+        -c "$ROOT_DIR/src/shared/runtime/memory.c" -o "$WORK_DIR/memory.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main \
+        "$WORK_DIR/check_memory.o" "$WORK_DIR/memory.o" -o "$WORK_DIR/check_memory"
+    assert_command_succeeds "$WORK_DIR/check_memory"
+
     kernels="$ROOT_DIR/tests/compiler/arm64_loops.c"
     cc -O2 -DCHECK_KERNELS -c "$kernels" -o "$WORK_DIR/check_kernels.o"
     for mode in neon scalar; do

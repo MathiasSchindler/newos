@@ -185,6 +185,28 @@ static int expr_group_has_postfix_incdec(ExprParser *parser) {
     return 0;
 }
 
+static int emit_member_offset(BackendState *state, int offset) {
+    if (offset <= 0) return 0;
+    if (backend_is_aarch64(state)) return emit_aarch64_offset_address(state, "x0", "x0", offset, "x9");
+    return emit_push_value(state) || emit_load_immediate(state, offset) || emit_binary_op(state, "+") ? -1 : 0;
+}
+
+static int expr_index_address(ExprParser *parser, int scale) {
+    if (backend_is_aarch64(parser->state) && scale > 0 &&
+        parser->current.kind == EXPR_TOKEN_NUMBER && !parser->current.number_is_floating &&
+        (unsigned long long)parser->current.number_value <= 4095U / (unsigned)scale) {
+        ExprParser probe = *parser;
+        expr_next(&probe);
+        if (expr_match_punct(&probe, "]")) {
+            int offset = (int)parser->current.number_value * scale;
+            *parser = probe;
+            return emit_member_offset(parser->state, offset);
+        }
+    }
+    return emit_push_value(parser->state) || expr_parse_expression(parser) ||
+           expr_expect_punct(parser, "]") || emit_index_address(parser->state, scale) ? -1 : 0;
+}
+
 static int expr_parse_lvalue_suffixes(ExprParser *parser,
                                       int *byte_sized,
                                       int word_index,
@@ -211,12 +233,7 @@ static int expr_parse_lvalue_suffixes(ExprParser *parser,
                 }
             }
             expr_next(parser);
-            if (emit_push_value(parser->state) != 0 ||
-                expr_parse_expression(parser) != 0 ||
-                expr_expect_punct(parser, "]") != 0 ||
-                emit_index_address(parser->state, element_scale) != 0) {
-                return -1;
-            }
+            if (expr_index_address(parser, element_scale)) return -1;
             *byte_sized = type_access_size(element_type, 0);
             word_index = 0;
             current_is_address = 1;
@@ -246,13 +263,7 @@ static int expr_parse_lvalue_suffixes(ExprParser *parser,
             }
             rt_copy_string(member_name, sizeof(member_name), parser->current.text);
             offset = member_byte_offset(parser->state, base_type, member_name);
-            if (offset > 0) {
-                if (emit_push_value(parser->state) != 0 ||
-                    emit_load_immediate(parser->state, offset) != 0 ||
-                    emit_binary_op(parser->state, "+") != 0) {
-                    return -1;
-                }
-            }
+            if (emit_member_offset(parser->state, offset)) return -1;
             copy_member_result_type(parser->state, base_type, member_name, member_type, sizeof(member_type));
             rt_copy_string(current_type, sizeof(current_type), member_type);
             base_type = current_type;
@@ -304,18 +315,7 @@ static int expr_parse_postfix_suffixes(ExprParser *parser, int word_index, int c
                 }
                 current_is_address = 0;
             }
-            if (emit_push_value(parser->state) != 0) {
-                return -1;
-            }
-            if (expr_parse_expression(parser) != 0) {
-                return -1;
-            }
-            if (expr_expect_punct(parser, "]") != 0) {
-                return -1;
-            }
-            if (emit_index_address(parser->state, element_scale) != 0) {
-                return -1;
-            }
+            if (expr_index_address(parser, element_scale)) return -1;
             current_is_address = 1;
             byte_sized = type_access_size(element_type, 0);
             word_index = 0;
@@ -348,13 +348,7 @@ static int expr_parse_postfix_suffixes(ExprParser *parser, int word_index, int c
             }
             rt_copy_string(member_name, sizeof(member_name), parser->current.text);
             offset = member_byte_offset(parser->state, base_type, member_name);
-            if (offset > 0) {
-                if (emit_push_value(parser->state) != 0 ||
-                    emit_load_immediate(parser->state, offset) != 0 ||
-                    emit_binary_op(parser->state, "+") != 0) {
-                    return -1;
-                }
-            }
+            if (emit_member_offset(parser->state, offset)) return -1;
             copy_member_result_type(parser->state, base_type, member_name, member_type, sizeof(member_type));
             rt_copy_string(current_type, sizeof(current_type), member_type);
             base_type = current_type;
@@ -651,18 +645,6 @@ static int expr_parse_compound_literal(ExprParser *parser, int want_address, int
     return 0;
 }
 
-static int expr_argument_is_object_value(ExprParser *parser) {
-    ExprParser type_parser = *parser;
-    char type_text[128];
-    const char *type;
-
-    type_text[0] = '\0';
-    expr_infer_result_type(&type_parser, type_text, sizeof(type_text));
-    type = skip_spaces(type_text);
-    return (starts_with(type, "struct:") || starts_with(type, "union:")) &&
-           !text_contains(type, "*") && !text_contains(type, "[");
-}
-
 static int expr_argument_is_direct_object_call(ExprParser *parser) {
     ExprParser lookahead = *parser;
     char name[COMPILER_IR_NAME_CAPACITY];
@@ -742,6 +724,22 @@ static const char *parameter_type(char code) {
     }
 }
 
+static int emit_scalar_argument(ExprParser *parser, char code, char *argument_type) {
+    if (expr_parse_assignment(parser)) return -1;
+    const char *formal = parameter_type(code);
+    if (formal) {
+        if (convert_scalar(parser->state, argument_type, formal)) return -1;
+        if (!names_equal(formal, argument_type) && code != 'p' && code != 'b' &&
+            normalize_assignment_result(parser->state, type_access_size(formal, 1))) return -1;
+        rt_copy_string(argument_type, 128, formal);
+    }
+    return 0;
+}
+
+static int push_argument(BackendState *state) {
+    return backend_is_aarch64(state) ? arm_push_argument(state) : emit_push_value(state);
+}
+
 static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int max_arg_count,
                                      unsigned long long *double_mask_out, unsigned long long wide_mask,
                                      int *sizes, const char *signature) {
@@ -749,18 +747,23 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
     char argument_type[128];
     int tail_count = 0;
     unsigned long long tail_double_mask = 0ULL;
-    int object_argument = expr_argument_is_object_value(parser);
+    expr_infer_result_type(&type_snapshot, argument_type, sizeof(argument_type));
+    int object_argument = (starts_with(argument_type, "struct:") || starts_with(argument_type, "union:")) &&
+                          !text_contains(argument_type, "*") && !text_contains(argument_type, "[");
     int slots = 1;
     int object_bytes = 0;
 
-    expr_value_type(&type_snapshot, argument_type, 1);
+    if (!object_argument) {
+        type_snapshot = *parser;
+        expr_value_type(&type_snapshot, argument_type, 1);
+    }
 
     if (wide_mask & 1ULL) {
         if (backend_is_aarch64(parser->state) && !backend_is_darwin(parser->state) && (max_arg_count & 1)) {
-            if (emit_push_value(parser->state)) return -1;
+            if (push_argument(parser->state)) return -1;
             ++slots;
         }
-        if (u128_parse_assignment(parser) || emit_push_value(parser->state) ||
+        if (u128_parse_assignment(parser) || push_argument(parser->state) ||
             (backend_is_aarch64(parser->state) ? arm_regs(parser->state, A64_MOV, 1, 0, 1, 0, 0) :
              emit_instruction(parser->state, "movq %rdx, %rax"))) return -1;
         ++slots;
@@ -771,23 +774,12 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
         object_bytes = arm_small_object(parser->state, argument_type);
         if (object_bytes && arm_load_object(parser->state, object_bytes)) return -1;
         if (object_bytes > 8) {
-            if (emit_push_value(parser->state) || arm_regs(parser->state, A64_MOV, 1, 0, 1, 0, 0)) return -1;
+            if (push_argument(parser->state) || arm_regs(parser->state, A64_MOV, 1, 0, 1, 0, 0)) return -1;
             ++slots;
         }
-    } else {
-        if (expr_parse_assignment(parser) != 0) {
-            return -1;
-        }
-        const char *formal = parameter_type(*signature);
-        if (formal) {
-            if (convert_scalar(parser->state, argument_type, formal)) return -1;
-            if (!names_equal(formal, argument_type) && *signature != 'p' && *signature != 'b' &&
-                normalize_assignment_result(parser->state, type_access_size(formal, 1))) return -1;
-            rt_copy_string(argument_type, sizeof(argument_type), formal);
-        }
-    }
+    } else if (emit_scalar_argument(parser, *signature, argument_type)) return -1;
 
-    if (emit_push_value(parser->state) != 0) {
+    if (push_argument(parser->state) != 0) {
         return -1;
     }
 
@@ -946,6 +938,8 @@ static int arm_atomic_update(BackendState *state, int size, ArmOp op, int compar
     if (emit_pop_to_register(state, "x2") ||
         (compare && emit_pop_to_register(state, "x3")) ||
         emit_pop_to_register(state, "x1")) return -1;
+    int saved = arm_suspend_operands(state);
+    if (saved < 0) return -1;
     if (compare && emit_load_from_address_into_register(state, "x3", "x4", width)) return -1;
     if (emit_line(state, "1:") || arm_atomic(state, A64_LDAXR, width)) return -1;
     if (compare && (arm_regs(state, A64_CMP, 1, 0, 4, 0, 0) ||
@@ -953,12 +947,14 @@ static int arm_atomic_update(BackendState *state, int size, ArmOp op, int compar
     if (arm_regs(state, op, 1, 5, op == A64_MOV ? 2 : 0, 2, 0) ||
         arm_atomic(state, A64_STLXR, width) ||
         arm_local_branch(state, 0x35000006U, ARM_FIX_BRANCH19, "1b", "cbnz w6, 1b")) return -1;
-    if (!compare) return arm_atomic_extend(state, size);
-    return arm_fixed(state, 0x52800020U, "mov w0, #1") ||
-           arm_local_branch(state, 0x14000000U, ARM_FIX_BRANCH26, "3f", "b 3f") ||
-           emit_line(state, "2:") || arm_fixed(state, 0xd5033f5fU, "clrex") ||
-           emit_store_to_address_register(state, "x3", width) ||
-           arm_fixed(state, 0x52800000U, "mov w0, #0") || emit_line(state, "3:") ? -1 : 0;
+    if (compare) {
+        if (arm_fixed(state, 0x52800020U, "mov w0, #1") ||
+            arm_local_branch(state, 0x14000000U, ARM_FIX_BRANCH26, "3f", "b 3f") ||
+            emit_line(state, "2:") || arm_fixed(state, 0xd5033f5fU, "clrex") ||
+            emit_store_to_address_register(state, "x3", width) ||
+            arm_fixed(state, 0x52800000U, "mov w0, #0") || emit_line(state, "3:")) return -1;
+    } else if (arm_atomic_extend(state, size)) return -1;
+    return arm_resume_operands(state, saved);
 }
 
 static int emit_atomic_store_to_address(BackendState *state, int byte_sized) {
@@ -1229,6 +1225,8 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
     int sizes[32];
     unsigned long long double_mask = 0ULL;
     int register_arg_limit = backend_register_arg_limit(parser->state);
+    int saved = backend_is_aarch64(parser->state) ? arm_suspend_operands(parser->state) : 0;
+    if (saved < 0) return -1;
 
     if (current_is_address) {
         if (emit_load_from_address_register(parser->state,
@@ -1237,7 +1235,7 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
             return -1;
         }
     }
-    if (emit_push_value(parser->state) != 0) {
+    if (push_argument(parser->state) != 0) {
         return -1;
     }
 
@@ -1263,7 +1261,8 @@ static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address
         unsigned offset = (unsigned)arg_count * backend_stack_slot_size(parser->state);
         if (arm_memory(parser->state, 0, 8, 16, ARM_SP, ARM_NO_REG, offset) ||
             arm_fixed(parser->state, 0xd63f0200U, "blr x16") ||
-            emit_cleanup_call_arguments(parser->state, arg_count + 1) != 0) {
+            emit_cleanup_call_arguments(parser->state, arg_count + 1) != 0 ||
+            arm_resume_operands(parser->state, saved)) {
             return -1;
         }
     } else {
@@ -1296,6 +1295,8 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
     int returns_object = function_returns_object(parser->state, name);
     const char *return_type = function_return_type(parser->state, name);
     const char *result_object = object_target_name;
+    int saved = backend_is_aarch64(parser->state) ? arm_suspend_operands(parser->state) : 0;
+    if (saved < 0) return -1;
 
     if (returns_object && (result_object == 0 || result_object[0] == '\0')) {
         if (find_local(parser->state, "__callret") >= 0) {
@@ -1309,17 +1310,30 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
     (void)expr_match_punct(parser, "(");
     if (returns_object) {
         if (emit_address_of_name(parser->state, result_object) != 0 ||
-            emit_push_value(parser->state) != 0) {
+            push_argument(parser->state) != 0) {
             return -1;
         }
         hidden_arg_count = 1;
     }
     if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
-        if (expr_parse_call_arguments(parser, &arg_count, 32 - hidden_arg_count, &double_mask,
-                                      function_wide_parameters(parser->state, name), sizes + hidden_arg_count,
-                                      function_signature(parser->state, name)) != 0) {
-            return -1;
+        const char *signature = function_signature(parser->state, name);
+        unsigned long long wide = function_wide_parameters(parser->state, name);
+        int direct = 0;
+        if (backend_is_aarch64(parser->state) && !returns_object && !wide && *signature) {
+            direct = arm_direct_arguments(parser, signature);
+            if (direct < 0) return -1;
+            if (!direct && !signature[1] && parameter_type(*signature)) {
+                /* A single scalar result already occupies x0, even after a nested call. */
+                ExprParser probe = *parser;
+                char type[128];
+                expr_value_type(&probe, type, 1);
+                if (emit_scalar_argument(parser, *signature, type)) return -1;
+                if (*signature == 'd' && arm_float(parser->state, A64_TO_DOUBLE, 0, 0, 0)) return -1;
+                direct = 1;
+            }
         }
+        if (!direct && expr_parse_call_arguments(parser, &arg_count, 32 - hidden_arg_count, &double_mask,
+                                                 wide, sizes + hidden_arg_count, signature)) return -1;
     }
     if (expr_expect_punct(parser, ")") != 0) {
         return -1;
@@ -1391,7 +1405,8 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
         return -1;
     }
 
-    if (emit_cleanup_call_arguments(parser->state, arg_count) != 0) {
+    if (emit_cleanup_call_arguments(parser->state, arg_count) != 0 ||
+        (backend_is_aarch64(parser->state) && arm_resume_operands(parser->state, saved))) {
         return -1;
     }
 
@@ -1409,6 +1424,12 @@ static int emit_named_object_call_to_pushed_address(ExprParser *parser, const ch
     int arg_count = 1;
     int sizes[32];
     unsigned long long double_mask = 0ULL;
+    int saved = 0;
+    if (backend_is_aarch64(parser->state)) {
+        if (emit_pop_to_register(parser->state, "x0")) return -1;
+        saved = arm_suspend_operands(parser->state);
+        if (saved < 0 || arm_push_argument(parser->state)) return -1;
+    }
 
     (void)expr_match_punct(parser, "(");
     if (!(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
@@ -1459,7 +1480,8 @@ static int emit_named_object_call_to_pushed_address(ExprParser *parser, const ch
     if (emit_call_symbol(parser->state, name)) return -1;
 
     if (arm_save_result(parser->state, function_return_type(parser->state, name), arg_count)) return -1;
-    return emit_cleanup_call_arguments(parser->state, arg_count);
+    if (emit_cleanup_call_arguments(parser->state, arg_count)) return -1;
+    return backend_is_aarch64(parser->state) ? arm_resume_operands(parser->state, saved) : 0;
 }
 
 static int expr_parse_primary(ExprParser *parser) {
@@ -1787,28 +1809,27 @@ static IrIntegerType arithmetic_type(const char *lhs, int lhs_unsigned, const ch
 
 static int emit_binary_op_mode(BackendState *state, const char *op, int use_unsigned, int unsigned_32bit_result) {
     if (backend_is_aarch64(state)) {
-        if (arm_regs(state, A64_MOV, 1, 2, 0, 0, 0) || emit_pop_to_register(state, "x1")) return -1;
+        int left = arm_take_operand(state, 1);
+        if (left < 0) return -1;
 
         if (unsigned_32bit_result && (names_equal(op, "/") || names_equal(op, "%") ||
                                      *op == '=' || *op == '!' || *op == '>' || *op == '<')) {
-            if (arm_regs(state, A64_UXTW, 1, 1, 1, 0, 0) || arm_regs(state, A64_UXTW, 1, 2, 2, 0, 0)) return -1;
+            if (arm_regs(state, A64_UXTW, 1, left, left, 0, 0) || arm_regs(state, A64_UXTW, 1, 0, 0, 0, 0)) return -1;
         }
         ArmOp code = names_equal(op, "+") ? A64_ADD : names_equal(op, "-") ? A64_SUB :
                      names_equal(op, "*") ? A64_MUL : names_equal(op, "&") ? A64_AND :
                      names_equal(op, "|") ? A64_ORR : names_equal(op, "^") ? A64_EOR :
                      names_equal(op, "<<") ? A64_LSL : A64_CMP;
         if (code != A64_CMP) {
-            if (arm_regs(state, code, 1, 0, 1, 2, 0)) return -1;
-            return unsigned_32bit_result ? arm_regs(state, A64_UXTW, 1, 0, 0, 0, 0) : 0;
+            return arm_regs(state, code, !unsigned_32bit_result, 0, left, 0, 0);
         }
-        if (names_equal(op, ">>")) return arm_regs(state, use_unsigned ? A64_LSR : A64_ASR, 1, 0, 1, 2, 0);
+        if (names_equal(op, ">>")) return arm_regs(state, use_unsigned ? A64_LSR : A64_ASR, 1, 0, left, 0, 0);
         if (names_equal(op, "/") || names_equal(op, "%")) {
-            if (arm_regs(state, use_unsigned ? A64_UDIV : A64_SDIV, 1, 3, 1, 2, 0)) return -1;
-            if (names_equal(op, "%")) return arm_regs(state, A64_MSUB, 1, 0, 3, 2, 1);
-            return arm_regs(state, A64_MOV, 1, 0, 3, 0, 0);
+            if (arm_regs(state, use_unsigned ? A64_UDIV : A64_SDIV, 1, *op == '%' ? 3 : 0, left, 0, 0)) return -1;
+            return *op == '%' ? arm_regs(state, A64_MSUB, 1, 0, 3, 0, left) : 0;
         }
 
-        if (arm_regs(state, A64_CMP, 1, 1, 2, 0, 0)) return -1;
+        if (arm_regs(state, A64_CMP, 1, left, 0, 0, 0)) return -1;
         if (use_unsigned && names_equal(op, "<")) return emit_set_condition(state, "lo");
         if (use_unsigned && names_equal(op, "<=")) return emit_set_condition(state, "ls");
         if (use_unsigned && names_equal(op, ">")) return emit_set_condition(state, "hi");
@@ -1875,8 +1896,9 @@ static int emit_double_binary_op(BackendState *state, const char *op) {
     int reverse_compare = names_equal(op, "<") || names_equal(op, "<=");
 
     if (backend_is_aarch64(state)) {
-        if (arm_regs(state, A64_MOV, 1, 2, 0, 0, 0) || emit_pop_to_register(state, "x1") ||
-            arm_float(state, A64_TO_DOUBLE, 0, 1, 0) || arm_float(state, A64_TO_DOUBLE, 1, 2, 0)) return -1;
+        int left = arm_take_operand(state, 1);
+        if (left < 0 || arm_float(state, A64_TO_DOUBLE, 0, left, 0) ||
+            arm_float(state, A64_TO_DOUBLE, 1, 0, 0)) return -1;
         ArmFloatOp arithmetic = names_equal(op, "+") ? A64_FADD : names_equal(op, "-") ? A64_FSUB :
                                 names_equal(op, "*") ? A64_FMUL : names_equal(op, "/") ? A64_FDIV : A64_FCMP;
         if (arithmetic != A64_FCMP) {
@@ -3108,6 +3130,8 @@ static int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized) {
     }
 
     if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "(")) {
+        IrOperand *close = parser->operand->match;
+        expr_next(parser);
         ExprParser grouped_type_parser = *parser;
         char grouped_type[128];
         char grouped_base_type[128];
@@ -3115,7 +3139,13 @@ static int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized) {
         grouped_type[0] = '\0';
         grouped_base_type[0] = '\0';
         expr_infer_result_type(&grouped_type_parser, grouped_type, sizeof(grouped_type));
-        expr_next(parser);
+        /* A grouped pointer used as a postfix base is already a value,
+           not the address of a slot containing another pointer. */
+        if (close && close->next && close->next->token.kind == EXPR_TOKEN_PUNCT &&
+            expr_is_index_or_arrow_text(close->next->token.text) && type_is_pointer_like(grouped_type)) {
+            if (expr_parse_expression(parser) || expr_expect_punct(parser, ")")) return -1;
+            return expr_parse_lvalue_suffixes(parser, byte_sized, 0, 0, grouped_type);
+        }
         if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "&")) {
             const char *inner_type = 0;
 
@@ -3327,46 +3357,12 @@ static int expr_parse_assignment(ExprParser *parser) {
                                         starts_with(target_base, "union:"));
                 if (lookup_array_storage(parser->state, name, &word_index) || target_is_object) {
                     int rhs_byte_sized = 0;
-                    int bytes = 0;
-                    int direct_store_size = -1;
-                    ExprParser object_rhs_snapshot = *parser;
-
-                    if (local_index >= 0) {
-                        bytes = parser->state->locals[local_index].stack_bytes;
-                    }
-                    if (bytes == 1) {
-                        direct_store_size = 1;
-                    } else if (bytes == 2) {
-                        direct_store_size = 2;
-                    } else if (bytes == 4) {
-                        direct_store_size = 4;
-                    } else if (bytes > 0 && bytes <= backend_stack_slot_size(parser->state)) {
-                        direct_store_size = 0;
-                    }
-                    if (object_rhs_snapshot.current.kind == EXPR_TOKEN_IDENTIFIER) {
-                        char function_name[COMPILER_IR_NAME_CAPACITY];
-                        rt_copy_string(function_name, sizeof(function_name), object_rhs_snapshot.current.text);
-                        expr_next(&object_rhs_snapshot);
-                        if (object_rhs_snapshot.current.kind == EXPR_TOKEN_PUNCT &&
-                            names_equal(object_rhs_snapshot.current.text, "(") &&
-                            function_returns_object(parser->state, function_name)) {
-                            expr_next(parser);
-                            return emit_named_call(parser, function_name, name);
-                        }
-                    }
                     if (expr_may_be_object_lvalue_source(parser)) {
                         if (expr_parse_lvalue_address(parser, &rhs_byte_sized) != 0) {
                             return -1;
                         }
                     } else if (expr_parse_assignment(parser) != 0) {
                         return -1;
-                    } else if (local_index >= 0 && direct_store_size >= 0) {
-                        return emit_local_address(parser->state,
-                                                  parser->state->locals[local_index].offset,
-                                                  backend_is_aarch64(parser->state) ? "x9" : "%rcx") == 0 &&
-                               emit_store_to_address_register(parser->state,
-                                                              backend_is_aarch64(parser->state) ? "x9" : "%rcx",
-                                                              direct_store_size) == 0 ? 0 : -1;
                     }
                     return emit_copy_object_to_name(parser->state, name);
                 }
@@ -4125,19 +4121,8 @@ static unsigned long long initializer_array_length_limit(const char *type_text, 
 }
 
 static int emit_offset_address(BackendState *state, const char *name, int offset_bytes) {
-    if (emit_address_of_name(state, name) != 0) {
-        return -1;
-    }
-    if (offset_bytes > 0) {
-        if (backend_is_aarch64(state))
-            return emit_aarch64_offset_address(state, "x0", "x0", offset_bytes, "x9");
-        if (emit_push_value(state) != 0 ||
-            emit_load_immediate(state, offset_bytes) != 0 ||
-            emit_binary_op(state, "+") != 0) {
-            return -1;
-        }
-    }
-    return 0;
+    if (emit_address_of_name(state, name)) return -1;
+    return emit_member_offset(state, offset_bytes);
 }
 
 static int zero_initializer(BackendState *state, const char *name, int bytes) {
@@ -4483,7 +4468,8 @@ int emit_array_initializer_store(BackendState *state, const char *name, const ch
     int bulk = backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name);
     if (bulk && (names_equal(expr, "{0}") || names_equal(expr, "{ 0 }")))
         return zero_initializer(state, name, storage_bytes);
-    if (element_scale > 8 || text_contains(target_type, "][") || text_contains(expr, "] =") ||
+    if (element_scale > 8 || starts_with(target_type, "struct:") || starts_with(target_type, "union:") ||
+        text_contains(target_type, "][") || text_contains(expr, "] =") ||
         text_contains(expr, "]=") || starts_with(target_type, "double[") || starts_with(target_type, "_Bool[")) {
         if (zero_initializer(state, name, storage_bytes) ||
             emit_initializer_value_at_offset(&parser, state, name, 0, target_type)) return -1;

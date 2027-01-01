@@ -217,7 +217,7 @@ static int rt_large_cache_put(RtHeapBlock *block) {
 
 /* Byte-aligned aliasing loads let the compiler choose legal instructions
    even on strict-alignment targets. Volatile stores avoid libc recursion. */
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(__GNUC__) || defined(__clang__) || defined(__NCC_UNALIGNED_WORD__)
 typedef size_t RtWord __attribute__((__aligned__(1), __may_alias__));
 #else
 typedef unsigned char RtWord;

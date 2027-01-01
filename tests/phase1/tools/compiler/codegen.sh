@@ -469,6 +469,18 @@ assert_file_contains "$WORK_DIR/compact_frame.s" 'b Lchoose_\.epilogue' "framed 
 "$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/compact_frame.c" -o "$WORK_DIR/compact_frame.o"
 assert_files_equal "$WORK_DIR/compact_frame.o" "$WORK_DIR/compact_frame_asm.o" "compact sequence and integrated assembly disagree"
 
+cat > "$WORK_DIR/register_values.c" <<'EOF'
+typedef struct {long a,b;} Pair;
+extern long consume(long, long, const char *, long);
+long call(long a, long b, const char *s) { return consume(a+b, a-b, s, (b+3)*a); }
+long pair(const Pair *p) { return (p->a+3)*(p->b-2); }
+EOF
+"$TEST_BIN_DIR/ncc" --target macos-aarch64 -S "$WORK_DIR/register_values.c" -o "$WORK_DIR/register_values.s"
+assert_file_contains "$WORK_DIR/register_values.s" 'bl _consume' "missing direct ABI call"
+if grep -Eq 'str x[0-9]+, \[sp, #-16\]!|ldr x[0-9]+, \[sp' "$WORK_DIR/register_values.s"; then
+    fail "simple arguments or member arithmetic spilled through temporary stack slots"
+fi
+
 cat > "$WORK_DIR/call_index_expr.c" <<'EOF'
 const char *pick(void) {
     return "ok";

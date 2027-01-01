@@ -24,6 +24,10 @@ These checks exercise individual semantics, not a self-hosting build.
 
 On macOS arm64, `make test-selfhost` builds the full native tool tree and
 runs these checks using the self-hosted compiler and its Mach-O linker.
+It also compares exit status, stdout and stderr against Clang-built newos
+utilities, including AWK field access, numeric conversion and error paths.
+Repeat just those comparisons with
+`python3 tests/compiler/userland.py build/selfhost-macos-aarch64 build/macos-aarch64`.
 To repeat just the differential checks, run
 `python3 tests/compiler/differential.py build/selfhost-macos-aarch64/ncc --project-link`.
 The test programs enter at `_main` and link without a C runtime. The separate
@@ -45,6 +49,32 @@ suite exercises odd aggregate tails and partial integer and byte templates.
 It also runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
 results, vector tails, overlapping buffers, zero trips and early returns.
+The independent [memory oracle](arm64_memory.c) checks the ncc-built runtime
+with unaligned offsets, partial words, overlapping moves, sentinel bytes,
+byte-search results and comparison order.
+
+## Generated utility performance
+
+On macOS arm64 run `make benchmark-generated-code` on an otherwise idle
+machine. It builds both tool trees, runs the utility comparisons, and writes
+two reports under `build/selfhost-macos-aarch64/`:
+
+- `generated-code.csv` records wall time in microseconds, including process
+  startup and exit, for seven randomized pairs per workload. One untimed
+  output comparison precedes each workload. Timed stdout goes to `/dev/null`;
+  nonzero status or unexpected stderr fails the benchmark. Each invocation
+  has a 30-second timeout.
+- `instructions.csv` records signed file bytes, `__text` bytes and static
+  ARM64 instruction counts per executable and compiler. The selected patterns
+  are single-register 16-byte pushes/pops, unsigned-offset 64-bit SP loads,
+  immediate SP additions, direct calls and word extensions. They are not
+  dynamic execution counts. The `rg` symlink is excluded.
+
+To change the sample count without rebuilding, run
+`python3 tests/compiler/userland.py build/selfhost-macos-aarch64 build/macos-aarch64 --benchmark --rounds 11`.
+Compare medians for the same workload. The reference is the project's
+Clang-built freestanding tree, not the macOS system utilities. These
+measurements include differences in runtime code and enabled fast paths.
 
 ## Self-hosted executable size
 
