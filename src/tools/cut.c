@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/string_scan.h"
 
 #include <limits.h>
 
@@ -172,8 +173,7 @@ static int cut_position_stream(int fd, const CutOptions *options, ToolOutputBuff
             if (!chars) {
                 i += rt_find_byte(chunk + i, total - i, (unsigned char)options->line_delimiter);
             } else if (!cluster.after_joiner && cluster.previous_codepoint != '\r') {
-                while (i < total && chunk[i] != options->line_delimiter &&
-                       (unsigned char)chunk[i] < 128U && chunk[i] != '\r') ++i;
+                i += platform_ascii_record_span(chunk + i, total - i, options->line_delimiter);
             }
             if (i > start) {
                 if (cut_span(out, options, chunk + start, i - start, position)) return -1;

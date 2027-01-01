@@ -872,6 +872,9 @@ int platform_collect_light_entries(
         if (de->d_type != DT_UNKNOWN) {
             entry->has_type = 1;
             entry->is_dir = de->d_type == DT_DIR ? 1 : 0;
+#ifdef DTTOIF
+            entry->type_mode = DTTOIF(de->d_type);
+#endif
         }
 #endif
         count += 1;

@@ -743,6 +743,20 @@ static int parse_expression(FindParser *parser, int *node_out) {
     return 0;
 }
 
+static int needs_only_type(const FindOptions *options) {
+    for (int i = 0; i < options->node_count; ++i) {
+        switch (options->nodes[i].type) {
+            case FIND_NODE_TRUE: case FIND_NODE_AND: case FIND_NODE_OR: case FIND_NODE_NOT:
+            case FIND_NODE_NAME: case FIND_NODE_INAME: case FIND_NODE_PATH: case FIND_NODE_TYPE:
+            case FIND_NODE_PRINT: case FIND_NODE_PRINT0: case FIND_NODE_PRUNE:
+                break;
+            default:
+                return 0;
+        }
+    }
+    return 1;
+}
+
 static int find_walk_callback(const char *path, const PlatformDirEntry *entry, int depth, ToolWalkControl *control, void *user_data) {
     FindWalkContext *context = (FindWalkContext *)user_data;
     const FindOptions *options = context->options;
@@ -825,6 +839,7 @@ int main(int argc, char **argv) {
     }
     walk_options.min_depth = 0;
     walk_options.max_depth = options.has_maxdepth ? options.maxdepth : -1;
+    walk_options.type_only = needs_only_type(&options);
     for (i = 0; i < start_count; ++i) {
         int rc = tool_walk_path(start_paths[i], &walk_options, find_walk_callback, &walk_context);
         if (walk_context.write_failed || (walk_context.output && tool_output_buffer_flush(&output))) {

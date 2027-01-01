@@ -18,6 +18,10 @@ Output is buffered and flushed at the end of each input. In field mode
 selected spans can cross input buffers; selected empty fields still
 contribute separators.
 
+Character mode scans ASCII runs in blocks and keeps grapheme state across
+reads. A combining mark or emoji joiner at a buffer boundary does not
+start a new position just because it arrived in a separate read.
+
 ## CURRENT CAPABILITIES
 
 - select byte or character ranges

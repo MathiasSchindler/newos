@@ -16,6 +16,19 @@ static inline unsigned x86_mask(X86Bytes lanes) {
     return (unsigned)__builtin_ia32_pmovmskb128(lanes);
 }
 
+/* A set sign bit already marks a non-ASCII byte. CR may start a CRLF cluster. */
+static inline size_t x86_ascii_record_span(const char *p, size_t n, char delimiter) {
+    size_t i = 0;
+    while (n - i >= 16U) {
+        X86Bytes v = *(const X86Bytes *)(p + i);
+        unsigned hits = x86_mask(v | (X86Bytes)(v == delimiter) | (X86Bytes)(v == '\r'));
+        if (hits) return i + __builtin_ctz(hits);
+        i += 16U;
+    }
+    while (i < n && (unsigned char)p[i] < 128U && p[i] != delimiter && p[i] != '\r') ++i;
+    return i;
+}
+
 /* n is a multiple of 16. Each match contributes 255 to the sum of absolute differences from zero. */
 static inline size_t x86_count_byte(const unsigned char *p, size_t n, unsigned char byte) {
     typedef long long Sums __attribute__((__vector_size__(16)));
@@ -30,10 +43,12 @@ static inline size_t x86_count_byte(const unsigned char *p, size_t n, unsigned c
 /* n counts possible starts, so the second load also ends within the input. */
 static inline size_t x86_literal_candidate(const char *p, size_t n, const char *needle, size_t last) {
     size_t i = 0;
+    X86Bytes first_byte = (X86Bytes){0} + needle[0];
+    X86Bytes last_byte = (X86Bytes){0} + needle[last];
     while (n - i >= 16U) {
         X86Bytes a = *(const X86Bytes *)(p + i);
         X86Bytes b = *(const X86Bytes *)(p + i + last);
-        unsigned hits = x86_mask((X86Bytes)((a == needle[0]) & (b == needle[last])));
+        unsigned hits = x86_mask((X86Bytes)((a == first_byte) & (b == last_byte)));
         if (hits) return i + __builtin_ctz(hits);
         i += 16U;
     }

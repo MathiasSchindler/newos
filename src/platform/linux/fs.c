@@ -680,13 +680,12 @@ int platform_collect_light_entries(
                     return PLATFORM_ENTRIES_FULL;
                 }
                 entry = &entries_out[count];
-                rt_memset(entry, 0, sizeof(*entry));
                 copy_string(entry->name, sizeof(entry->name), name);
-                entry->is_hidden = name[0] == '.' ? 1 : 0;
-                if (dirent->d_type != LINUX_DT_UNKNOWN) {
-                    entry->has_type = 1;
-                    entry->is_dir = dirent->d_type == LINUX_DT_DIR ? 1 : 0;
-                }
+                entry->is_hidden = name[0] == '.';
+                entry->has_type = dirent->d_type != LINUX_DT_UNKNOWN;
+                entry->is_dir = dirent->d_type == LINUX_DT_DIR;
+                /* Linux d_type is the file type nibble of st_mode, or zero. */
+                entry->type_mode = (unsigned int)dirent->d_type << 12;
                 count += 1;
             }
             offset += dirent->d_reclen;

@@ -27,6 +27,12 @@ assert_file_contains "$WORK_DIR/print0.out" 'skipped.txt' "find -mindepth/-print
 "${TEST_BIN_DIR}/find" "$WORK_DIR/tree" -type l > "$WORK_DIR/links.out"
 assert_file_contains "$WORK_DIR/links.out" 'kept.link' "find -type l did not report symlinks"
 
+"$TEST_BIN_DIR/find" "$WORK_DIR/tree" -type f -size 0c > "$WORK_DIR/empty-files"
+assert_line_equals "$WORK_DIR/empty-files" "$WORK_DIR/tree/keep/empty.LOG" "find -type with -size needs full metadata"
+if grep -q 'kept.link' "$WORK_DIR/print0.out"; then
+    fail "find -type f treated a symlink as a regular file"
+fi
+
 "${TEST_BIN_DIR}/find" "$WORK_DIR/tree" -name kept.txt -exec "${TEST_BIN_DIR}/echo" found {} ';' > "$WORK_DIR/exec.out"
 assert_file_contains "$WORK_DIR/exec.out" 'found .*kept.txt' "find -exec did not run the requested command"
 

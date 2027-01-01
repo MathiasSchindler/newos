@@ -191,6 +191,7 @@ int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **ent
 }
 
 static int tool_walk_path_impl(const char *path,
+                               unsigned int type_mode,
                                const ToolWalkOptions *options,
                                ToolWalkCallback callback,
                                void *user_data,
@@ -202,7 +203,10 @@ static int tool_walk_path_impl(const char *path,
     size_t count = 0U;
     size_t i;
 
-    if (platform_get_path_info(path, &current) != 0) {
+    if (options->type_only && type_mode) {
+        current.mode = type_mode;
+        current.is_dir = type_mode == 0040000U;
+    } else if (platform_get_path_info(path, &current) != 0) {
         return -1;
     }
 
@@ -226,7 +230,7 @@ static int tool_walk_path_impl(const char *path,
             continue;
         }
         if (tool_join_path(path, entries[i].name, child_path, sizeof(child_path)) != 0 ||
-            tool_walk_path_impl(child_path, options, callback, user_data, depth + 1) != 0) {
+            tool_walk_path_impl(child_path, entries[i].type_mode, options, callback, user_data, depth + 1) != 0) {
             rt_free(entries);
             return -1;
         }
@@ -243,11 +247,10 @@ int tool_walk_path(const char *path, const ToolWalkOptions *options, ToolWalkCal
         return -1;
     }
     if (options == 0) {
-        default_options.min_depth = 0;
-        default_options.max_depth = -1;
+        default_options = (ToolWalkOptions){.max_depth = -1};
         options = &default_options;
     }
-    return tool_walk_path_impl(path, options, callback, user_data, 0);
+    return tool_walk_path_impl(path, 0, options, callback, user_data, 0);
 }
 
 static unsigned int tool_permission_mask_for_who(unsigned int who, char permission, unsigned int current_mode, unsigned int flags) {

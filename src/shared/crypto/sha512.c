@@ -1,5 +1,6 @@
 #include "crypto/sha512.h"
 #include "runtime.h"
+#include "../../platform/common/sha512.h"
 
 static unsigned long long crypto_rotr64(unsigned long long value, unsigned int count) {
     return (value >> count) | (value << (64U - count));
@@ -29,7 +30,7 @@ static const unsigned long long g_sha512_k[80] = {
 };
 
 static void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned char block[128]) {
-    unsigned long long w[16];
+    unsigned long long w[80];
     unsigned long long a;
     unsigned long long b;
     unsigned long long c;
@@ -41,15 +42,7 @@ static void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned cha
     unsigned int i;
 
     for (i = 0; i < 16U; ++i) {
-        size_t offset = (size_t)i * 8U;
-        w[i] = ((unsigned long long)block[offset] << 56) |
-               ((unsigned long long)block[offset + 1U] << 48) |
-               ((unsigned long long)block[offset + 2U] << 40) |
-               ((unsigned long long)block[offset + 3U] << 32) |
-               ((unsigned long long)block[offset + 4U] << 24) |
-               ((unsigned long long)block[offset + 5U] << 16) |
-               ((unsigned long long)block[offset + 6U] << 8) |
-               (unsigned long long)block[offset + 7U];
+        w[i] = platform_sha512_load(block + (size_t)i * 8U);
     }
 
     a = ctx->state[0];
@@ -61,35 +54,38 @@ static void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned cha
     g = ctx->state[6];
     h = ctx->state[7];
 
-    for (i = 0; i < 80U; ++i) {
-        unsigned int idx = i & 15U;
-
-        if (i >= 16U) {
-            unsigned long long s0 = crypto_rotr64(w[(idx + 1U) & 15U], 1U) ^
-                                    crypto_rotr64(w[(idx + 1U) & 15U], 8U) ^
-                                    (w[(idx + 1U) & 15U] >> 7);
-            unsigned long long s1 = crypto_rotr64(w[(idx + 14U) & 15U], 19U) ^
-                                    crypto_rotr64(w[(idx + 14U) & 15U], 61U) ^
-                                    (w[(idx + 14U) & 15U] >> 6);
-            w[idx] += s0 + w[(idx + 9U) & 15U] + s1;
+    /* Rotate the argument roles instead of moving all eight words every round. */
+#define SHA512_STEP(a,b,c,d,e,f,g,h) do { \
+    unsigned long long s1 = crypto_rotr64(e, 14) ^ crypto_rotr64(e, 18) ^ crypto_rotr64(e, 41); \
+    unsigned long long s0 = crypto_rotr64(a, 28) ^ crypto_rotr64(a, 34) ^ crypto_rotr64(a, 39); \
+    h += s1 + (g ^ (e & (f ^ g))) + g_sha512_k[i] + w[i]; \
+    d += h; \
+    h += s0 + ((a & b) ^ (c & (a ^ b))); \
+    ++i; \
+} while (0)
+    for (i = 0; i < 80U;) {
+        if (i < 64U) {
+#ifdef PLATFORM_SHA512_SCHEDULE
+            PLATFORM_SHA512_SCHEDULE(w + i);
+#else
+            for (unsigned int j = i; j < i + 8U; ++j) {
+                unsigned long long x = w[j + 1], y = w[j + 14];
+                unsigned long long s0 = crypto_rotr64(x, 1) ^ crypto_rotr64(x, 8) ^ (x >> 7);
+                unsigned long long s1 = crypto_rotr64(y, 19) ^ crypto_rotr64(y, 61) ^ (y >> 6);
+                w[j + 16] = w[j] + s0 + w[j + 9] + s1;
+            }
+#endif
         }
-
-        unsigned long long s1 = crypto_rotr64(e, 14U) ^ crypto_rotr64(e, 18U) ^ crypto_rotr64(e, 41U);
-        unsigned long long ch = (e & f) ^ ((~e) & g);
-        unsigned long long temp1 = h + s1 + ch + g_sha512_k[i] + w[idx];
-        unsigned long long s0 = crypto_rotr64(a, 28U) ^ crypto_rotr64(a, 34U) ^ crypto_rotr64(a, 39U);
-        unsigned long long maj = (a & b) ^ (a & c) ^ (b & c);
-        unsigned long long temp2 = s0 + maj;
-
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
+        SHA512_STEP(a,b,c,d,e,f,g,h);
+        SHA512_STEP(h,a,b,c,d,e,f,g);
+        SHA512_STEP(g,h,a,b,c,d,e,f);
+        SHA512_STEP(f,g,h,a,b,c,d,e);
+        SHA512_STEP(e,f,g,h,a,b,c,d);
+        SHA512_STEP(d,e,f,g,h,a,b,c);
+        SHA512_STEP(c,d,e,f,g,h,a,b);
+        SHA512_STEP(b,c,d,e,f,g,h,a);
     }
+#undef SHA512_STEP
 
     ctx->state[0] += a;
     ctx->state[1] += b;
@@ -156,6 +152,11 @@ void crypto_sha512_update(CryptoSha512Context *ctx, const unsigned char *data, s
     crypto_sha512_add_bits(ctx, (unsigned long long)len * 8ULL);
 
     while (i < len) {
+        if (!ctx->buffer_len && len - i >= CRYPTO_SHA512_BLOCK_SIZE) {
+            crypto_sha512_transform(ctx, data + i);
+            i += CRYPTO_SHA512_BLOCK_SIZE;
+            continue;
+        }
         size_t space = CRYPTO_SHA512_BLOCK_SIZE - ctx->buffer_len;
         size_t chunk = (len - i < space) ? (len - i) : space;
 
@@ -171,8 +172,7 @@ void crypto_sha512_update(CryptoSha512Context *ctx, const unsigned char *data, s
 }
 
 void crypto_sha512_final(CryptoSha512Context *ctx, unsigned char out[CRYPTO_SHA512_DIGEST_SIZE]) {
-    unsigned char pad = 0x80U;
-    unsigned char zero = 0U;
+    static const unsigned char padding[128] = {0x80U};
     unsigned char length_bytes[16];
     unsigned int i;
 
@@ -185,10 +185,7 @@ void crypto_sha512_final(CryptoSha512Context *ctx, unsigned char out[CRYPTO_SHA5
         length_bytes[8U + i] = (unsigned char)((ctx->bit_count_low >> (56U - 8U * i)) & 0xffU);
     }
 
-    crypto_sha512_update(ctx, &pad, 1U);
-    while (ctx->buffer_len != 112U) {
-        crypto_sha512_update(ctx, &zero, 1U);
-    }
+    crypto_sha512_update(ctx, padding, (ctx->buffer_len < 112U ? 112U : 240U) - ctx->buffer_len);
     crypto_sha512_update(ctx, length_bytes, 16U);
 
     for (i = 0; i < 8U; ++i) {

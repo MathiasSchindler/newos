@@ -20,6 +20,10 @@ find [path ...] [-name pattern] [-iname pattern] [-path pattern]
 `find` walks directory trees starting from each given path (default: `.`) and
 prints paths that match the specified filters.
 
+For expressions that only need names, paths or types, `find` uses the
+file type reported by the directory when available. Unknown types and
+expressions requiring metadata still use per-path lookups.
+
 ## CURRENT CAPABILITIES
 
 - Filter by name glob pattern (`-name`)

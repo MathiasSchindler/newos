@@ -197,7 +197,9 @@ STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string
 MEMORY_HEADERS := src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h \
 	src/arch/x86_64/memory.h src/arch/x86_64/cpu.h src/arch/x86_64/avx2.h
 CRC32_HEADERS := src/platform/common/crc32.h src/arch/x86_64/crc32.h src/arch/x86_64/cpu.h
+SHA1_HEADERS := src/platform/common/sha1.h src/arch/x86_64/sha1.h src/arch/x86_64/cpu.h
 SHA256_HEADERS := src/platform/common/sha256.h src/arch/aarch64/sha256.h src/arch/x86_64/sha256.h src/arch/x86_64/cpu.h
+SHA512_HEADERS := src/platform/common/sha512.h src/arch/x86_64/sha512.h
 SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS) $(MEMORY_HEADERS) $(CRC32_HEADERS) $(SHA256_HEADERS)
 IMAGE_SOURCES := $(shell grep -oE '"src/shared/(image/[^"]+|crypto/(sha256|p256))\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 IMAGE_TOOLS := imginfo imgcheck imgmeta c2pa
@@ -1006,12 +1008,16 @@ $(addprefix $(INCEPTION_BUILD_DIR)/,$(INCEPTION_UNICODE_TOOLS)): $(INCEPTION_BUI
 
 $(sort $(BUILD_DIR)/base64 $(TARGET_BUILD_DIR)/base64 $(INCEPTION_BUILD_DIR)/base64 $(MACOS_BUILD_DIR)/.obj/src/tools/base64.lto.o): src/platform/common/base64.h src/arch/aarch64/base64.h
 $(sort $(BUILD_DIR)/wc $(TARGET_BUILD_DIR)/wc $(INCEPTION_BUILD_DIR)/wc $(MACOS_BUILD_DIR)/.obj/src/tools/wc.lto.o $(BUILD_DIR)/sh $(TARGET_BUILD_DIR)/sh $(INCEPTION_BUILD_DIR)/sh $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_wc.h src/platform/common/wc.h src/arch/aarch64/wc.h src/arch/x86_64/scan.h
-$(sort $(BUILD_DIR)/grep $(TARGET_BUILD_DIR)/grep $(INCEPTION_BUILD_DIR)/grep $(MACOS_BUILD_DIR)/.obj/src/tools/grep.lto.o): src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
+$(foreach dir,$(sort $(BUILD_DIR) $(TARGET_BUILD_DIR) $(INCEPTION_BUILD_DIR)),$(dir)/grep $(dir)/ripgrep) $(call macos_objects,src/tools/grep.c src/tools/ripgrep.c): src/shared/tool_grep.h src/platform/common/grep.h src/arch/aarch64/grep.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
+$(MACOS_BUILD_DIR)/.obj/src/tools/cut.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/ripgrep.lto.o: $(STRING_SCAN_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/memory.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/memory.lto.o: $(MEMORY_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/compression/crc32.o $(MACOS_BUILD_DIR)/.obj/src/shared/compression/crc32.lto.o: $(CRC32_HEADERS)
+$(addprefix $(BUILD_DIR)/,$(HASH_TOOLS) $(PGP_TOOLS) $(PGPQUERY_TOOLS) git ssh sshd wget wtf mail): $(SHA1_HEADERS) $(SHA512_HEADERS)
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/crypto/sha1.o $(MACOS_BUILD_DIR)/.obj/src/shared/crypto/sha1.lto.o: $(SHA1_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/crypto/sha256.o $(MACOS_BUILD_DIR)/.obj/src/shared/crypto/sha256.lto.o: $(SHA256_HEADERS)
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/crypto/sha512.o $(MACOS_BUILD_DIR)/.obj/src/shared/crypto/sha512.lto.o: $(SHA512_HEADERS)
 $(BUILD_DIR)/time $(MACOS_BUILD_DIR)/.obj/src/platform/macos/freestanding.lto.o: src/platform/common/rusage.h
 $(sort $(BUILD_DIR)/tr $(TARGET_BUILD_DIR)/tr $(INCEPTION_BUILD_DIR)/tr $(MACOS_BUILD_DIR)/.obj/src/tools/tr.lto.o): src/platform/common/tr.h src/arch/aarch64/tr.h
 $(sort $(BUILD_DIR)/objdump $(TARGET_BUILD_DIR)/objdump $(INCEPTION_BUILD_DIR)/objdump $(MACOS_BUILD_DIR)/.obj/src/tools/objdump.lto.o): src/arch/aarch64/disasm.h src/arch/x86_64/disasm.h src/shared/object_util.h

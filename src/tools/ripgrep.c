@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "tool_grep.h"
 #include "../platform/common/string_scan.h"
 
 #define RG_ENTRY_CAPACITY 1024
@@ -51,6 +52,7 @@ typedef struct {
     int max_depth;
     int color_mode;
     ToolRegexPattern literal;
+    ToolLiteral count_literal;
     const char *patterns[RG_MAX_PATTERNS];
     int pattern_count;
     const char *globs[RG_MAX_GLOBS];
@@ -244,6 +246,33 @@ static void apply_smart_case(RgOptions *options) {
             return;
         }
     }
+}
+
+static int prepare_literal(RgOptions *options) {
+    if (options->pattern_count != 1 || options->whole_word) return 0;
+    const char *pattern = options->patterns[0];
+    size_t length = rt_strlen(pattern);
+    if (length > TOOL_REGEX_MAX_PATTERN_BYTES) return 0;
+    if (options->fixed_strings) {
+        if (rt_utf8_validate(pattern, length)) return 0;
+        if (options->ignore_case) {
+            for (size_t i = 0; i < length; ++i)
+                if ((unsigned char)pattern[i] >= 128U) return 0;
+        }
+        if (tool_regex_prepare_literal(&options->literal, pattern, length, options->ignore_case)) return -1;
+    } else {
+        ToolRegexPattern prepared;
+        if (tool_regex_prepare(&prepared, pattern) || !prepared.literal) return 0;
+        prepared.ignore_case = options->ignore_case;
+        options->literal = prepared;
+    }
+    if (options->count_only && !options->ignore_case && !options->stats &&
+        !options->invert_match && !options->has_max_count &&
+        !options->files_with_matches && !options->files_without_match &&
+        length && rt_find_byte(pattern, length, '\n') == length) {
+        tool_literal_init(&options->count_literal, pattern, length);
+    }
+    return 0;
 }
 
 static const char *relative_to_base(const char *base, const char *path) {
@@ -707,6 +736,19 @@ static int rg_stream_file(int fd,
     int stop = 0;
     long bytes_read;
 
+    if (options->count_literal.length) {
+        static char count_chunk[TOOL_REGEX_MAX_PATTERN_BYTES + TOOL_GREP_READ_SIZE];
+        int rc = tool_count_literal_lines(fd, count_chunk + TOOL_REGEX_MAX_PATTERN_BYTES, options->count_literal.length,
+                                          tool_literal_end, &options->count_literal, 0, &match_count);
+        if (rc < 0) return -1;
+        if (rc) {
+            if (matched_out) *matched_out = 0;
+            return 0;
+        }
+        matched = match_count != 0;
+        goto report;
+    }
+
     if (rg_can_use_simple_output(options, show_path)) {
         tool_output_buffer_init(&simple_output, 1);
         while ((bytes_read = platform_read(fd, chunk, sizeof(chunk))) > 0) {
@@ -788,6 +830,7 @@ static int rg_stream_file(int fd,
         if (process_rg_line(options, path, show_path, line_no, line, &match_count, &matched, &heading_printed, &stop) != 0) return -1;
     }
 
+report:
     if (options->count_only && !options->quiet && !options->files_with_matches && !options->files_without_match) {
         if (show_path && (rt_write_cstr(1, path) != 0 || rt_write_char(1, ':') != 0)) {
             return -1;
@@ -1357,14 +1400,9 @@ int main(int argc, char **argv) {
         }
         path_start = s.argi;
         apply_smart_case(&options);
-        if (options.fixed_strings && options.pattern_count == 1 && !options.ignore_case && !options.whole_word) {
-            const char *pattern = options.patterns[0];
-            size_t length = rt_strlen(pattern);
-            if (length < RG_LINE_CAPACITY && !rt_utf8_validate(pattern, length) &&
-                tool_regex_prepare_literal(&options.literal, pattern, length, 0)) {
-                tool_write_error("rg", "invalid literal pattern", 0);
-                return 2;
-            }
+        if (prepare_literal(&options)) {
+            tool_write_error("rg", "invalid literal pattern", 0);
+            return 2;
         }
     }
 

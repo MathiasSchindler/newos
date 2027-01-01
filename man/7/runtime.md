@@ -104,12 +104,13 @@ hosted and freestanding builds.
 - `hash_util.*` and `crypto/` — MD5, SHA-2, public-key, ECDSA, X25519/Ed25519,
   ChaCha20-Poly1305, AES-GCM, X.509, and protocol-specific crypto helpers;
   RSA-compatible modular exponentiation uses Montgomery arithmetic for odd
-  moduli and falls back to the generic reducer otherwise. SHA-256 processes
-  complete blocks in batches. The x86-64 implementation checks for both
-  SHA and SSSE3 before using SHA-NI. The optional ARM SHA path remains
-  controlled by `NEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA`. The portable C
-  implementation remains available. Use `NEWOS_DISABLE_SHA_NI` and
-  `NEWOS_DISABLE_PCLMUL` to test the x86-64 fallbacks.
+  moduli and falls back to the generic reducer otherwise. SHA-1 and SHA-256
+  process complete blocks in batches. On x86-64 they check for SHA and
+  SSSE3 before using SHA-NI. SHA-384 and SHA-512 compute pairs of message
+  schedule words with SSE2 when available. The optional ARM SHA-256 path
+  remains controlled by `NEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA`. Use
+  `NEWOS_DISABLE_SHA_NI`, `NEWOS_SHA512_DISABLE_SSE2` and
+  `NEWOS_DISABLE_PCLMUL` to test the portable x86-64 fallbacks.
 - `tls/` — compact TLS 1.2/1.3 client-side machinery used through the platform
   TLS interface; X.509 verification caches the loaded trust bundle and parsed
   trust anchors within a process so tools with multiple HTTPS/TLS connections

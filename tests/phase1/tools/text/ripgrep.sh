@@ -60,6 +60,27 @@ printf '%08190d\n%08189d\na.b\naxb\na.b' 0 0 > "$WORK_DIR/split"
 "$TEST_BIN_DIR/rg" -F -c 'a.b' < "$WORK_DIR/split" > "$WORK_DIR/split.out"
 assert_line_equals "$WORK_DIR/split.out" 2 "rg lost a split or unterminated fixed match"
 
+printf '%065534dmatch match\nmatch%070000dmatch\nlast match' 0 0 > "$WORK_DIR/count-blocks"
+"$TEST_BIN_DIR/rg" -F -c match < "$WORK_DIR/count-blocks" > "$WORK_DIR/count-blocks.out"
+assert_line_equals "$WORK_DIR/count-blocks.out" 3 "rg -Fc lost a split literal or counted a line twice"
+"$TEST_BIN_DIR/rg" -c match < "$WORK_DIR/count-blocks" > "$WORK_DIR/plain-count"
+assert_files_equal "$WORK_DIR/count-blocks.out" "$WORK_DIR/plain-count" "rg -c and -Fc disagree for a literal"
+long_pattern=$(printf '%0256d' 0)
+printf '%65500s%s\n' '' "$long_pattern" > "$WORK_DIR/long-prefix"
+"$TEST_BIN_DIR/rg" -Fc "$long_pattern" < "$WORK_DIR/long-prefix" > "$WORK_DIR/long-count"
+assert_line_equals "$WORK_DIR/long-count" 1 "rg -Fc missed a 256-byte pattern across the read boundary"
+printf 'Fa.b\nfaXb\nFA.B\n' | "$TEST_BIN_DIR/rg" -Fi -c 'fa.b' > "$WORK_DIR/folded-count"
+assert_line_equals "$WORK_DIR/folded-count" 2 "rg -Fi treated a metacharacter as a regex"
+printf 'Fa.b\nfaXb\nFA.B\n' | "$TEST_BIN_DIR/rg" -i -c 'fa.b' > "$WORK_DIR/regex-count"
+assert_line_equals "$WORK_DIR/regex-count" 3 "rg -i treated a regex as a literal"
+printf '\000' >> "$WORK_DIR/count-blocks"
+rc=0
+"$TEST_BIN_DIR/rg" -F -c match < "$WORK_DIR/count-blocks" > "$WORK_DIR/count-binary.out" || rc=$?
+assert_text_equals "$rc" 1 "rg -Fc reported matches before a late binary marker"
+[ ! -s "$WORK_DIR/count-binary.out" ] || fail "rg -Fc emitted a partial binary count"
+printf 'match\nmatch\n' | "$TEST_BIN_DIR/rg" -F -c -m 1 match > "$WORK_DIR/limited-count"
+assert_line_equals "$WORK_DIR/limited-count" 1 "rg -Fc ignored the match limit"
+
 printf 'one\ntwo platform\n' | "${TEST_BIN_DIR}/rg" --no-line-number platform > "$WORK_DIR/stdin.out"
 printf 'two platform\n' > "$WORK_DIR/stdin.expected"
 assert_files_equal "$WORK_DIR/stdin.expected" "$WORK_DIR/stdin.out" "rg should search piped stdin when no path is supplied"

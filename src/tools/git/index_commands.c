@@ -364,10 +364,7 @@ static int git_add_stage_one_path(GitAddContext *context, const char *arg) {
     }
     if (platform_get_path_info(full_path, &info) == 0) {
         if (info.is_dir) {
-            ToolWalkOptions options;
-
-            options.min_depth = 0;
-            options.max_depth = -1;
+            ToolWalkOptions options = {.max_depth = -1};
             return tool_walk_path(full_path, &options, git_add_stage_walk_callback, context);
         }
         if (context->ignores != 0 && git_ignore_matches(context->ignores, relative, 0) && git_index_find(context->index, relative) == 0) {

@@ -105,6 +105,7 @@ typedef struct {
     char name[PLATFORM_NAME_CAPACITY];
     int is_dir;
     int has_type;
+    unsigned int type_mode; /* File type bits only, zero when unavailable. */
     int is_hidden;
 } PlatformLightDirEntry;
 

@@ -30,7 +30,9 @@ Hidden files and directories are skipped by default. Use `--hidden` when dotfile
 - optional column-number output with `--column`
 - file-name prefixes when searching more than one path or recursively
 - heading output with `--heading`
-- count-only output with `-c` or `--count`
+- count-only output with `-c` or `--count`; simple case-sensitive literal
+  counts scan blocks without buffering whole lines, including an
+  unterminated final line
 - only-matching output with `-o` or `--only-matching`
 - quiet exit-code-only mode with `-q` or `--quiet`
 - list files with matches using `-l` or `--files-with-matches`

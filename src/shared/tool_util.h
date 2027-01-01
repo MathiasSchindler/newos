@@ -360,6 +360,7 @@ int tool_path_base_is_dot_or_dotdot(const char *path);
 int tool_build_sibling_program_path(const char *argv0, const char *program_name, char *buffer, size_t buffer_size);
 void tool_resolve_host_program_path(char **argv_exec, char *buffer, size_t buffer_size);
 int tool_wildcard_match(const char *pattern, const char *text);
+#define TOOL_REGEX_MAX_PATTERN_BYTES (64U * 1024U)
 typedef struct {
     const char *pattern;
     size_t length;
@@ -410,6 +411,7 @@ int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **ent
 typedef struct {
     int min_depth;
     int max_depth;
+    int type_only; /* Callback needs only the path, is_dir and file type bits. */
 } ToolWalkOptions;
 
 typedef struct {

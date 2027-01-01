@@ -1,5 +1,6 @@
 #include "crypto/sha1.h"
 #include "runtime.h"
+#include "../../platform/common/sha1.h"
 
 static unsigned int crypto_sha1_rotl32(unsigned int value, unsigned int count) {
     return (value << count) | (value >> (32U - count));
@@ -65,6 +66,16 @@ static void crypto_sha1_transform(CryptoSha1Context *ctx, const unsigned char bl
 #undef SHA1_STEP
 }
 
+static void crypto_sha1_blocks(CryptoSha1Context *ctx, const unsigned char *data, size_t blocks) {
+#ifdef PLATFORM_SHA1_BLOCKS
+    if (PLATFORM_SHA1_BLOCKS(ctx->state, data, blocks)) return;
+#endif
+    while (blocks--) {
+        crypto_sha1_transform(ctx, data);
+        data += CRYPTO_SHA1_BLOCK_SIZE;
+    }
+}
+
 void crypto_sha1_init(CryptoSha1Context *ctx) {
     if (ctx == 0) return;
     ctx->state[0] = 0x67452301U;
@@ -82,14 +93,13 @@ void crypto_sha1_update(CryptoSha1Context *ctx, const unsigned char *data, size_
     if (ctx == 0 || (data == 0 && len != 0U)) return;
     ctx->bit_count += (unsigned long long)len * 8ULL;
 
-    if (ctx->buffer_len == 0U) {
-        while (len - offset >= CRYPTO_SHA1_BLOCK_SIZE) {
-            crypto_sha1_transform(ctx, data + offset);
-            offset += CRYPTO_SHA1_BLOCK_SIZE;
-        }
-    }
-
     while (offset < len) {
+        if (!ctx->buffer_len && len - offset >= CRYPTO_SHA1_BLOCK_SIZE) {
+            size_t blocks = (len - offset) / CRYPTO_SHA1_BLOCK_SIZE;
+            crypto_sha1_blocks(ctx, data + offset, blocks);
+            offset += blocks * CRYPTO_SHA1_BLOCK_SIZE;
+            continue;
+        }
         size_t space = CRYPTO_SHA1_BLOCK_SIZE - ctx->buffer_len;
         size_t chunk = (len - offset < space) ? (len - offset) : space;
 
@@ -97,15 +107,14 @@ void crypto_sha1_update(CryptoSha1Context *ctx, const unsigned char *data, size_
         ctx->buffer_len += chunk;
         offset += chunk;
         if (ctx->buffer_len == CRYPTO_SHA1_BLOCK_SIZE) {
-            crypto_sha1_transform(ctx, ctx->buffer);
+            crypto_sha1_blocks(ctx, ctx->buffer, 1);
             ctx->buffer_len = 0U;
         }
     }
 }
 
 void crypto_sha1_final(CryptoSha1Context *ctx, unsigned char out[CRYPTO_SHA1_DIGEST_SIZE]) {
-    unsigned char pad = 0x80U;
-    unsigned char zero = 0U;
+    static const unsigned char padding[64] = {0x80U};
     unsigned char length_bytes[8];
     unsigned int index;
 
@@ -114,10 +123,7 @@ void crypto_sha1_final(CryptoSha1Context *ctx, unsigned char out[CRYPTO_SHA1_DIG
         length_bytes[index] = (unsigned char)(ctx->bit_count >> (56U - 8U * index));
     }
 
-    crypto_sha1_update(ctx, &pad, 1U);
-    while (ctx->buffer_len != 56U) {
-        crypto_sha1_update(ctx, &zero, 1U);
-    }
+    crypto_sha1_update(ctx, padding, (ctx->buffer_len < 56U ? 56U : 120U) - ctx->buffer_len);
     crypto_sha1_update(ctx, length_bytes, sizeof(length_bytes));
 
     for (index = 0U; index < 5U; ++index) {

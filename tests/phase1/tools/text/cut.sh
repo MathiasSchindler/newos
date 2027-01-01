@@ -76,6 +76,10 @@ assert_line_equals "$WORK_DIR/boundary.out" '👍🏽' "cut split a multibyte gr
 printf '\342\200\215aX\nZ\342\200\215aX\n' | "$TEST_BIN_DIR/cut" -c 1 > "$WORK_DIR/joiner.out"
 printf '\342\200\215\nZ\342\200\215a\n' > "$WORK_DIR/joiner.expected"
 assert_files_equal "$WORK_DIR/joiner.expected" "$WORK_DIR/joiner.out" "cut confused leading and embedded joiners"
+printf '%08191d\r\nx\0%015dé👩‍💻\0' 0 0 > "$WORK_DIR/record-boundaries"
+"$TEST_BIN_DIR/cut" -z -c 16-17,8192 < "$WORK_DIR/record-boundaries" > "$WORK_DIR/record-boundaries.out"
+printf '00\r\n\0é👩‍💻\0' > "$WORK_DIR/record-boundaries.expected"
+assert_files_equal "$WORK_DIR/record-boundaries.expected" "$WORK_DIR/record-boundaries.out" "cut -z split CRLF or a grapheme at an ASCII scan boundary"
 for mode in -b -c; do
     printf 'abcdefghijk\n' | "$TEST_BIN_DIR/cut" "$mode" 9-,4-6,2-4,5 --complement > "$WORK_DIR/gaps"
     assert_line_equals "$WORK_DIR/gaps" 'agh' "cut $mode mishandled unsorted overlapping ranges"

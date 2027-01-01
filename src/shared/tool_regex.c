@@ -3,7 +3,6 @@
 #include "../platform/common/string_scan.h"
 
 #define TOOL_REGEX_MAX_CAPTURES 32U
-#define TOOL_REGEX_MAX_PATTERN_BYTES (64U * 1024U)
 #define TOOL_REGEX_MAX_NESTING 64U
 #define TOOL_REGEX_MAX_FRAMES 192U
 #define TOOL_REGEX_MAX_WORK 8000000ULL
