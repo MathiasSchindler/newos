@@ -120,6 +120,17 @@ void compiler_ir_mark_volatile(CompilerIr *ir, const char *name) {
     ir->volatile_names[key / 64] |= 1ULL << (key % 64);
 }
 
+void compiler_ir_mark_volatile_member(CompilerIr *ir, const char *name) {
+    unsigned int key = ir_name_key(name);
+    ir->volatile_members[key / 64] |= 1ULL << (key % 64);
+}
+
+/* A standalone declaration cannot refer to a same-named member. */
+int compiler_ir_volatile_object(const CompilerIr *ir, const char *name) {
+    unsigned int key = ir_name_key(name);
+    return (ir->volatile_names[key / 64] & (1ULL << (key % 64))) != 0;
+}
+
 int compiler_ir_mentions_volatile(const CompilerIr *ir, const char *text) {
     while (*text) {
         if (!ir_is_identifier_char(*text)) {
@@ -127,7 +138,7 @@ int compiler_ir_mentions_volatile(const CompilerIr *ir, const char *text) {
             continue;
         }
         unsigned int key = ir_name_key(text);
-        if (ir->volatile_names[key / 64] & (1ULL << (key % 64))) return 1;
+        if ((ir->volatile_names[key / 64] | ir->volatile_members[key / 64]) & (1ULL << (key % 64))) return 1;
         while (ir_is_identifier_char(*text)) ++text;
     }
     return 0;
@@ -1670,6 +1681,7 @@ void compiler_ir_reset(CompilerIr *ir) {
     ir->temp_counter = ir->label_counter = ir->disabled_optimizations = 0;
     ir->error_message[0] = '\0';
     rt_memset(ir->volatile_names, 0, sizeof(ir->volatile_names));
+    rt_memset(ir->volatile_members, 0, sizeof(ir->volatile_members));
     compiler_ir_mark_volatile(ir, "volatile");
 }
 
@@ -2708,6 +2720,7 @@ static int ir_bind_function(CompilerIr *ir, size_t start, size_t end, size_t dec
         if (op->op == IR_DECL) {
             IrBinding *slot = ir_binding(table, capacity-1, op->name);
             op->usage = usage++;
+            op->usage->declaration = i;
             if (slot->active) {
                 slot->active->usage->shadowed = 1;
                 op->usage->shadowed = 1;
@@ -2745,23 +2758,35 @@ static int ir_bind_function(CompilerIr *ir, size_t start, size_t end, size_t dec
             int ignored = discarded && v == first->next->next->next && !v->next->next &&
                           !compiler_ir_mentions_volatile(ir, v->token.text);
             ir_reference(u, i, ignored);
-            if (punct(prev, "&") && (!before || before->token.kind == EXPR_TOKEN_PUNCT) && !punct(before, "]"))
+            if (punct(prev, "&") && (!before || before->token.kind == EXPR_TOKEN_PUNCT) && !punct(before, "]") &&
+                !(decl->scalar == IR_POINTER && (punct(v->next, "[") || punct(v->next, "->"))))
                 u->address_taken = 1;
             if (punct(prev, "(") && punct(prefix, "&")) u->address_taken = 1;
             IrOperand *after = v->next;
             while (punct(after, ")")) after = after->next;
             int increment = update_token(prefix) || update_token(after);
-            if (increment || assignment_token(after)) {
+            int pointee_store = decl->scalar == IR_POINTER && punct(prev, "*") && after == v->next;
+            if (increment || (!pointee_store && assignment_token(after))) {
                 int direct = v == first || (prev == first && punct(prev, "(") && punct(v->next, ")"));
                 int simple_step = (prev == first && update_token(prev) && !v->next->next) ||
                                   (v == first && update_token(v->next) && !v->next->next->next);
                 u->modified = 1;
-                if (increment) u->increment = 1;
-                if (op->op != IR_EVAL || (increment ? !simple_step : !direct)) u->complex_update = 1;
+                int pointer_update = decl->scalar == IR_POINTER &&
+                    (update_token(v->next) || (update_token(prev) && !punct(v->next, "[") && !punct(v->next, "->")));
+                if (!pointer_update && (op->op != IR_EVAL || (increment ? !simple_step : !direct))) u->complex_update = 1;
             } else if (!u->stores) u->before_store = 1;
         }
     }
     return 0;
+}
+
+static int ir_group_is_cast(const IrOperand *close, const IrOperand *prev) {
+    if (punct(prev, "*")) return 1;
+    if (!close->match || !prev || prev->token.kind != EXPR_TOKEN_IDENTIFIER) return 0;
+    const char *name = prev->token.text;
+    return ir_text_equals(name, "int") || ir_text_equals(name, "long") || ir_text_equals(name, "short") ||
+           ir_text_equals(name, "char") || ir_text_equals(name, "signed") || ir_text_equals(name, "unsigned") ||
+           ir_text_equals(name, "_Bool") || ir_text_equals(name, "double");
 }
 
 static int ir_finalize(CompilerIr *ir, IrInstruction *ops) {
@@ -2772,17 +2797,19 @@ static int ir_finalize(CompilerIr *ir, IrInstruction *ops) {
         if (!line) continue;
         IrInstruction *op = &ops[live];
         if (ops[i].line != line) {
+            IrTarget *target = ops[i].target;
             rt_memset(op, 0, sizeof(*op));
             if (ir_decode_line(ir, op, line)) return -1;
+            if (op->op == IR_BRANCH || op->op == IR_JUMP) op->target = target;
         } else if (live != i) *op = ops[i];
+        if (op->op == IR_LABEL) op->target->position = live;
         op->previous = op->constant_target = 0;
         ir->lines[live] = ir->lines[i];
         if (op->operands) {
             IrOperand *prev = 0;
             for (IrOperand *v = op->operands; v; prev = v, v = v->next) {
                 if (!punct(v->next, "(")) continue;
-                /* (T *)(expr) is a cast, not a call through a pointer. */
-                if ((punct(v, ")") && !punct(prev, "*")) || punct(v, "]")) op->indirect_call = 1;
+                if ((punct(v, ")") && !ir_group_is_cast(v, prev)) || punct(v, "]")) op->indirect_call = 1;
                 if (v->token.kind == EXPR_TOKEN_IDENTIFIER && !ir_text_equals(v->token.text, "sizeof")) {
                     v->next_call = op->calls;
                     op->calls = v;

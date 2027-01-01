@@ -63,6 +63,7 @@ typedef struct {
 } IrRange;
 
 typedef struct {
+    size_t declaration;
     size_t last;
     unsigned int uses;
     unsigned int stores;
@@ -70,7 +71,6 @@ typedef struct {
     int modified;
     int address_taken;
     int complex_update;
-    int increment;
     int before_store;
     int shadowed;
 } IrUsage;
@@ -79,6 +79,7 @@ typedef struct {
     const char *name;
     size_t function;
     size_t incoming;
+    size_t position;
 } IrTarget;
 
 typedef struct IrInstruction {

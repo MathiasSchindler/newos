@@ -531,8 +531,10 @@ static int driver_ir_append_line(CompilerIr *dst, const char *line) {
 
 static int driver_ir_append_module(CompilerIr *dst, const CompilerIr *src) {
     size_t i;
-    for (i = 0; i < sizeof(dst->volatile_names) / sizeof(dst->volatile_names[0]); ++i)
+    for (i = 0; i < sizeof(dst->volatile_names) / sizeof(dst->volatile_names[0]); ++i) {
         dst->volatile_names[i] |= src->volatile_names[i];
+        dst->volatile_members[i] |= src->volatile_members[i];
+    }
 
     for (i = 0; i < src->count; ++i) {
         if (driver_ir_append_line(dst, src->lines[i]) != 0) {

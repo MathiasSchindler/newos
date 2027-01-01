@@ -92,6 +92,13 @@ static int emit_identifier_incdec(BackendState *state, const char *name, int del
     const char *type = lookup_name_type_text(state, name);
     int step = update_step(state, type);
 
+    if (backend_is_aarch64(state) && local_index >= 0 && state->locals[local_index].pointer_depth &&
+        state->locals[local_index].cached_register >= 0 && step > 0 && step <= 4095) {
+        int reg = arm_register(arm_cached_reg(state, state->locals[local_index].cached_register));
+        if (return_old && arm_regs(state, A64_MOV, 1, 0, reg, 0, 0)) return -1;
+        if (arm_immediate(state, delta > 0 ? A64_ADD : A64_SUB, 1, reg, reg, step)) return -1;
+        return return_old ? 0 : arm_regs(state, A64_MOV, 1, 0, reg, 0, 0);
+    }
     if (!backend_is_aarch64(state) && local_index >= 0 && state->locals[local_index].cached_register >= 0 &&
         !names_equal(type, "_Bool") && !type_is_double_scalar(type)) {
         char line[64];
@@ -1554,6 +1561,12 @@ static int expr_parse_primary(ExprParser *parser) {
             saw_structish_suffix = 1;
         }
 
+        if (backend_is_aarch64(parser->state) && parser->current.kind == EXPR_TOKEN_PUNCT &&
+            expr_is_index_or_arrow_text(parser->current.text)) {
+            int handled = arm_cached_access(parser, name, 0);
+            if (handled) return handled < 0 ? -1 : 0;
+        }
+
         if (!saw_structish_suffix && parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "[")) {
             char element_type[128];
             const char *base_type = lookup_name_type_text(parser->state, name);
@@ -1740,7 +1753,7 @@ static int expr_parse_unary(ExprParser *parser) {
                 rt_copy_string(name, sizeof(name), parser->current.text);
                 local_index = find_local(parser->state, name);
                 if (local_index >= 0 && parser->state->locals[local_index].cached_register >= 0 &&
-                    (!backend_is_aarch64(parser->state) || !parser->state->locals[local_index].pointer_depth)) {
+                    (!parser->operand->next || !expr_is_index_or_arrow_text(parser->operand->next->token.text))) {
                     expr_next(parser);
                     return emit_identifier_incdec(parser->state, name, delta, 0);
                 }
@@ -1757,6 +1770,10 @@ static int expr_parse_unary(ExprParser *parser) {
         }
 
         if (names_equal(op, "*")) {
+            if (backend_is_aarch64(parser->state)) {
+                int handled = arm_load_cursor(parser);
+                if (handled) return handled < 0 ? -1 : 0;
+            }
             byte_load = expr_operand_prefers_byte_load(parser);
         }
 
@@ -3194,6 +3211,12 @@ static int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized) {
         expr_next(parser);
         word_index = name_prefers_word_index(parser->state, name);
         *byte_sized = type_access_size(lookup_name_type_text(parser->state, name), word_index);
+
+        if (backend_is_aarch64(parser->state) && parser->current.kind == EXPR_TOKEN_PUNCT &&
+            expr_is_index_or_arrow_text(parser->current.text)) {
+            int handled = arm_cached_access(parser, name, byte_sized);
+            if (handled) return handled < 0 ? -1 : 0;
+        }
 
         if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "[")) {
             char element_type[128];

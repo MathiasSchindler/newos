@@ -345,6 +345,48 @@ for target in macos-aarch64 linux-aarch64; do
     fi
 done
 
+cat > "$WORK_DIR/reuse_values.c" <<'EOF'
+unsigned twice(const unsigned *p, unsigned i) { return p[i]+p[i]; }
+unsigned twice_volatile(const volatile unsigned *q, unsigned i) { return q[i]+q[i]; }
+int narrow(unsigned char n) { return (int)(unsigned short)(unsigned char)n; }
+unsigned overwrite(unsigned x) { unsigned y=x; y=1234567U; y=x+1; return y; }
+void publish(unsigned *p, unsigned value) { __atomic_store_n(p,value,__ATOMIC_RELEASE); }
+typedef struct {long tag; short value;} Field;
+int member(Field *p) { return p->value; }
+typedef struct {volatile unsigned count;} Counter;
+unsigned observe_member(Counter *p) { return p->count+p->count; }
+unsigned tally(unsigned char *p, unsigned n) {
+    unsigned count=0;
+    for (unsigned i=0; i<n; ++i) count += p[i]==7;
+    return count;
+}
+EOF
+"$TEST_BIN_DIR/ncc" --target macos-aarch64 -fno-constant-propagation -S "$WORK_DIR/reuse_values.c" -o "$WORK_DIR/reuse_values.s"
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -fno-constant-propagation -c "$WORK_DIR/reuse_values.c" -o "$WORK_DIR/reuse_values.o"
+"$TEST_BIN_DIR/ncc" --strict-integrated --target macos-aarch64 -c "$WORK_DIR/reuse_values.s" -o "$WORK_DIR/reuse_values_asm.o"
+assert_files_equal "$WORK_DIR/reuse_values.o" "$WORK_DIR/reuse_values_asm.o" "value tracking changed atomic store operands in -S mode"
+if [ "$(sed -n '/^_twice:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -c 'ldr w')" -ne 1 ]; then
+    fail "repeated array operand was not loaded exactly once"
+fi
+if [ "$(sed -n '/^_twice_volatile:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -c 'ldr w')" -ne 2 ]; then
+    fail "volatile array loads were incorrectly combined"
+fi
+if sed -n '/^_narrow:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -Eq 'uxth|sxtw'; then
+    fail "already zero-extended byte was extended again"
+fi
+if grep -q '#54919' "$WORK_DIR/reuse_values.s"; then
+    fail "overwritten nonvolatile constant store survived"
+fi
+if ! sed -n '/^_member:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -q 'ldrsh x[0-9]*, \[x[0-9]*, #8\]'; then
+    fail "signed member load did not use the field offset directly"
+fi
+if [ "$(sed -n '/^_observe_member:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -c 'ldr w')" -ne 2 ]; then
+    fail "volatile member loads were incorrectly combined"
+fi
+if sed -n '/^_tally:$/,/^    ret$/p' "$WORK_DIR/reuse_values.s" | grep -q 'sp,'; then
+    fail "unrelated volatile member forced a local counter onto the stack"
+fi
+
 cat > "$WORK_DIR/ordered_loops.c" <<'EOF'
 unsigned observe(volatile unsigned *words, unsigned n) {
     unsigned sum = 0;

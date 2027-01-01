@@ -107,11 +107,15 @@ references through a function index, including forward declarations, and
 reserves aggregate result storage according to the referenced callees.
 Indirect calls conservatively disqualify scalar leaf register allocation.
 
-On AArch64 the prescan assigns eligible parameters and locals to registers
-by live interval. A later declaration can reuse a register after its last
-use. Intervals potentially crossing a backedge are conservatively extended.
-Scalar leaves have seven caller-saved slots; other functions use up to ten
-callee-saved slots. Address-taken and volatile objects retain memory storage.
+On AArch64 `backend_arm64_alloc.c` computes liveness to a fixed point over
+the finalized IR's branches, fallthrough edges, switches and returns. Up to
+64 eligible scalar declarations compete for registers, with extra weight
+for loop uses. Each selected declaration has one register; others can share
+it during gaps in its live range. Scalar leaves have seven caller-saved
+slots. Other functions have ten callee-saved slots and three caller-saved
+slots for values that do not span calls. Address-taken, shadowed and volatile
+objects stay in memory. A volatile member does not disqualify an unrelated
+local of the same name.
 
 `backend_arm64.c` plans bounded integer expression trees before emitting
 instructions, reusing scratch registers as subtrees finish. It can read
@@ -120,6 +124,15 @@ and issue independent reduction loads before their updates. For small
 positive constant divisors it uses shifts or reciprocal multiplication,
 preserving signed truncation toward zero. Unsupported expressions, including
 calls and side effects, retain the general lowering path.
+
+Cached pointers can supply member and subscript addresses directly. Simple
+cursor updates use scaled arithmetic or pre/post-indexed accesses with the
+pointee's width and signedness. The emitter tracks register copies and
+known signed and unsigned widths, skipping redundant extensions when only
+the low word is needed. It can forward one exact-width nonvolatile frame
+access, reuse identical side-effect-free indexed loads and omit dead simple
+assignments. Potentially aliasing stores invalidate frame knowledge; calls
+and control-flow boundaries discard local value facts.
 
 Short counted loops can test at the backedge, or fall through from the
 increment to the test for early-return scans. Selected unit-stride unsigned

@@ -38,6 +38,7 @@ int emit_text(BackendState *state, const char *text) {
 }
 
 int emit_line(BackendState *state, const char *text) {
+    if (*text && text[rt_strlen(text) - 1] == ':') arm_forget_values(state);
     if (state->backend->object_line) {
         char line[256];
         if (state->prefix) {
@@ -1005,7 +1006,7 @@ int emit_load_name_into_register(BackendState *state, const char *name, const ch
                 }
             }
             if (backend_is_aarch64(state))
-                return arm_frame_access(state, 0, access_size, arm_register(dst_reg), state->locals[local_index].offset);
+                return arm_local_access(state, 0, access_size, arm_register(dst_reg), &state->locals[local_index]);
             return emit_local_address(state, state->locals[local_index].offset, address_reg) == 0 &&
                    emit_load_from_address_into_register(state, address_reg, dst_reg, access_size) == 0 ? 0 : -1;
         }
@@ -1132,7 +1133,7 @@ int emit_load_name(BackendState *state, const char *name) {
                 }
             }
             if (backend_is_aarch64(state))
-                return arm_frame_access(state, 0, access_size, 0, state->locals[local_index].offset);
+                return arm_local_access(state, 0, access_size, 0, &state->locals[local_index]);
             return emit_local_address(state, state->locals[local_index].offset, "%rax") == 0 &&
                    emit_load_from_address_register(state, "%rax", access_size) == 0 ? 0 : -1;
         }
@@ -1171,8 +1172,7 @@ int emit_load_name(BackendState *state, const char *name) {
     }
 
     if (names_equal(name, "NULL") || names_equal(name, "errno") || name_looks_like_macro_constant(name)) {
-        if (state->backend->arm_word) return arm_constant(state, 0, 0);
-        return backend_is_aarch64(state) ? emit_instruction(state, "mov x0, #0") :
+        return backend_is_aarch64(state) ? arm_constant(state, 0, 0) :
                                            emit_instruction(state, "movq $0, %rax");
     }
 
@@ -1255,7 +1255,7 @@ int emit_store_name(BackendState *state, const char *name) {
             return emit_instruction(state, line);
         }
         if (backend_is_aarch64(state))
-            return arm_frame_access(state, 1, access_size, 0, state->locals[local_index].offset);
+            return arm_local_access(state, 1, access_size, 0, &state->locals[local_index]);
         if (emit_local_address(state, state->locals[local_index].offset, "%rcx") != 0 ||
             emit_store_to_address_register(state, "%rcx", access_size) != 0) {
             return -1;
@@ -1616,6 +1616,7 @@ int emit_jump_to_label(BackendState *state, const char *mnemonic, const char *la
     char asm_label[160];
     char scoped_label[128];
 
+    arm_forget_values(state);
     if (state->backend->arm_word && mnemonic[0] == 'b') {
         if (!mnemonic[1]) return arm_branch(state, A64_ALWAYS, label);
         if (mnemonic[1] == '.') {

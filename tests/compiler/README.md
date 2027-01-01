@@ -14,7 +14,10 @@ The runner compares exit status, stdout and stderr for focused and seeded C
 programs. It checks the normal pipeline and disables inlining and local
 constant propagation separately and together. Cases cover switch control
 flow, pointer arithmetic, inlining, static initializers, `sizeof`, by-value
-aggregates, mixed scalar conversions, volatile reads and narrowing.
+aggregates, mixed scalar conversions, volatile reads and narrowing. Branch
+joins, calls, switch fallthrough and backedges exercise register reuse.
+Pointer cases cover escaped addresses, negative indexes, nested members,
+updates to pointers versus pointees, and writes through aliases.
 It checks stack depths at switch joins in x86-64 and AArch64 assembly,
 counts volatile reads and verifies that compatibility `-O` spellings do
 not change the output. Invalid programs must produce diagnostics in both
@@ -37,7 +40,11 @@ Run `make test-phase1 PHASE1_FILTER='tools/compiler/frontend tools/compiler/code
 after a freestanding build for driver, object and native linkage coverage.
 The codegen group also compiles with an empty assembler search path and
 compares manifest output against a fresh invocation to detect stale state.
-The AArch64 checks cover stack-free integer loops and scaled loads. On
+The AArch64 checks cover stack-free integer loops, scaled and updating
+loads and stores, duplicate loads, unnecessary extensions and dead stores.
+They distinguish repeated volatile reads from reusable loads and check that
+a volatile member does not force a same-named local onto the stack. Direct
+and reassembled objects must agree for atomic stores and loop kernels. On
 macOS arm64 the native suite links `ncc` and system-compiled objects in
 both directions to exercise mixed binary64/integer calls, stack arguments,
 small structures and indirect results.
@@ -46,9 +53,10 @@ initializer, agreement between direct and assembled bulk operations,
 cross-object callback reachability, missing symbols in dead versus live
 code, and literal pooling without aliasing writable arrays. The differential
 suite exercises odd aggregate tails and partial integer and byte templates.
-It also runs [arm64_loops.c](arm64_loops.c) with default optimizations and
+The native group runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
-results, vector tails, overlapping buffers, zero trips and early returns.
+results, vector tails, overlapping pointer copies, backward signed loads,
+independent loops, narrow conversions, zero trips and early returns.
 The independent [memory oracle](arm64_memory.c) checks the ncc-built runtime
 with unaligned offsets, partial words, overlapping moves, sentinel bytes,
 byte-search results and comparison order.

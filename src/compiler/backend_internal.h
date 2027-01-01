@@ -27,6 +27,7 @@
 #define BACKEND_MAX_OBJECT_STACK_BYTES (4 * 1024 * 1024)
 #define ARM_LEAF_REGS 7
 #define ARM_SAVED_REGS 10
+#define ARM_SHORT_REGS 3
 
 typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
@@ -40,8 +41,8 @@ typedef struct {
     int has_call;
     int return_count;
     int arm_scalar_leaf;
-    int has_loop;
     int arm_reg_count;
+    unsigned char arm_param_regs[8];
     unsigned char arm_local_regs[64];
     unsigned long long unused_param_mask;
     unsigned long long wide_param_mask;
@@ -108,6 +109,16 @@ typedef struct {
 } BackendSwitchContext;
 
 typedef struct {
+    unsigned valid;
+    unsigned next;
+    unsigned value[32];
+    unsigned char extension[32];
+    int frame_offset;
+    int frame_access;
+    int frame_reg;
+} ArmFacts;
+
+typedef struct {
     CompilerBackend *backend;
     const CompilerIr *ir;
     ToolOutputBuffer output;
@@ -151,6 +162,8 @@ typedef struct {
     int block_cache_local;
     int current_ir_index;
     int arm_temp_depth;
+    ArmFacts arm_facts;
+    unsigned char *arm_dead_stores;
     unsigned int label_counter;
     /* Only live entries are initialized. Keep these tables after the reset prefix. */
     BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];

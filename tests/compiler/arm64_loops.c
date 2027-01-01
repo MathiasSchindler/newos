@@ -62,6 +62,34 @@ unsigned reuse(unsigned x, unsigned y) {
     return h + y;
 }
 
+void transfer(unsigned char *dst, const unsigned char *src, unsigned long n) {
+    while (n) { *dst++ = *src++; --n; }
+}
+
+long backwards(const short *p, unsigned n) {
+    long sum = 0;
+    p += n;
+    while (n) { sum += *--p; --n; }
+    return sum;
+}
+
+unsigned two_loops(unsigned n, unsigned x) {
+    unsigned a = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned b = x + i, c = b * x, d = c ^ x;
+        a += d;
+    }
+    for (unsigned j = 0; j < n; ++j) {
+        unsigned e = a + j, f = e * a, g = f ^ a;
+        x += g;
+    }
+    return a + x;
+}
+
+long signed_chain(int x, int y) {
+    return (long)((x ^ y) | (int)(unsigned short)x);
+}
+
 void arithmetic(unsigned x, unsigned long y, int a, long b, unsigned long *out) {
     out[0] = x / 7U;
     out[1] = x % 10U;
@@ -87,6 +115,10 @@ extern void offset(const unsigned *, unsigned, unsigned *);
 extern unsigned search(const unsigned char *, unsigned);
 extern unsigned accumulators(const unsigned *, unsigned);
 extern unsigned reuse(unsigned, unsigned);
+extern void transfer(unsigned char *, const unsigned char *, unsigned long);
+extern long backwards(const short *, unsigned);
+extern unsigned two_loops(unsigned, unsigned);
+extern long signed_chain(int, int);
 extern void arithmetic(unsigned, unsigned long, int, long, unsigned long *);
 
 int main(void) {
@@ -103,14 +135,33 @@ int main(void) {
         };
         arithmetic(x, y, a, b, out);
         if (memcmp(out, expected, sizeof(out))) return 1;
+        if (signed_chain(a, (int)k) != (long)((a ^ (int)k) | (int)(unsigned short)a)) return 7;
         unsigned z = k + x, c = (z * 7U + x) ^ k, e = (c + z) * 13U + c;
         if (reuse(x, k) != ((((e + k) * 3U + e) ^ (x >> 5)) + k)) return 2;
     }
     unsigned words[128], actual[128], expected[128];
     unsigned char bytes[512];
+    short signed_words[96];
+    for (unsigned i = 0; i < 96; ++i) signed_words[i] = (short)(i * 1879U + 11);
     for (unsigned i = 0; i < 128; ++i) words[i] = i % 3 ? i * 2654435761U : i;
     for (unsigned i = 0; i < 512; ++i) bytes[i] = i % 5 ? 10 : 0;
     for (unsigned n = 0; n <= 96; ++n) {
+        long back = 0;
+        unsigned a = 0, x = 7;
+        for (unsigned i = 0; i < n; ++i) {
+            back += signed_words[i];
+            a += (x + i) * x ^ x;
+        }
+        for (unsigned j = 0; j < n; ++j) x += (a + j) * a ^ a;
+        if (backwards(signed_words, n) != back || two_loops(n, 7) != a + x) return 8;
+        unsigned char copy[128], oracle[128];
+        for (int delta = -3; delta <= 3; ++delta) {
+            memcpy(copy, bytes, sizeof(copy));
+            memcpy(oracle, bytes, sizeof(oracle));
+            for (unsigned i = 0; i < n; ++i) oracle[4 + delta + i] = oracle[4 + i];
+            transfer(copy + 4 + delta, copy + 4, n);
+            if (memcmp(copy, oracle, sizeof(copy))) return 9;
+        }
         unsigned s=0, high=0, diff=0, mod=0, count=0;
         const unsigned *p = words + 1;
         for (unsigned i = 0; i < n; ++i) {

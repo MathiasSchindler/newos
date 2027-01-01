@@ -235,6 +235,94 @@ PROGRAMS = {
         }
         int main(void){return f(17,5,2,4,run);}
     """,
+    "flow_call_diamond": """
+        int mix(int x,int y,int z){return x*y-z;}
+        int f(int k,int a,int b){
+            int keep=a+b, r;
+            if(k) {int t=a*3; r=mix(t,b,4);}
+            else {int t=b*5; r=mix(t,a,7);}
+            return keep+r;
+        }
+        int main(void){return f(1,3,7)+f(0,5,2);}
+    """,
+    "flow_switch_loop": """
+        int f(int n){
+            int a=3,b=5;
+            for(int i=0;i<n;++i){
+                switch(i%4) {
+                    case 0: a+=b; continue;
+                    case 1: b+=3;
+                    case 2: a-=2; break;
+                    default: b=a+1;
+                }
+                if(b>50)break;
+            }
+            return a+b;
+        }
+        int main(void){return f(4)+f(16);}
+    """,
+    "flow_goto_backedge": """
+        int f(int a,int n){
+            int total=0;
+        again:
+            if(n==0)return total;
+            if(n&1){int x=n+2;total+=x*a;}
+            else{int y=n-1;total-=y;}
+            --n;goto again;
+        }
+        int main(void){return f(3,8);}
+    """,
+    "pointer_updates": """
+        long f(int *p,long i){
+            p+=i; int a=*p--; int b=*++p; p-=i;
+            int *q=p++; *q=11; return a+b+*p+q[0];
+        }
+        int main(void){int a[4]={1,3,5,7};return f(a,2);}
+    """,
+    "pointer_escape": """
+        void advance(int **p){++*p;}
+        int f(int *p){int x=*p++;advance(&p);return x+*p;}
+        int main(void){int a[3]={1,4,9};return f(a);}
+    """,
+    "pointer_member_update": """
+        typedef struct {int n;} Item;
+        int f(Item *p){++p->n;int a=p->n; ++p; return a+p->n;}
+        int main(void){Item items[2]={{3},{9}};return f(items);}
+    """,
+    "cached_member_index": """
+        typedef struct {unsigned char tag; short value;} Field;
+        typedef struct {long guard; Field item; int tail;} Record;
+        int f(Record *p, short *a, int i){
+            p->item.value=a[i]; a[i+1]=p->item.value+2;
+            return p->item.value<0 && a[i+1]==-7 && p->item.tag==3 && p->tail==21;
+        }
+        int main(void){
+            Record r={1,{3,4},21}; short a[3]={-9,5,8};
+            return f(&r,a+1,-1) && r.item.value==-9 && a[1]==-7 && a[2]==8;
+        }
+    """,
+    "narrow_register_join": """
+        long f(int flag,unsigned x){
+            unsigned char b=x; short a=x;
+            if(flag){b+=2; a-=3;}else{b-=4;a+=5;}
+            return (long)a+b;
+        }
+        int main(void){return f(1,65535U)==-3 && f(0,258U)==517;}
+    """,
+    "forwarding_barriers": """
+        int change(int *p){*p=91;return 4;}
+        int f(int *p,int *q){int a=*p;*q=13;int b=*p;int c=change(p);return a+b+c+*p;}
+        int main(void){int a=3;return f(&a,&a);}
+    """,
+    "live_range_hole": """
+        int f(int n,int y){
+            int x=n+7; int s=x; x=99;
+            for (int i=0;i<n;i++){int t=i*y;s+=t;}
+            x=y+1;
+            return s+x;
+        }
+        int main(void){return f(8,5);}
+    """,
     "small_aggregate_expression_assignment": """
         typedef struct {const char *data; long n;} Slice;
         int main(void){

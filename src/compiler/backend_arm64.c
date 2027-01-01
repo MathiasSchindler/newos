@@ -30,7 +30,9 @@ int arm_binary_opcode(const char *name) {
 
 static int cached_number(const BackendState *s, int index) {
     static const int leaf[ARM_LEAF_REGS] = {12, 13, 14, 15, 17, 16, 8};
-    return s->arm_scalar_leaf ? leaf[index] : 19 + index;
+    static const int short_lived[ARM_SHORT_REGS] = {14, 15, 17};
+    if (s->arm_scalar_leaf) return leaf[index];
+    return index < ARM_SAVED_REGS ? 19 + index : short_lived[index - ARM_SAVED_REGS];
 }
 
 const char *arm_cached_reg(const BackendState *state, int index) {
@@ -69,15 +71,53 @@ static void append_number(char *line, unsigned value) {
     rt_unsigned_to_string(value, line + n, 96 - n);
 }
 
+/* A bit certifies that applying this extension would preserve all 64 bits.
+   For example a zero-extended byte also fits a signed 16-bit result. */
+enum { S8 = 1, U8 = 2, S16 = 4, U16 = 8, S32 = 16, U32 = 32 };
+
+static unsigned extended(int width) {
+    if (width == -1) return S8 | S16 | S32;
+    if (width == 1) return U8 | U16 | U32 | S16 | S32;
+    if (width == -2) return S16 | S32;
+    if (width == 2) return U16 | U32 | S32;
+    if (width == -4) return S32;
+    return width == 4 ? U32 : 0;
+}
+
+void arm_forget_values(BackendState *s) {
+    s->arm_facts.valid = 0;
+    s->arm_facts.frame_offset = 0;
+}
+
+static void define_reg(BackendState *s, unsigned reg, unsigned extension) {
+    ArmFacts *facts = &s->arm_facts;
+    if (reg == ARM_SP) return;
+    if (facts->frame_reg == (int)reg) facts->frame_offset = 0;
+    facts->valid |= 1U << reg;
+    facts->value[reg] = ++facts->next;
+    facts->extension[reg] = (unsigned char)extension;
+}
+
+static unsigned known(const ArmFacts *facts, unsigned reg) {
+    return facts->valid & (1U << reg) ? facts->extension[reg] : 0;
+}
+
+static int same_value(const ArmFacts *facts, unsigned a, unsigned b) {
+    if (a == b) return 1;
+    return (facts->valid & (1U << a)) && (facts->valid & (1U << b)) && facts->value[a] == facts->value[b];
+}
+
 static int machine(BackendState *s, unsigned word) {
     return s->backend->arm_word(s->backend->object_context, word, ARM_FIX_NONE, 0);
 }
 
 int arm_fixed(BackendState *s, unsigned opcode, const char *assembly) {
+    arm_forget_values(s);
     return s->backend->arm_word ? machine(s, opcode) : emit_instruction(s, assembly);
 }
 
 int arm_local_branch(BackendState *s, unsigned opcode, ArmFixup fixup, const char *label, const char *assembly) {
+    arm_forget_values(s);
     if (s->backend->arm_word) return s->backend->arm_word(s->backend->object_context, opcode, fixup, label);
     return emit_instruction(s, assembly);
 }
@@ -90,6 +130,7 @@ unsigned arm_encode_unscaled(int store, int access, unsigned reg, unsigned base,
 }
 
 static int stack_transfer(BackendState *s, int push, int reg) {
+    if (!push) define_reg(s, reg, 0);
     if (s->backend->arm_word)
         return machine(s, arm_encode_unscaled(push, 8, reg, ARM_SP, push ? -16 : 16,
                                              push ? A64_PRE_INDEX : A64_POST_INDEX));
@@ -146,6 +187,8 @@ int arm_frame_access(BackendState *s, int store, int access, int reg, int offset
         if (emit_local_address(s, offset, xregs[scratch])) return -1;
         return arm_memory(s, store, access, reg, scratch, ARM_NO_REG, 0);
     }
+    if (store) s->arm_facts.frame_offset = 0;
+    else define_reg(s, reg, extended(access));
     if (s->backend->arm_word)
         return machine(s, arm_encode_unscaled(store, access, reg, 29, -offset, A64_OFFSET));
     int size = access < 0 ? -access : access;
@@ -165,6 +208,7 @@ int arm_frame_store(BackendState *s, int src, int offset) {
 }
 
 int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m) {
+    if (op == A64_FROM_DOUBLE || op == A64_FCVTZS || op == A64_FCVTZU) define_reg(s, d, 0);
     static const struct { char name[8]; unsigned bits; } ops[] = {
         {"fadd",0x1e602800U}, {"fsub",0x1e603800U}, {"fmul",0x1e600800U}, {"fdiv",0x1e601800U},
         {"fcmp",0x1e602000U}, {"fmov",0x9e670000U}, {"fmov",0x9e660000U},
@@ -190,6 +234,7 @@ int arm_float(BackendState *s, ArmFloatOp op, unsigned d, unsigned n, unsigned m
 /* The atomic lowering convention reserves x1 for the address, x0 for
    the observed value and w6/x5 for exclusive status and replacement. */
 int arm_atomic(BackendState *s, ArmAtomicOp op, int width) {
+    arm_forget_values(s);
     static const unsigned bits[] = {0x08dffc20U, 0x089ffc20U, 0x085ffc20U, 0x0806fc25U};
     static const char names[][6] = {"ldar", "stlr", "ldaxr", "stlxr"};
     unsigned size = width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3;
@@ -222,6 +267,29 @@ unsigned arm_encode_regs(ArmOp op, int wide, unsigned d, unsigned n, unsigned m,
 }
 
 int arm_regs(BackendState *s, ArmOp op, int wide, int d, int n, int m, unsigned extra) {
+    ArmFacts *facts = &s->arm_facts;
+    if (op != A64_CMP && d != ARM_SP) {
+        unsigned input = known(facts, n);
+        unsigned result = wide ? 0 : U32;
+        if (op >= A64_SXTB && op <= A64_UXTW) {
+            static const int widths[] = {-1, -2, -4, 1, 2, 4};
+            result = extended(widths[op - A64_SXTB]);
+            if ((input & result) == result) {
+                op = A64_MOV;
+                wide = 1;
+            }
+        } else if (op == A64_CSET) {
+            result = extended(1) | S8;
+        } else if (op == A64_UMULL) {
+            result = 0;
+        }
+        if (op == A64_MOV && n != ARM_SP && (wide || (input & U32))) {
+            if (same_value(facts, d, n)) return 0;
+            if (!(facts->valid & (1U << n))) define_reg(s, n, 0);
+            define_reg(s, d, input);
+            facts->value[d] = facts->value[n];
+        } else define_reg(s, d, result);
+    }
     if (s->backend->arm_word) return machine(s, arm_encode_regs(op, wide, d, n, m, extra));
     char line[96];
     rt_copy_string(line, sizeof(line), reg_ops[op].name);
@@ -286,6 +354,11 @@ unsigned arm_encode_immediate(ArmOp op, int wide, unsigned d, unsigned n, unsign
 }
 
 int arm_immediate(BackendState *s, ArmOp op, int wide, int d, int n, unsigned value) {
+    if (op != A64_CMP) {
+        unsigned result = wide ? 0 : U32;
+        if (op == A64_AND) result = extended(value <= 255 ? 1 : value <= 65535 ? 2 : 4);
+        define_reg(s, d, result);
+    }
     if (s->backend->arm_word) return machine(s, arm_encode_immediate(op, wide, d, n, value));
     char line[96];
     rt_copy_string(line, sizeof(line), reg_ops[op].name);
@@ -301,6 +374,9 @@ int arm_immediate(BackendState *s, ArmOp op, int wide, int d, int n, unsigned va
 }
 
 int arm_constant(BackendState *s, int d, unsigned long long value) {
+    unsigned result = value <= 255 ? extended(1) : value <= 65535 ? extended(2) : value <= 0xffffffffULL ? U32 : 0;
+    if (value <= 0x7fffffffULL || value >= 0xffffffff80000000ULL) result |= S32;
+    define_reg(s, d, result);
     unsigned zeros = 0, ones = 0;
     for (unsigned shift = 0; shift < 64; shift += 16) {
         unsigned part = (unsigned)(value >> shift) & 65535;
@@ -342,6 +418,8 @@ unsigned arm_memory_opcode(int store, int access) {
 
 static int memory_access(BackendState *s, int store, int access, int d, int base, int index,
                          unsigned offset, int explicit_offset) {
+    if (store) s->arm_facts.frame_offset = 0;
+    else define_reg(s, d, extended(access));
     unsigned opcode = arm_memory_opcode(store, access);
     unsigned scale = opcode >> 30;
     if (s->backend->arm_word) {
@@ -394,6 +472,7 @@ static void vector_reg_name(char *line, const char *shape, unsigned reg);
 
 static int pair_transfer(BackendState *s, int store, int first, int second, int base,
                          int offset, ArmAddressMode mode, int vector) {
+    arm_forget_values(s);
     if (s->backend->arm_word) return machine(s, arm_encode_pair(store, first, second, base, offset, mode, vector));
     char line[96];
     rt_copy_string(line, sizeof(line), store ? "stp " : "ldp ");
@@ -460,7 +539,27 @@ int arm_bulk(BackendState *s, int bytes, int dst, int src) {
 
 static int copy_reg(BackendState *s, int dst, int src, int width) {
     if (!width && dst == src) return 0;
+    if (width == 1 || width == -1 || width == 2 || width == -2) {
+        ArmOp op = width == 1 ? A64_UXTB : width == -1 ? A64_SXTB : width == 2 ? A64_UXTH : A64_SXTH;
+        return arm_regs(s, op, width < 0, dst, src, 0, 0);
+    }
     return arm_regs(s, width == -4 ? A64_SXTW : A64_MOV, width != 4, dst, src, 0, 0);
+}
+
+int arm_local_access(BackendState *s, int store, int access, int reg, const BackendLocal *local) {
+    ArmFacts *facts = &s->arm_facts;
+    int reusable = !compiler_ir_mentions_volatile(s->ir, local->name) && local->offset > 0 && local->offset <= 256;
+    if (reusable && facts->frame_offset == local->offset && facts->frame_access == access) {
+        if (!store) return copy_reg(s, reg, facts->frame_reg, access);
+        if (same_value(facts, reg, facts->frame_reg)) return 0;
+    }
+    if (arm_frame_access(s, store, access, reg, local->offset)) return -1;
+    if (reusable) {
+        facts->frame_offset = local->offset;
+        facts->frame_access = access;
+        facts->frame_reg = reg;
+    }
+    return 0;
 }
 
 int arm_copy_scalar(BackendState *state, const char *dst, const char *src, int width) {
@@ -474,6 +573,7 @@ static int branch_word(BackendState *s, unsigned word, ArmFixup fixup, const cha
 }
 
 int arm_branch(BackendState *s, ArmCondition cond, const char *label) {
+    arm_forget_values(s);
     if (s->backend->arm_word) {
         if (cond == A64_ALWAYS) return branch_word(s, 0x14000000U, ARM_FIX_BRANCH26, label);
         return branch_word(s, 0x54000000U | (unsigned)cond, ARM_FIX_BRANCH19, label);
@@ -487,6 +587,7 @@ int arm_branch(BackendState *s, ArmCondition cond, const char *label) {
 }
 
 int arm_call(BackendState *s, const char *symbol) {
+    arm_forget_values(s);
     if (s->backend->arm_word)
         return s->backend->arm_word(s->backend->object_context, 0x94000000U, ARM_FIX_CALL, symbol);
     char line[COMPILER_IR_NAME_CAPACITY + 4] = "bl ";
@@ -495,6 +596,7 @@ int arm_call(BackendState *s, const char *symbol) {
 }
 
 int arm_global_address(BackendState *s, int d, const char *symbol, int indirect) {
+    define_reg(s, d, 0);
     CompilerBackend *b = s->backend;
     if (b->arm_word) {
         if (b->arm_word(b->object_context, 0x90000000U | (unsigned)d,
@@ -643,6 +745,8 @@ typedef struct ArmValue {
     unsigned int literal;
     int load;
     int cast_width;
+    int low_word;
+    int reuse_rhs;
     char op[3];
     struct ArmValue *lhs;
     struct ArmValue *rhs;
@@ -722,6 +826,118 @@ static int element_access(const BackendLocal *local, IrIntegerType *type) {
     if (names_equal(element, "unsigned int")) return 4;
     if (names_equal(element, "long") || names_equal(element, "unsigned long")) return 8;
     return 0;
+}
+
+/* The general expression path normally materializes the base in x0.
+   For a terminal member or subscript use the cached base directly. */
+int arm_cached_access(ExprParser *p, const char *name, int *address_width) {
+    BackendState *s = p->state;
+    const BackendLocal *ptr = cached(s, name);
+    if (!ptr || ptr->pointer_depth != 1) return 0;
+    ExprParser probe = *p;
+    int base = cached_number(s, ptr->cached_register);
+    int access, offset = 0, index = ARM_NO_REG;
+    if (expr_match_punct(&probe, "->")) {
+        const char *type = ptr->type_text;
+        do {
+            int part;
+            if (probe.current.kind != EXPR_TOKEN_IDENTIFIER ||
+                lookup_aggregate_member(s, type, probe.current.text, &part, &type) ||
+                part < 0 || part > 4095 - offset) return 0;
+            offset += part;
+            expr_next(&probe);
+        } while (expr_match_punct(&probe, "."));
+        if (text_contains(type, "[") || text_contains(type, "__int128") ||
+            (!text_contains(type, "*") && text_contains(type, ":"))) return 0;
+        access = type_access_size(type, 1);
+    } else if (expr_match_punct(&probe, "[")) {
+        IrIntegerType type;
+        access = element_access(ptr, &type);
+        if (!access) return 0;
+        if (probe.current.kind == EXPR_TOKEN_IDENTIFIER) {
+            const BackendLocal *sub = cached(s, probe.current.text);
+            if (!sub || sub->pointer_depth) return 0;
+            index = cached_number(s, sub->cached_register);
+        } else if (probe.current.kind == EXPR_TOKEN_NUMBER && !probe.current.number_is_floating &&
+                   (unsigned long long)probe.current.number_value < 4096) {
+            offset = (int)probe.current.number_value * (access < 0 ? -access : access);
+        } else return 0;
+        expr_next(&probe);
+        if (!expr_match_punct(&probe, "]")) return 0;
+    } else return 0;
+    if (probe.current.kind == EXPR_TOKEN_PUNCT &&
+        (expr_is_index_or_arrow_text(probe.current.text) || expr_is_incdec_text(probe.current.text) ||
+         names_equal(probe.current.text, ".") || names_equal(probe.current.text, "("))) return 0;
+    int width = !access ? 8 : access < 0 ? -access : access;
+    if (width > 8 || offset % width) return 0;
+    if (!address_width) {
+        if (arm_memory(s, 0, access, 0, base, index, offset)) return -1;
+    } else {
+        *address_width = access;
+        if (index == ARM_NO_REG) {
+            if (emit_aarch64_offset_address(s, "x0", xregs[base], offset, "x9")) return -1;
+        } else if (arm_regs(s, A64_ADD, 1, 0, base, index, width == 8 ? 3 : width == 4 ? 2 : width == 2 ? 1 : 0))
+            return -1;
+    }
+    *p = probe;
+    return 1;
+}
+
+/* Only fold a complete scalar pointer update. A subscript or member
+   suffix instead updates the selected object, not the base pointer. */
+static int cursor_operand(ExprParser *p, int *base, int *offset, ArmAddressMode *mode) {
+    int prefix = p->current.kind == EXPR_TOKEN_PUNCT && expr_is_incdec_text(p->current.text);
+    int sign = p->current.text[0] == '-' ? -1 : 1;
+    if (prefix) expr_next(p);
+    if (p->current.kind != EXPR_TOKEN_IDENTIFIER) return 0;
+    const BackendLocal *ptr = cached(p->state, p->current.text);
+    IrIntegerType type;
+    int width = ptr ? element_access(ptr, &type) : 0;
+    if (!width) return 0;
+    expr_next(p);
+    if (!prefix) {
+        if (p->current.kind != EXPR_TOKEN_PUNCT || !expr_is_incdec_text(p->current.text)) return 0;
+        sign = p->current.text[0] == '-' ? -1 : 1;
+        expr_next(p);
+    }
+    if (p->current.kind == EXPR_TOKEN_PUNCT &&
+        (expr_is_index_or_arrow_text(p->current.text) || names_equal(p->current.text, "("))) return 0;
+    *base = cached_number(p->state, ptr->cached_register);
+    *offset = sign * (width < 0 ? -width : width);
+    *mode = prefix ? A64_PRE_INDEX : A64_POST_INDEX;
+    return width;
+}
+
+static int cursor_memory(BackendState *s, int store, int access, int reg, int base, int offset, ArmAddressMode mode) {
+    define_reg(s, base, 0);
+    if (store) s->arm_facts.frame_offset = 0;
+    else define_reg(s, reg, extended(access));
+    if (s->backend->arm_word)
+        return machine(s, arm_encode_unscaled(store, access, reg, base, offset, mode));
+    int width = access < 0 ? -access : access;
+    char line[96];
+    rt_copy_string(line, sizeof(line), store ? "str" : "ldr");
+    if (!store && access < 0) append(line, "s");
+    append(line, width == 1 ? "b " : width == 2 ? "h " : !store && access == -4 ? "w " : " ");
+    append_reg(line, reg, width == 8 || (!store && access < 0));
+    append(line, ", [");
+    append_reg(line, base, 1);
+    if (mode == A64_POST_INDEX) append(line, "]");
+    append(line, offset < 0 ? ", #-" : ", #");
+    append_number(line, width);
+    if (mode == A64_PRE_INDEX) append(line, "]!");
+    return emit_instruction(s, line);
+}
+
+int arm_load_cursor(ExprParser *p) {
+    ExprParser probe = *p;
+    int base, offset;
+    ArmAddressMode mode;
+    int access = cursor_operand(&probe, &base, &offset, &mode);
+    if (!access) return 0;
+    if (cursor_memory(p->state, 0, access, 0, base, offset, mode)) return -1;
+    *p = probe;
+    return 1;
 }
 
 static int scalar_local(const BackendLocal *local) {
@@ -887,17 +1103,38 @@ static int immediate_index(const ArmValue *v) {
     return v->op[0] == '#' && v->literal < 4096;
 }
 
+/* Plans contain only side-effect-free expressions. Pointer bases must
+   already be cached (volatile or escaped bases are not eligible). */
+static int same_load(const ArmValue *a, const ArmValue *b) {
+    if (!a || !b || !a->load || a->load != b->load || a->base != b->base) return 0;
+    const ArmValue *x = a->rhs, *y = b->rhs;
+    if (x->op[0] == '#' && y->op[0] == '#') return x->literal == y->literal;
+    return x->reg != ARM_NO_REG && x->reg == y->reg;
+}
+
 /* Allocate the operands before emission. A subtree's scratch registers
    become available again as soon as its parent consumes the result. */
 static int assign_regs(ArmPlan *plan, ArmValue *v, int dest) {
     if (v->reg != ARM_NO_REG) return 1;
     int first = plan->temps;
-    if (fuse_product(v)) {
+    if (v->lhs && !v->load) {
+        if (v->rhs && v->lhs->type < IR_LONG && v->rhs->type < IR_LONG) {
+            v->lhs->low_word = 1;
+            v->rhs->low_word = 1;
+        } else if (!v->rhs && (v->op[0] == 'C' ? v->cast_width != 0 : v->lhs->type < IR_LONG)) {
+            v->lhs->low_word = 1;
+        }
+        v->reuse_rhs = same_load(v->lhs, v->rhs);
+    }
+    if (v->op[0] == 'C' && dest != ARM_NO_REG) {
+        if (!assign_regs(plan, v->lhs, dest)) return 0;
+    } else if (fuse_product(v)) {
         if (!assign_regs(plan, v->lhs->lhs, ARM_NO_REG) || !assign_regs(plan, v->lhs->rhs, ARM_NO_REG)) return 0;
         v->lhs->reg = 11;
     } else if (v->lhs && !assign_regs(plan, v->lhs, ARM_NO_REG)) return 0;
-    if (v->rhs && !(v->load ? immediate_index(v->rhs) : immediate_rhs(v)) &&
-        !assign_regs(plan, v->rhs, ARM_NO_REG)) return 0;
+    if (v->reuse_rhs) v->rhs->reg = v->lhs->reg;
+    else if (v->rhs && !(v->load ? immediate_index(v->rhs) : immediate_rhs(v)) &&
+             !assign_regs(plan, v->rhs, ARM_NO_REG)) return 0;
     plan->temps = first;
     if (dest != ARM_NO_REG) v->reg = dest;
     else {
@@ -980,6 +1217,10 @@ static int quotient(BackendState *s, int src, unsigned d, unsigned k, int wide) 
     return arm_immediate(s, A64_LSR, wide, 9, 9, k);
 }
 
+static int finish_integer(BackendState *s, const ArmValue *v) {
+    return v->type == IR_INT && !v->low_word ? copy_reg(s, v->reg, v->reg, -4) : 0;
+}
+
 static int divide(BackendState *s, const ArmValue *v) {
     int wide = v->type >= IR_LONG;
     int uns = v->type == IR_UINT || v->type == IR_ULONG;
@@ -1017,7 +1258,7 @@ static int divide(BackendState *s, const ArmValue *v) {
     if (remainder) {
         if (arm_regs(s, A64_MSUB, wide, out, 9, divisor, x)) return -1;
     } else if (copy_reg(s, out, 9, wide ? 0 : 4)) return -1;
-    return v->type == IR_INT ? copy_reg(s, out, out, -4) : 0;
+    return finish_integer(s, v);
 }
 
 static int indexed(BackendState *s, int access, int store, int value, int base, const ArmValue *index) {
@@ -1026,6 +1267,7 @@ static int indexed(BackendState *s, int access, int store, int value, int base, 
 }
 
 static int branch_zero(BackendState *s, int reg, int wide, int nonzero, const char *label) {
+    arm_forget_values(s);
     if (s->backend->arm_word)
         return branch_word(s, (wide ? 0x80000000U : 0) | (nonzero ? 0x35000000U : 0x34000000U) |
                            (unsigned)reg, ARM_FIX_BRANCH19, label);
@@ -1044,19 +1286,18 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
             int src = v->lhs->reg;
             if (v->op[0] == 'C') {
                 int width = v->cast_width;
-                if (!width || width == 4 || width == -4) return copy_reg(s, v->reg, src, width);
-                ArmOp op = width == 1 ? A64_UXTB : width == -1 ? A64_SXTB : width == 2 ? A64_UXTH : A64_SXTH;
-                return arm_regs(s, op, width < 0, v->reg, src, 0, 0);
+                if (v->low_word && (width == 4 || width == -4)) width = 0;
+                return copy_reg(s, v->reg, src, width);
             }
             if (v->op[0] == '!') {
                 if (arm_immediate(s, A64_CMP, v->lhs->type >= IR_LONG, src, 0, 0)) return -1;
                 return arm_regs(s, A64_CSET, 0, v->reg, 0, 0, A64_EQ);
             }
             if (arm_regs(s, v->op[0] == '~' ? A64_MVN : A64_NEG, v->type >= IR_LONG, v->reg, src, 0, 0)) return -1;
-            return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+            return finish_integer(s, v);
         }
         if (v->frame) {
-            return arm_frame_access(s, 0, type_access_size(v->frame->type_text, 1), v->reg, v->frame->offset);
+            return arm_local_access(s, 0, type_access_size(v->frame->type_text, 1), v->reg, v->frame);
         }
         return 0;
     }
@@ -1070,7 +1311,7 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
         IrIntegerType type = test->lhs->type > test->rhs->type ? test->lhs->type : test->rhs->type;
         if (arm_regs(s, A64_CINC, v->type >= IR_LONG, v->reg, v->lhs->reg, 0,
                      condition(test->op, type == IR_UINT || type == IR_ULONG, 0))) return -1;
-        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+        return finish_integer(s, v);
     }
     if (fuse_product(v)) {
         const ArmValue *mul = v->lhs;
@@ -1083,21 +1324,21 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
         if (factor->op[0] == '#') {
             int shifted = shifted_product(s, v, x, factor->literal, wide);
             if (shifted < 0) return -1;
-            if (shifted) return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+            if (shifted) return finish_integer(s, v);
         }
         if (factor->op[0] == '#' && lower(s, factor, 0, ARM_VALUE)) return -1;
         if (arm_regs(s, A64_MADD, wide, v->reg, mul->lhs->reg, mul->rhs->reg, v->rhs->reg)) return -1;
-        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+        return finish_integer(s, v);
     }
     int rhs_reg = v->rhs->reg != ARM_NO_REG;
-    if (lower(s, v->lhs, 0, ARM_VALUE) || (rhs_reg && lower(s, v->rhs, 0, ARM_VALUE))) return -1;
+    if (lower(s, v->lhs, 0, ARM_VALUE) || (rhs_reg && !v->reuse_rhs && lower(s, v->rhs, 0, ARM_VALUE))) return -1;
     if (v->op[0] == '/' || v->op[0] == '%') return divide(s, v);
     if (precedence(v->op) == 6) {
         ArmOp shift = v->op[0] == '<' ? A64_LSL : v->type == IR_UINT || v->type == IR_ULONG ? A64_LSR : A64_ASR;
         if (rhs_reg) {
             if (arm_regs(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->reg, 0)) return -1;
         } else if (arm_immediate(s, shift, v->type >= IR_LONG, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
-        return v->type == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+        return finish_integer(s, v);
     }
     IrIntegerType common = v->lhs->type > v->rhs->type ? v->lhs->type : v->rhs->type;
     int wide = common >= IR_LONG;
@@ -1118,7 +1359,7 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
                  op == '&' ? A64_AND : op == '^' ? A64_EOR : A64_ORR;
     if (rhs_reg ? arm_regs(s, code, wide, v->reg, v->lhs->reg, v->rhs->reg, 0) :
         arm_immediate(s, code, wide, v->reg, v->lhs->reg, v->rhs->literal)) return -1;
-    return common == IR_INT ? copy_reg(s, v->reg, v->reg, -4) : 0;
+    return finish_integer(s, v);
 }
 
 typedef struct {
@@ -1202,6 +1443,32 @@ int arm_direct_arguments(ExprParser *parser, const char *signature) {
         } else if (emit_load_name_into_register(s, arg->local->name, xregs[dst])) return -1;
     }
     *parser = *p;
+    return 1;
+}
+
+static int store_cursor(ArmPlan *plan) {
+    ExprParser probe = plan->parser;
+    int base, offset;
+    ArmAddressMode mode;
+    int access = cursor_operand(&probe, &base, &offset, &mode);
+    if (!access || !expr_match_punct(&probe, "=")) return 0;
+    ExprParser rhs = probe;
+    int src, step;
+    ArmAddressMode read_mode;
+    if (expr_match_punct(&rhs, "*")) {
+        int load = cursor_operand(&rhs, &src, &step, &read_mode);
+        if (load && src != base && rhs.current.kind == EXPR_TOKEN_EOF) {
+            if (cursor_memory(rhs.state, 0, load, 0, src, step, read_mode) ||
+                cursor_memory(rhs.state, 1, access, 0, base, offset, mode)) return -1;
+            return 1;
+        }
+    }
+    plan->parser = probe;
+    ArmValue *value = parse(plan, 1, 0);
+    if (!value || plan->parser.current.kind != EXPR_TOKEN_EOF || !assign_regs(plan, value, 0) ||
+        value->reg == base) return 0;
+    if (lower(probe.state, value, 0, ARM_VALUE) ||
+        cursor_memory(probe.state, 1, access, value->reg, base, offset, mode)) return -1;
     return 1;
 }
 
@@ -1402,6 +1669,7 @@ static void vector_reg_name(char *line, const char *shape, unsigned reg) {
 }
 
 static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
+    arm_forget_values(s);
     if (s->backend->arm_word) return machine(s, arm_encode_vector(op, d, n, operand));
     char line[96];
     rt_copy_string(line, sizeof(line), vector_ops[op].name);
@@ -1499,6 +1767,58 @@ int arm_vector_loop(BackendState *s, size_t first, size_t latch, const char *tes
     return 1;
 }
 
+static int pointer_offset(ArmPlan *plan, int out, int base, int step, ArmOp update) {
+    ExprParser *p = &plan->parser;
+    BackendState *s = p->state;
+    ArmValue *amount = parse(plan, 8, 0);
+    if (step <= 0 || !amount || p->current.kind != EXPR_TOKEN_EOF) return 0;
+    if (amount->op[0] == '#' && amount->literal <= 4095U / (unsigned)step)
+        return arm_immediate(s, update, 1, out, base, amount->literal * step) ? -1 : 1;
+    if ((step & (step - 1)) || !assign_regs(plan, amount, 0)) return 0;
+    unsigned shift = 0;
+    while ((1U << shift) < (unsigned)step) ++shift;
+    if (lower(s, amount, 0, ARM_VALUE)) return -1;
+    return arm_regs(s, update, 1, out, base, amount->reg, shift) ? -1 : 1;
+}
+
+static int pointer_value(ArmPlan *plan, const BackendLocal *dst) {
+    ExprParser *p = &plan->parser;
+    BackendState *s = p->state;
+    int out = dst ? cached_number(s, dst->cached_register) : 0;
+    if (p->current.kind != EXPR_TOKEN_IDENTIFIER) return 0;
+    const BackendLocal *src = cached(s, p->current.text);
+    if (!src || !src->pointer_depth) return 0;
+    int base = cached_number(s, src->cached_register);
+    expr_next(p);
+    if (p->current.kind == EXPR_TOKEN_EOF) return copy_reg(s, out, base, 0) ? -1 : 1;
+    int sub = expr_match_punct(p, "-");
+    if (!sub && !expr_match_punct(p, "+")) return 0;
+    return pointer_offset(plan, out, base, array_index_scale(s, src->type_text, 1), sub ? A64_SUB : A64_ADD);
+}
+
+static int cursor_assignment(ExprParser *p, const BackendLocal *dst, const char *op) {
+    ExprParser probe = *p;
+    if (!expr_match_punct(&probe, "*")) return 0;
+    int base, offset;
+    ArmAddressMode mode;
+    int access = cursor_operand(&probe, &base, &offset, &mode);
+    if (!access || probe.current.kind != EXPR_TOKEN_EOF) return 0;
+    BackendState *s = p->state;
+    int out = cached_number(s, dst->cached_register);
+    if (out == base) return 0;
+    int width = type_access_size(dst->type_text, 1);
+    if (!*op) {
+        if (cursor_memory(s, 0, access, out, base, offset, mode)) return -1;
+    } else {
+        ArmOp code = *op == '+' ? A64_ADD : *op == '-' ? A64_SUB : *op == '^' ? A64_EOR :
+                     *op == '&' ? A64_AND : *op == '|' ? A64_ORR : A64_CMP;
+        if (code == A64_CMP) return 0;
+        if (cursor_memory(s, 0, access, 0, base, offset, mode) ||
+            arm_regs(s, code, width == 0, out, out, 0, 0)) return -1;
+    }
+    return copy_reg(s, out, out, width) ? -1 : 1;
+}
+
 int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char *branch, ArmUse use) {
     int discard = use == ARM_DISCARD;
     ArmPlan plan;
@@ -1510,7 +1830,14 @@ int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char
     char op[3] = {0};
     int increment = 0;
     if (discard) {
-        if (expr_match_punct(p, "*")) return store_indexed(&plan, dereference(&plan, 0));
+        if (expr_match_punct(p, "*")) {
+            ExprParser saved = *p;
+            int handled = store_cursor(&plan);
+            if (handled) return handled;
+            *p = saved;
+            plan.count = plan.temps = 0;
+            return store_indexed(&plan, dereference(&plan, 0));
+        }
         if (expr_is_incdec_text(p->current.text)) {
             increment = 1;
             op[0] = p->current.text[0];
@@ -1518,7 +1845,8 @@ int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char
         }
         if (p->current.kind != EXPR_TOKEN_IDENTIFIER) return 0;
         dst = destination(s, p->current.text);
-        if (dst && dst->pointer_depth && !increment) return store_indexed(&plan, parse(&plan, 9, 0));
+        if (dst && dst->pointer_depth && !increment && p->operand->next &&
+            names_equal(p->operand->next->token.text, "[")) return store_indexed(&plan, parse(&plan, 9, 0));
         expr_next(p);
         if (!increment) {
             if (expr_is_incdec_text(p->current.text)) increment = 1;
@@ -1528,8 +1856,27 @@ int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char
                 rt_copy_string(op, sizeof(op), expr_binary_op_for_assignment(p->current.text));
             expr_next(p);
         }
+        if (dst && dst->pointer_depth && (op[0] == '+' || op[0] == '-')) {
+            int step = array_index_scale(s, dst->type_text, 1);
+            int reg = cached_number(s, dst->cached_register);
+            if (step <= 0) return 0;
+            ArmOp update = op[0] == '+' ? A64_ADD : A64_SUB;
+            if (increment) {
+                if (p->current.kind != EXPR_TOKEN_EOF || step > 4095) return 0;
+                return arm_immediate(s, update, 1, reg, reg, step) ? -1 : 1;
+            }
+            return pointer_offset(&plan, reg, reg, step, update);
+        }
     }
+    if (dst && dst->pointer_depth && !op[0] && use != ARM_INCREMENT)
+        return pointer_value(&plan, dst);
+    if (!target && !discard && !branch && use == ARM_VALUE &&
+        text_contains(function_return_type(s, s->current_function), "*")) return pointer_value(&plan, 0);
     if ((discard || target) && (!dst || dst->pointer_depth)) return 0;
+    if (dst && dst->cached_register >= 0 && !increment && use != ARM_INCREMENT) {
+        int handled = cursor_assignment(p, dst, op);
+        if (handled) return handled;
+    }
     ArmValue *root = increment ? node(&plan) : parse(&plan, 1, 0);
     if (!root || p->current.kind != EXPR_TOKEN_EOF) return 0;
     if (increment) {
@@ -1559,8 +1906,10 @@ int arm_try_scalar(BackendState *s, IrRange expr, const char *target, const char
         return 1;
     }
     if (!branch) {
-        int conversion = dst && (root->op[0] != '#' || root->literal > 0x7fffffffU) && root->type != integer_type(dst->type_text)
-                         ? type_access_size(dst->type_text, 1) : 0;
+        int conversion = dst && !frame ? type_access_size(dst->type_text, 1) : 0;
+        if ((conversion == 4 || conversion == -4) &&
+            (root->type == integer_type(dst->type_text) || (root->op[0] == '#' && root->literal <= 0x7fffffffU)))
+            conversion = 0;
         if (copy_reg(s, out, root->reg, conversion)) return -1;
         if (frame && emit_store_name(s, dst->name)) return -1;
         if (!dst) {

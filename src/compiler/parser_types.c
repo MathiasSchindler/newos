@@ -479,7 +479,7 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
             }
             member_type.is_function = declarator.is_function;
             if (member_type.is_volatile || declarator.is_volatile)
-                compiler_ir_mark_volatile(&parser->ir, declarator.name);
+                compiler_ir_mark_volatile_member(&parser->ir, declarator.name);
             member_type.is_array = declarator.is_array;
             member_type.pointer_to_array = declarator.pointer_to_array;
             member_type.array_length = declarator.array_length;

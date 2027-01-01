@@ -19,12 +19,15 @@ typedef struct {
     unsigned int label_counter;
     unsigned int disabled_optimizations;
     unsigned long long volatile_names[64];
+    unsigned long long volatile_members[64];
     char error_message[COMPILER_ERROR_CAPACITY];
 } CompilerIr;
 
 void compiler_ir_init(CompilerIr *ir);
 void compiler_ir_reset(CompilerIr *ir);
 void compiler_ir_mark_volatile(CompilerIr *ir, const char *name);
+void compiler_ir_mark_volatile_member(CompilerIr *ir, const char *name);
+int compiler_ir_volatile_object(const CompilerIr *ir, const char *name);
 int compiler_ir_mentions_volatile(const CompilerIr *ir, const char *text);
 void compiler_ir_destroy(CompilerIr *ir);
 int compiler_ir_make_label(CompilerIr *ir, const char *prefix, char *buffer, size_t buffer_size);

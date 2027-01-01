@@ -403,12 +403,17 @@ EOF
         if [ "$mode" = scalar ]; then set -- -fno-vectorize; fi
         "$TEST_BIN_DIR/ncc" --strict-integrated "$@" -S "$kernels" -o "$WORK_DIR/$mode.s"
         "$TEST_BIN_DIR/ncc" --strict-integrated "$@" -c "$kernels" -o "$WORK_DIR/$mode.o"
+        "$TEST_BIN_DIR/ncc" --strict-integrated -c "$WORK_DIR/$mode.s" -o "$WORK_DIR/$mode-assembled.o"
+        assert_files_equal "$WORK_DIR/$mode.o" "$WORK_DIR/$mode-assembled.o" "ARM64 writeback encoder mismatch"
         cc "$WORK_DIR/check_kernels.o" "$WORK_DIR/$mode.o" -o "$WORK_DIR/check_$mode"
         assert_command_succeeds "$WORK_DIR/check_$mode"
     done
     assert_file_contains "$WORK_DIR/neon.s" 'uadalp v' "expected a widening NEON byte reduction"
     assert_file_contains "$WORK_DIR/neon.s" 'str q' "expected a guarded vector store"
     assert_file_contains "$WORK_DIR/scalar.s" 'umull x' "missing reciprocal division"
+    assert_file_contains "$WORK_DIR/scalar.s" 'ldrb w[0-9]*, \[x[0-9]*\], #1' "missing post-indexed byte load"
+    assert_file_contains "$WORK_DIR/scalar.s" 'strb w[0-9]*, \[x[0-9]*\], #1' "missing post-indexed byte store"
+    assert_file_contains "$WORK_DIR/scalar.s" 'ldrsh x[0-9]*, \[x[0-9]*, #-2\]!' "missing pre-indexed signed load"
     assert_file_contains "$WORK_DIR/scalar.s" 'str w[0-9]*, \[x[0-9]*, x[0-9]*, lsl #2\]' "missing scaled store"
     if grep -Eq 'ldr q|str q|[su]div |sp,' "$WORK_DIR/scalar.s"; then
         fail "scalar integer kernels should not require vectors, division instructions or stack spills"

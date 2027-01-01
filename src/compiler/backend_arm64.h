@@ -33,6 +33,9 @@ typedef enum {
 } ArmVectorOp;
 
 int arm_register(const char *name);
+void arm_forget_values(BackendState *s);
+int arm_local_access(BackendState *s, int store, int access, int reg, const BackendLocal *local);
+int arm_allocate_function(BackendState *s, BackendFunctionName *fn, size_t start, size_t end);
 int arm_condition(const char *name);
 int arm_binary_opcode(const char *name);
 
@@ -57,6 +60,8 @@ int arm_frame_store(BackendState *s, int src, int offset);
 int arm_frame_access(BackendState *s, int store, int access, int reg, int offset);
 int arm_save_operand(BackendState *s, int reg);
 int arm_take_operand(BackendState *s, int scratch);
+int arm_load_cursor(ExprParser *p);
+int arm_cached_access(ExprParser *p, const char *name, int *address_width);
 int arm_push_argument(BackendState *s);
 int arm_suspend_operands(BackendState *s);
 int arm_resume_operands(BackendState *s, int depth);

@@ -465,12 +465,12 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         return word(a, code | (store ? 0x1f0000U : 0x5f0000U) | dn);
     }
     if (!rt_strncmp(op, "ldur", 4) || !rt_strncmp(op, "stur", 4) ||
-        ((pre || post) && (eq(op, "str") || eq(op, "ldr")))) {
-        int access = eq(op, "ldursw") ? -4 : eq(op, "ldursh") ? -2 : eq(op, "ldursb") ? -1 :
-                     eq(op, "ldurh") || eq(op, "sturh") ? 2 : eq(op, "ldurb") || eq(op, "sturb") ? 1 :
-                     eq(op, "ldur") || eq(op, "stur") || eq(op, "str") || eq(op, "ldr") ? (wide ? 8 : 4) : 0;
+        ((pre || post) && (!rt_strncmp(op, "str", 3) || !rt_strncmp(op, "ldr", 3)))) {
+        const char *suffix = op + (op[2] == 'u' ? 4 : 3);
+        int access = eq(suffix, "sw") ? -4 : eq(suffix, "sh") ? -2 : eq(suffix, "sb") ? -1 :
+                     eq(suffix, "h") ? 2 : eq(suffix, "b") ? 1 : !*suffix ? (wide ? 8 : 4) : 0;
         if (!access || count != 4 || number(v[3], &imm) || imm + 256 > 511 ||
-            (access < 0 && !wide) || (access > 0 && access < 4 && wide) ||
+            (access < 0 && (!wide || op[0] == 's')) || (access > 0 && access < 4 && wide) ||
             ((pre || post) && (op[2] == 'u' || (d == n && n != ARM_SP)))) return -1;
         ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
         return word(a, arm_encode_unscaled(op[0] == 's', access, d, n, (int)imm, mode));

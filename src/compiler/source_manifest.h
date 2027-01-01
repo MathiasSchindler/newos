@@ -31,6 +31,7 @@
 #define FOREACH_COMPILER_SOURCE(X) \
     X("src/compiler/backend.c") \
     X("src/compiler/backend_arm64.c") \
+    X("src/compiler/backend_arm64_alloc.c") \
     X("src/compiler/backend_symbols.c") \
     X("src/compiler/backend_data.c") \
     X("src/compiler/backend_types.c") \
