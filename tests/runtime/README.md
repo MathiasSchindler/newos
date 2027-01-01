@@ -27,6 +27,14 @@ summarizes it. No Python executes inside a timed batch. The Make targets
 build just the probes and their dependencies, not the whole userland.
 Use native rather than cross targets to run the suite.
 
+On Linux x86-64 the system-linked `runtimebench` and `toolsharedtest`
+fixtures use fixed-address static executables. The linker check requires
+lld to resolve an entry point built with the selected compiler's LTO
+flags; otherwise the compiler driver chooses its default linker. Use a
+fresh `BUILD_ROOT` when switching compilers so LTO objects cannot mix.
+`make test-static-pie` separately checks the project-linked production
+commands.
+
 ## What runs
 
 | Engine | Binary | Purpose |
@@ -40,7 +48,10 @@ case IDs and sizes. A failed allocation, wrong result, invalid timer, broken
 probe, timeout or inconsistent matrix fails the command. Checks include
 unsigned byte order, both overlap directions, bounds around short and
 misaligned spans, numeric overflow, Unicode output, sorting, record lengths
-and worker reductions. The libc reference checks the same expected answers
+and worker reductions. Both newos probes also place string terminators
+and unterminated bounded spans immediately before an unmapped page to
+catch overreads. These untimed checks add no benchmark rows.
+The libc reference checks the same expected answers
 where semantics overlap. This is not exhaustive conformance testing.
 
 `--filter` selects a case-name prefix, not a regular expression. It skips

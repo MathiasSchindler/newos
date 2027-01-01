@@ -578,9 +578,8 @@ static int apply_sign_policy(char *number_text, size_t number_size, const Format
 }
 
 static int write_with_width(ToolOutputBuffer *out, const char *number_text, const FormatSpec *format) {
-    int width = format->enabled ? format->min_width : 0;
     int length = (int)rt_strlen(number_text);
-    int padding = width - length;
+    int padding = format->min_width - length;
     int sign_prefix = (number_text[0] == '-' || number_text[0] == '+' || number_text[0] == ' ') ? 1 : 0;
     if (padding <= 0) return tool_output_buffer_write(out, number_text, (size_t)length);
     if (format->left_adjust) {

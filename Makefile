@@ -43,7 +43,8 @@ FREESTANDING_CFLAGS ?= -ffreestanding -fno-builtin -DNEWOS_RUNTIME_THREAD_SAFE_A
 FREESTANDING_CFLAGS += $(PROFILE_CFLAGS)
 FREESTANDING_DEBUG ?= 0
 TARGET_CC_TARGET_FLAG ?= $(shell printf 'int main(void){return 0;}\n' | "$(TARGET_CC)" --target=$(TARGET_TRIPLE) -x c - -c -o /tmp/newos-target-check.o >/dev/null 2>&1 && echo --target=$(TARGET_TRIPLE); rm -f /tmp/newos-target-check.o)
-TARGET_LINKER_FLAG ?= $(shell printf 'void _start(void){}\n' | "$(TARGET_CC)" $(TARGET_CC_TARGET_FLAG) -nostdlib -fuse-ld=lld -Wl$(COMMA)-e$(COMMA)_start -x c - -o /tmp/newos-lld-check >/dev/null 2>&1 && echo -fuse-ld=lld; rm -f /tmp/newos-lld-check)
+# lld can accept an incompatible LTO object but only warn that its entry point is missing.
+TARGET_LINKER_FLAG ?= $(shell printf 'void _start(void){}\n' | "$(TARGET_CC)" $(TARGET_CC_TARGET_FLAG) $(FREESTANDING_LTO_FLAGS) -nostdlib -fuse-ld=lld -Wl$(COMMA)--fatal-warnings$(COMMA)-e$(COMMA)_start -x c - -o /dev/null >/dev/null 2>&1 && echo -fuse-ld=lld)
 ifeq ($(FREESTANDING_PACK_SIZE),1)
 FREESTANDING_COMPACT_LDFLAGS ?=
 FREESTANDING_BUILD_ID_LDFLAGS ?= -Wl$(COMMA)--build-id=none
@@ -655,7 +656,11 @@ $(call macos_objects,$(RUNTIME_BENCH_SRC)): $(RUNTIME_BENCH_DEPS)
 $(MACOS_BUILD_DIR)/runtimebench: $(BUILD_DIR)/linker $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o $(call macos_objects,$(RUNTIME_BENCH_SRC)) $(MACOS_COMMON_OBJECTS) | $(MACOS_BUILD_DIR)
 	$(BUILD_DIR)/linker --target=mach-o-arm64 $(MACOS_LDFLAGS) $(MACOS_MAP_FLAG) --lto-cc="$(MACOS_FREESTANDING_CC)" -o $@ $(filter %.o,$^)
 
-$(TARGET_BUILD_DIR)/runtimebench: $(RUNTIME_BENCH_SRC) $(RUNTIME_BENCH_DEPS) $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) | $(TARGET_BUILD_DIR)
+# Unlike the project linker, a system static PIE link can leave relocations for a loader.
+ifeq ($(HOST_OS)-$(TARGET_ARCH),Linux-x86_64)
+$(addprefix $(TARGET_BUILD_DIR)/,runtimebench toolsharedtest): private FREESTANDING_PIE_LDFLAGS := -static
+endif
+$(TARGET_BUILD_DIR)/runtimebench: $(RUNTIME_BENCH_SRC) $(RUNTIME_BENCH_DEPS) $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) Makefile | $(TARGET_BUILD_DIR)
 	$(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $(RUNTIME_BENCH_SRC) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 $(BUILD_DIR)/runtimebench-host: $(RUNTIME_BENCH_SRC) $(RUNTIME_BENCH_DEPS) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) src/shared/runtime.h src/shared/tool_util.h src/shared/platform.h | $(BUILD_DIR)
@@ -948,7 +953,7 @@ $(BUILD_DIR)/taskclaimtest: $(TASKCLAIMTEST_SOURCE) src/shared/runtime/concurren
 $(BUILD_DIR)/toolsharedtest: $(TOOLSHAREDTEST_SOURCE) $(SHARED_DEPS) $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_CFLAGS) $< $(SHARED_SOURCES) $(HOST_PLATFORM_SOURCES) -o $@
 
-$(TARGET_BUILD_DIR)/toolsharedtest: $(TOOLSHAREDTEST_SOURCE) $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)
+$(TARGET_BUILD_DIR)/toolsharedtest: $(TOOLSHAREDTEST_SOURCE) $(SHARED_DEPS) $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h Makefile | $(TARGET_BUILD_DIR)
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) $< $(FREESTANDING_REUSABLE_INPUTS) $(TARGET_CRT) $(TARGET_LDFLAGS) -o $@
 
 $(TARGET_BUILD_DIR)/taskclaimtest: $(TASKCLAIMTEST_SOURCE) $(CONCURRENCYTEST_SOURCES) src/shared/runtime.h src/shared/platform.h src/shared/concurrency.h $(wildcard $(TARGET_ARCH_DIR)/syscall_stubs.S) $(TARGET_CRT) $(TARGET_ARCH_DIR)/syscall.h src/platform/linux/common.h | $(TARGET_BUILD_DIR)

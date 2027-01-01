@@ -164,7 +164,58 @@ static Result mixed_copy(size_t n) {
     return b[starts[n - 1]];
 }
 
+#ifndef LIBC_BASELINE
+static int guarded_scan_checks(void) {
+    size_t page = platform_page_size();
+    char *base = platform_allocate_pages(2 * page);
+    CHECK(base && page > 129);
+    char *end = base + page;
+    /* Leave the next page unmapped throughout these allocation-free scans. */
+    CHECK(!platform_free_pages(end, page));
+    char *other = (char *)b + 1;
+    for (size_t n = 0; n <= 129; ++n) {
+        char *span = end - n;
+        memset(span, 0x7f, n);
+        memset(other, 0x7f, n + 1);
+        CHECK(!memcmp(span, other, n) && !memcmp(other, span, n));
+        CHECK(!strncmp(span, other, n) && !strncmp(other, span, n));
+        CHECK(rt_find_byte(span, n, 0xff) == n);
+        rt_copy_string((char *)a, n + 1, span);
+        CHECK(!a[n] && !memcmp(a, other, n));
+        if (n) {
+            span[n - 1] = (char)0xff;
+            CHECK(rt_find_byte(span, n, 0xff) == n - 1);
+            CHECK(memcmp(span, other, n) > 0 && strncmp(other, span, n) < 0);
+        }
+
+        char *s = span - 1;
+        memset(s, 0x7f, n);
+        s[n] = other[n] = 0;
+        CHECK(strlen(s) == n);
+        CHECK(!strcmp(s, other) && !strcmp(other, s));
+        CHECK(!strncmp(s, other, n + 32));
+        other[n] = 'x';
+        other[n + 1] = 0;
+        CHECK(strcmp(s, other) < 0 && strcmp(other, s) > 0);
+        if (n >= 3) {
+            /* The early high byte must win over a later difference of opposite sign. */
+            s[1] = (char)0x80;
+            s[n - 1] = 1;
+            CHECK(strcmp(s, other) > 0 && strcmp(other, s) < 0);
+            CHECK(!strncmp(s, other, 1) && strncmp(s, other, n) > 0);
+            CHECK(memcmp(other, s, n) < 0);
+            CHECK(rt_find_byte(s, n + 1, 0x80) == 1);
+        }
+    }
+    CHECK(!platform_free_pages(base, page));
+    return 0;
+}
+#endif
+
 static int memory_checks(void) {
+#ifndef LIBC_BASELINE
+    CHECK(!guarded_scan_checks());
+#endif
     for (size_t n = 0; n <= 129; ++n) {
         for (offset = 0; offset < 16; ++offset) {
             for (size_t i = 0; i < 160; ++i) a[i] = b[i] = (unsigned char)i;

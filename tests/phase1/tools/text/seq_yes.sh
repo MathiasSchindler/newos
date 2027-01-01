@@ -11,6 +11,27 @@ note "phase1 text: seq/yes"
 printf '2\n4\n6\n' > "$WORK_DIR/seq.expected"
 assert_files_equal "$WORK_DIR/seq.expected" "$WORK_DIR/seq.out" "seq did not generate the expected arithmetic progression"
 
+# Explicit fixed formatting keeps the exact decimal path as the integer reference.
+check_seq_integer() {
+    "${TEST_BIN_DIR}/seq" -f '%.0f' "$@" > "$WORK_DIR/seq.expected"
+    "${TEST_BIN_DIR}/seq" "$@" > "$WORK_DIR/seq.out"
+    assert_files_equal "$WORK_DIR/seq.expected" "$WORK_DIR/seq.out" "seq differs from exact decimal output: $*"
+}
+
+check_seq_integer 5
+check_seq_integer -s '::' 3 -2
+check_seq_integer -s '' -3 2 3
+check_seq_integer 3 1 -2
+check_seq_integer 9223372036854775805 9223372036854775807
+check_seq_integer -9223372036854775806 -1 -9223372036854775808
+check_seq_integer 9223372036854775804 2 9223372036854775807
+check_seq_integer -9223372036854775805 -2 -9223372036854775808
+check_seq_integer -s ',' 9223372036854775807 -9223372036854775808 -9223372036854775808
+check_seq_integer 18446744073709551614 18446744073709551616
+
+"${TEST_BIN_DIR}/seq" -w -s ':' -2 4 10 > "$WORK_DIR/seq.out"
+assert_line_equals "$WORK_DIR/seq.out" '-2:02:06:10' "seq -w did not pad integers to equal width"
+
 seq_decimal_out=$("${TEST_BIN_DIR}/seq" -w 0.5 0.25 1.0 | tr -d '\r')
 printf '%s\n' "$seq_decimal_out" > "$WORK_DIR/seq_decimal.out"
 cat > "$WORK_DIR/seq_decimal.expected" <<'EOF'
