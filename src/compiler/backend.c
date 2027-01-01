@@ -905,25 +905,25 @@ int emit_pop_address_and_store(BackendState *state, int byte_value) {
 }
 
 
-static int emit_darwin_global_address(BackendState *state, const char *symbol, const char *dst_reg) {
+static int emit_darwin_global_address(BackendState *state, const char *symbol, const char *dst_reg, int indirect) {
     char line[128];
 
     rt_copy_string(line, sizeof(line), "adrp ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "@GOTPAGE");
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? "@GOTPAGE" : "@PAGE");
     if (emit_instruction(state, line) != 0) {
         return -1;
     }
 
-    rt_copy_string(line, sizeof(line), "ldr ");
+    rt_copy_string(line, sizeof(line), indirect ? "ldr " : "add ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", [");
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? ", [" : ", ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), dst_reg);
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), ", ");
     rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
-    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), "@GOTPAGEOFF]");
+    rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), indirect ? "@GOTPAGEOFF]" : "@PAGEOFF");
     return emit_instruction(state, line);
 }
 
@@ -993,7 +993,7 @@ int emit_address_of_name(BackendState *state, const char *name) {
             format_symbol_name(state, symbol, formatted_symbol, sizeof(formatted_symbol));
             if (backend_is_aarch64(state)) {
                 if (backend_is_darwin(state)) {
-                    return emit_darwin_global_address(state, formatted_symbol, "x0");
+                    return emit_darwin_global_address(state, formatted_symbol, "x0", 0);
                 }
                 rt_copy_string(line, sizeof(line), "adrp x0, ");
                 rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), formatted_symbol);
@@ -1022,7 +1022,7 @@ int emit_address_of_name(BackendState *state, const char *name) {
         format_symbol_name(state, name, symbol, sizeof(symbol));
         if (backend_is_aarch64(state)) {
             if (backend_is_darwin(state)) {
-                return emit_darwin_global_address(state, symbol, "x0");
+                return emit_darwin_global_address(state, symbol, "x0", !state->globals[global_index].has_storage);
             }
             rt_copy_string(line, sizeof(line), "adrp x0, ");
             rt_copy_string(line + rt_strlen(line), sizeof(line) - rt_strlen(line), symbol);
@@ -1407,7 +1407,7 @@ int emit_store_name(BackendState *state, const char *name) {
             }
             if (backend_is_aarch64(state)) {
                 if (backend_is_darwin(state)) {
-                    return emit_darwin_global_address(state, symbol, "x9") == 0 &&
+                    return emit_darwin_global_address(state, symbol, "x9", 0) == 0 &&
                            emit_store_to_address_register(state, "x9", access_size) == 0 ? 0 : -1;
                 }
                 rt_copy_string(line, sizeof(line), "adrp x9, ");
@@ -1464,7 +1464,7 @@ int emit_store_name(BackendState *state, const char *name) {
         }
         if (backend_is_aarch64(state)) {
             if (backend_is_darwin(state)) {
-                return emit_darwin_global_address(state, symbol, "x9") == 0 &&
+                return emit_darwin_global_address(state, symbol, "x9", !state->globals[global_index].has_storage) == 0 &&
                        emit_store_to_address_register(state, "x9", access_size) == 0 ? 0 : -1;
             }
             rt_copy_string(line, sizeof(line), "adrp x9, ");

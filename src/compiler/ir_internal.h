@@ -56,6 +56,7 @@ int ir_text_equals(const char *lhs, const char *rhs);
 int ir_starts_with(const char *text, const char *prefix);
 const char *ir_skip_spaces(const char *text);
 int ir_is_identifier_char(char ch);
+int ir_find_top_level_conditional(const char *expr, const char **question_out, const char **colon_out);
 void ir_const_next(IrConstParser *parser);
 int ir_lookup_value(const IrOptimizerState *state, const char *name, IrInteger *value_out);
 int ir_apply_binary_op(const char *op, IrInteger lhs, IrInteger rhs, IrInteger *value_out);

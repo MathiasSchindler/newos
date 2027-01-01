@@ -169,9 +169,8 @@ static int global_type_storage_bytes(const BackendState *state, const char *type
     if (size <= 0) {
         return backend_stack_slot_size(state);
     }
-    if ((unsigned long long)size > (unsigned long long)BACKEND_MAX_OBJECT_STACK_BYTES) {
-        return BACKEND_MAX_OBJECT_STACK_BYTES;
-    }
+    /* The stack reservation limit does not apply to zero-fill storage. */
+    if (size > INT_MAX) return -1;
     return (int)size;
 }
 
@@ -855,26 +854,6 @@ static void set_first_array_length_text(char *type_text, size_t type_text_size, 
     rt_copy_string(type_text, type_text_size, updated);
 }
 
-static unsigned long long count_string_initializer_bytes(const char *expr) {
-    const char *cursor = skip_spaces(expr != 0 ? expr : "");
-    unsigned long long count = 0ULL;
-
-    if (*cursor != '"') {
-        return 0ULL;
-    }
-    cursor += 1;
-    while (*cursor != '\0' && *cursor != '"') {
-        if (*cursor == '\\') {
-            cursor += 1;
-            (void)backend_decode_escaped_char(&cursor);
-        } else {
-            cursor += 1;
-        }
-        count += 1ULL;
-    }
-    return count + 1ULL;
-}
-
 static unsigned long long count_top_level_initializer_items(BackendState *state, const char *expr) {
     const char *cursor = skip_spaces(expr != 0 ? expr : "");
     unsigned long long count = 0ULL;
@@ -1004,7 +983,10 @@ void maybe_apply_array_initializer_length(BackendState *state, char *type_text, 
         (starts_with(type, "char[") ||
          starts_with(type, "signed char[") ||
          starts_with(type, "unsigned char["))) {
-        length = count_string_initializer_bytes(value);
+        GlobalInitParser literal;
+        literal.cursor = value;
+        global_init_next(&literal);
+        length = literal.text_length + 1ULL;
     } else if (value[0] == '{') {
         length = count_top_level_initializer_items(state, value);
     } else {
@@ -1163,6 +1145,10 @@ int emit_globals(BackendState *state) {
 
         if (!state->globals[i].has_storage) {
             continue;
+        }
+        if (storage_bytes < 0) {
+            backend_set_error_with_line(state->backend, "static object exceeds layout capacity", symbol);
+            return -1;
         }
 
         if ((state->backend->data_sections && backend_supports_named_sections(state)) || current_section != use_bss) {

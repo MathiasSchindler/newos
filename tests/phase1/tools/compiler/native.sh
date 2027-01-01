@@ -163,6 +163,39 @@ EOF
 compile_and_check_native "$WORK_DIR/double_call_abi.c" "$WORK_DIR/double_call_abi_bin" "0" "compiler did not preserve mixed SysV binary64 parameters and return values"
 
 if [ "$RUN_TARGET" = "macos-aarch64" ]; then
+    cat > "$WORK_DIR/native_data.c" <<'EOF'
+int counter = 4;
+static const char *markers[] = {"__LLVM", "__bitcode"};
+int read_marker(void) { return markers[1][2]; }
+EOF
+    cat > "$WORK_DIR/native_entry.c" <<'EOF'
+extern int counter;
+extern int read_marker(void);
+static unsigned char region[4194320];
+int main(void) {
+    region[4194319] = 3;
+    counter += region[4194319];
+    return counter == 7 && read_marker() == 'b' ? 0 : 1;
+}
+EOF
+    for mode in plain split; do
+        set --
+        if [ "$mode" = split ]; then set -- -ffunction-sections -fdata-sections; fi
+        "$TEST_BIN_DIR/ncc" --strict-integrated --toolchain-report -nostdlib -Wl,--entry=_main "$@" \
+            "$WORK_DIR/native_entry.c" "$WORK_DIR/native_data.c" -o "$WORK_DIR/native_link" 2>"$WORK_DIR/report"
+        assert_file_contains "$WORK_DIR/report" '^ncc external_assemblies=0 external_links=0$' "unexpected external tools"
+        assert_command_succeeds "$WORK_DIR/native_link"
+    done
+    if "$TEST_BIN_DIR/ncc" --strict-integrated "$WORK_DIR/sample.c" -o "$WORK_DIR/host_link" 2>"$WORK_DIR/strict.err"; then
+        fail "strict mode allowed a host linker"
+    fi
+    assert_file_contains "$WORK_DIR/strict.err" 'forbids external linking' "missing strict linker diagnostic"
+    if "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--lto-cc=clang "$WORK_DIR/sample.c" \
+        -o "$WORK_DIR/prelink" 2>"$WORK_DIR/strict.err"; then
+        fail "strict mode allowed external LTO"
+    fi
+    assert_file_contains "$WORK_DIR/strict.err" 'forbids external LTO' "missing strict LTO diagnostic"
+
     cat > "$WORK_DIR/arm_abi_impl.c" <<'EOF'
 typedef struct {long a,b;} Pair;
 typedef struct {long a,b,c;} Triple;

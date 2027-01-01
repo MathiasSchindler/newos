@@ -199,13 +199,15 @@ static uint64_t count_live_relocations(const LinkObject *objects, size_t object_
 static int write_page_stats(int fd, LinkObject *objects, size_t object_count, uint64_t file_size,
                             uint64_t memory_size, uint64_t text_end, uint64_t data_offset, int writable) {
     uint64_t data_bytes = writable && file_size > data_offset ? file_size - data_offset : 0ULL;
-    uint64_t data_pages = (data_bytes + 4095ULL) / 4096ULL;
-    uint64_t rw_pages = writable ? (memory_size - data_offset + 4095ULL) / 4096ULL : 0ULL;
+    uint64_t page = elf_page_size(objects[0].machine);
+    uint64_t data_pages = (data_bytes + page - 1ULL) / page;
+    uint64_t rw_pages = writable ? (memory_size - data_offset + page - 1ULL) / page : 0ULL;
     size_t i;
 
-    if (rt_write_cstr(fd, "\n4K pages file/rx/rw-file/rw-zero: ") != 0 ||
-        rt_write_uint(fd, (file_size + 4095ULL) / 4096ULL) != 0 || rt_write_char(fd, '/') != 0 ||
-        rt_write_uint(fd, (text_end + 4095ULL) / 4096ULL) != 0 || rt_write_char(fd, '/') != 0 ||
+    if (rt_write_char(fd, '\n') != 0 || rt_write_uint(fd, page / 1024ULL) != 0 ||
+        rt_write_cstr(fd, "K pages file/rx/rw-file/rw-zero: ") != 0 ||
+        rt_write_uint(fd, (file_size + page - 1ULL) / page) != 0 || rt_write_char(fd, '/') != 0 ||
+        rt_write_uint(fd, (text_end + page - 1ULL) / page) != 0 || rt_write_char(fd, '/') != 0 ||
         rt_write_uint(fd, data_pages) != 0 || rt_write_char(fd, '/') != 0 ||
         rt_write_uint(fd, rw_pages - data_pages) != 0 ||
         rt_write_cstr(fd, "\nrw file bytes: ") != 0 || rt_write_uint(fd, data_bytes) != 0) return -1;
@@ -214,7 +216,7 @@ static int write_page_stats(int fd, LinkObject *objects, size_t object_count, ui
         size_t j;
         for (j = 0U; j < objects[i].section_count; ++j) {
             const LinkSection *section = &objects[i].sections[j];
-            uint64_t start = data_offset + (data_pages - 1ULL) * 4096ULL;
+            uint64_t start = data_offset + (data_pages - 1ULL) * page;
             uint64_t end = section->out_offset + section->size;
             if (!section->live || section->folded || section->kind != LINK_SECTION_DATA) continue;
             if (start < section->out_offset) start = section->out_offset;
@@ -254,8 +256,7 @@ int write_link_stats(int fd,
     uint64_t equivalence_bytes;
     uint64_t executable_suffix_sections;
     uint64_t executable_suffix_bytes;
-    uint64_t short_jump_sites;
-    uint64_t short_jump_bytes;
+    uint64_t page_size = elf_page_size(objects[0].machine);
     uint64_t rx_page_slack = 0ULL;
     uint64_t rx_bytes_to_smaller_file = 0ULL;
     uint64_t string_input = merge_string_input_bytes(objects, object_count);
@@ -272,12 +273,11 @@ int write_link_stats(int fd,
     count_fold_reason(objects, object_count, "read-only suffix folded", &suffix_sections, &suffix_bytes);
     count_fold_reason(objects, object_count, "equivalence-class ICF folded", &equivalence_sections, &equivalence_bytes);
     count_executable_suffix_fold_candidates(objects, object_count, &executable_suffix_sections, &executable_suffix_bytes);
-    count_short_jump_relaxation_candidates(objects, object_count, &short_jump_sites, &short_jump_bytes);
     if (!tiny && has_writable_segment && data_file_offset >= text_file_offset + text_size) {
         uint64_t text_end = text_file_offset + text_size;
         rx_page_slack = data_file_offset - text_end;
-        if (data_file_offset >= 8192ULL && text_end > data_file_offset - 4096ULL) {
-            rx_bytes_to_smaller_file = text_end - (data_file_offset - 4096ULL);
+        if (data_file_offset >= 2ULL * page_size && text_end > data_file_offset - page_size) {
+            rx_bytes_to_smaller_file = text_end - (data_file_offset - page_size);
         }
     }
     if (rt_write_cstr(fd, "linker stats\nobjects live/total: ") != 0) return -1;
@@ -316,10 +316,15 @@ int write_link_stats(int fd,
     if (rt_write_uint(fd, executable_suffix_sections) != 0) return -1;
     if (rt_write_cstr(fd, "/") != 0) return -1;
     if (rt_write_uint(fd, executable_suffix_bytes) != 0) return -1;
-    if (rt_write_cstr(fd, "\nx86 short-jump candidates/bytes: ") != 0) return -1;
-    if (rt_write_uint(fd, short_jump_sites) != 0) return -1;
-    if (rt_write_cstr(fd, "/") != 0) return -1;
-    if (rt_write_uint(fd, short_jump_bytes) != 0) return -1;
+    if (objects[0].machine == EM_X86_64) {
+        uint64_t short_jump_sites;
+        uint64_t short_jump_bytes;
+        count_short_jump_relaxation_candidates(objects, object_count, &short_jump_sites, &short_jump_bytes);
+        if (rt_write_cstr(fd, "\nx86 short-jump candidates/bytes: ") != 0) return -1;
+        if (rt_write_uint(fd, short_jump_sites) != 0) return -1;
+        if (rt_write_cstr(fd, "/") != 0) return -1;
+        if (rt_write_uint(fd, short_jump_bytes) != 0) return -1;
+    }
     if (rt_write_cstr(fd, "\nmerge strings input/output/saved: ") != 0) return -1;
     if (rt_write_uint(fd, string_input) != 0) return -1;
     if (rt_write_cstr(fd, "/") != 0) return -1;

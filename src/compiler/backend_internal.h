@@ -123,6 +123,8 @@ typedef struct {
     unsigned int local_index[COMPILER_BACKEND_LOCAL_INDEX_CAPACITY];
     size_t local_count;
     size_t local_scope_markers[COMPILER_BACKEND_MAX_LOCAL_SCOPES];
+    size_t alias_scope_markers[COMPILER_BACKEND_MAX_LOCAL_SCOPES];
+    size_t alias_count;
     size_t local_scope_count;
     BackendSwitchContext switch_stack[COMPILER_BACKEND_MAX_SWITCH_DEPTH];
     size_t switch_depth;
@@ -146,6 +148,7 @@ typedef struct {
     unsigned int label_counter;
     /* Only live entries are initialized. Keep these tables after the reset prefix. */
     BackendFunctionName functions[COMPILER_BACKEND_MAX_FUNCTIONS];
+    const char *aliases[COMPILER_MAX_SYMBOLS];
     BackendGlobal globals[COMPILER_BACKEND_MAX_GLOBALS];
     BackendStringLiteral strings[COMPILER_BACKEND_MAX_STRINGS];
     IrTrackedValue constants[COMPILER_BACKEND_MAX_CONSTANTS];
@@ -210,6 +213,7 @@ int function_returns_object(const BackendState *state, const char *name);
 unsigned long long function_wide_parameters(const BackendState *state, const char *name);
 const char *function_return_type(const BackendState *state, const char *name);
 const char *function_signature(const BackendState *state, const char *name);
+const char *backend_alias_type(const BackendState *state, const char *name);
 int find_global(const BackendState *state, const char *name);
 int find_constant(const BackendState *state, const char *name);
 int add_constant(BackendState *state, const char *name, long long value);

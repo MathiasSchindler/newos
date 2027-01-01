@@ -257,6 +257,21 @@ is the usual Apple toolchain ABI library for launchable executables.
 
 ## SELF-HOSTED BUILD
 
+On macOS arm64, `make selfhost` starts with the normal freestanding `ncc`
+and builds three compiler generations in `build/selfhost-macos-aarch64/`.
+The second and third generations must have byte-identical compiler objects
+and signed executables. The final compiler builds the macOS command list
+and runs a 16-command smoke test. `make test-selfhost` adds the differential
+suite with project-only linking.
+
+Python 3 orchestrates the build. Clang supplies the initial compiler and
+three non-LTO Darwin adapter objects: `freestanding.c`, `newlinker_runtime.c`
+and, for USB support, `iokit.c`. They use SDK declarations or inline
+assembly not supported by `ncc`. The compiler, common runtime, startup
+assembly and tools are rebuilt using `ncc` with external assembler and
+linker fallback prohibited. The resulting executables use `LC_MAIN` and
+the system dyld entry path but have no dylib imports.
+
 On Linux/x86-64, the self-hosted build uses the hosted `ncc` bootstrap compiler
 and the hosted in-tree linker to rebuild the complete tool set as static,
 no-libc Linux binaries, including `ncc` and the linker themselves.
@@ -284,7 +299,7 @@ and anything that adds new low-level dependencies.
     make freestanding  — normal native path: on Linux build the static syscall-only target under build/freestanding-linux-$(TARGET_ARCH)/; on local macOS/aarch64 build the project-linked Mach-O target under build/macos-aarch64/
     make freestanding-macos — build the older Apple-ld/libSystem comparison target under build/freestanding-macos-aarch64/
     make run-userland  — on Linux build the freestanding tree and start an isolated shell using only those tools
-    make selfhost      — rebuild static no-libc Linux/x86-64 binaries with ncc and the in-tree linker under build/selfhost-<os>-<arch>/
+    make selfhost      — rebuild the native macOS arm64 or Linux x86-64 tool set under build/selfhost-<os>-<arch>/
     make selfhost-hosted — rebuild hosted POSIX binaries with ncc and the system linker under build/selfhost-hosted-<os>-<arch>/
     make test-selfhost — rebuild and smoke-test the static selfhost tree, then run native compiler regressions through its ncc
     make test          — build host binaries, run smoke/Phase 1 checks, and on Linux run the freestanding and isolated userland smoke suites

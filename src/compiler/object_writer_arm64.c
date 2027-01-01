@@ -107,7 +107,7 @@ static int fix_branches(ArmObject *obj) {
     for (size_t i = 0; i < a->fixup_count; ++i) {
         ObjectFixup *f = &a->fixups[i];
         int index = object_writer_find_label(a, f->name);
-        if (index < 0) return -1;
+        if (index < 0 || a->labels[index].fragment != f->fragment) return -1;
         long long delta = (long long)a->labels[index].offset - (long long)f->offset;
         long long limit = 1LL << (f->type + 1);
         if (delta % 4 || delta < -limit || delta >= limit) return -1;
@@ -124,7 +124,7 @@ static int fix_branches(ArmObject *obj) {
             int index = object_writer_find_symbol(a, r->name);
             if (index < 0) return -1;
             ObjectSymbol *s = &a->symbols[index];
-            if (s->section == OBJECT_SECTION_TEXT && (obj->darwin || !s->global)) {
+            if (s->section == OBJECT_SECTION_TEXT && s->fragment == r->fragment && (obj->darwin || !s->global)) {
                 long long delta = (long long)s->offset - (long long)r->offset;
                 if (delta % 4 || delta < -134217728 || delta >= 134217728) return -1;
                 tool_store_u32_le(a->text + r->offset, 0x94000000U | ((uint32_t)(delta / 4) & 0x3ffffffU));
@@ -158,6 +158,7 @@ static int define_label(ArmObject *obj, char *name) {
     ObjectSymbol *s = &a->symbols[index];
     s->defined = 1;
     s->section = a->current_section;
+    s->fragment = a->active[s->section];
     s->is_function = s->section == OBJECT_SECTION_TEXT;
     s->offset = s->is_function ? a->text_size : s->section == OBJECT_SECTION_DATA ? a->data_size : a->bss_size;
     return 0;
@@ -182,19 +183,36 @@ static int pad(ArmObject *obj, size_t bytes) {
 static int directive(ArmObject *obj, char *op, char *arg) {
     ObjectAssembler *a = obj->a;
     uint64_t value;
-    if (eq(op, ".text")) a->current_section = OBJECT_SECTION_TEXT;
-    else if (eq(op, ".data")) a->current_section = OBJECT_SECTION_DATA;
-    else if (eq(op, ".bss")) a->current_section = OBJECT_SECTION_BSS;
+    if (eq(op, ".text")) return object_writer_section(a, op, OBJECT_SECTION_TEXT);
+    else if (eq(op, ".data")) return object_writer_section(a, op, OBJECT_SECTION_DATA);
+    else if (eq(op, ".bss")) return object_writer_section(a, op, OBJECT_SECTION_BSS);
+    else if (eq(op, ".section") && !obj->darwin) {
+        ObjectSection kind = !rt_strncmp(arg, ".text.", 6) ? OBJECT_SECTION_TEXT :
+                             !rt_strncmp(arg, ".bss.", 5) ? OBJECT_SECTION_BSS :
+                             !rt_strncmp(arg, ".data.", 6) || !rt_strncmp(arg, ".rodata.", 8)
+                                 ? OBJECT_SECTION_DATA : OBJECT_SECTION_NONE;
+        return object_writer_section(a, arg, kind);
+    }
     else if (eq(op, ".subsections_via_symbols")) obj->subsections = 1;
-    else if (eq(op, ".globl")) {
+    else if (eq(op, ".globl") || eq(op, ".global") || eq(op, ".extern")) {
         if (rt_strlen(arg) >= COMPILER_IR_NAME_CAPACITY) return -1;
         int index = object_writer_get_symbol(a, arg);
         if (index < 0) return -1;
         a->symbols[index].global = 1;
-    } else if (eq(op, ".p2align")) {
+    } else if (eq(op, ".p2align") || eq(op, ".balign")) {
         ObjectSection sec = a->current_section;
         size_t n = sec == OBJECT_SECTION_TEXT ? a->text_size : sec == OBJECT_SECTION_DATA ? a->data_size : a->bss_size;
-        if (number(arg, &value) || value > 4) return -1;
+        if (!sec || number(arg, &value)) return -1;
+        if (eq(op, ".balign")) {
+            if (!value || value > 16 || (value & (value - 1))) return -1;
+            unsigned int power = 0;
+            while ((1U << power) < value) ++power;
+            value = power;
+        }
+        if (value > 4) return -1;
+        ObjectFragment *f = &a->fragments[a->active[sec]];
+        if (f->align < (1U << value)) f->align = 1U << value;
+        n -= f->start;
         if (value > obj->alignment[sec]) obj->alignment[sec] = (unsigned int)value;
         return pad(obj, (0U - n) & ((1U << value) - 1U));
     } else if (eq(op, ".zero")) {
@@ -272,6 +290,8 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     ObjectAssembler *a = obj->a;
     const char *op = v[0];
     uint64_t imm = 0;
+    if (eq(op, "svc") && count == 2 && !number(v[1], &imm) && imm < 65536)
+        return word(a, 0xd4000001U | (unsigned int)imm << 5);
     if (eq(op, "ret")) return word(a, 0xd65f03c0U);
     if (eq(op, "clrex")) return word(a, 0xd5033f5fU);
     if (eq(op, "dmb") && eq(v[1], "ish")) return word(a, 0xd5033bbfU);
@@ -383,7 +403,7 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     if (eq(op, "add") || eq(op, "sub")) {
         unsigned int ext = (eq(v[1], "sp") || eq(v[2], "sp")) ? 0x206000U : 0;
         if (count > 4) {
-            if (ext || !eq(v[4], "lsl") || number(v[5], &imm) || imm >= (wide ? 64U : 32U)) return -1;
+            if (!eq(v[4], "lsl") || number(v[5], &imm) || imm >= (ext ? 5U : wide ? 64U : 32U)) return -1;
             regs |= (unsigned int)imm << 10;
         }
         return word(a, sf | (op[0] == 's' ? 0x4b000000U : 0x0b000000U) | ext | regs);
@@ -558,8 +578,8 @@ static int write_macho(ArmObject *obj, int fd) {
     return status;
 }
 
-int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir,
-                        int fd, int function_sections, int data_sections) {
+static int build_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir,
+                       const CompilerSource *source, int fd, int function_sections, int data_sections) {
     CompilerBackend backend;
     ArmObject obj = {0};
     ObjectAssembler *a = object_writer_begin(writer);
@@ -568,7 +588,12 @@ int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, con
     compiler_backend_init(&backend, target, function_sections, data_sections);
     backend.object_line = arm_line;
     backend.object_context = &obj;
-    if (compiler_backend_emit_assembly(&backend, ir, -1)) {
+    if (source) {
+        if (object_writer_section(a, ".text", OBJECT_SECTION_TEXT) || object_writer_lines(source, arm_line, &obj)) {
+            if (!writer->error_message[0]) object_writer_set_error(writer, "invalid ARM64 assembly input");
+            return -1;
+        }
+    } else if (compiler_backend_emit_assembly(&backend, ir, -1)) {
         if (!writer->error_message[0]) object_writer_set_error(writer, compiler_backend_error_message(&backend));
         return -1;
     }
@@ -581,4 +606,13 @@ int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, con
     int rc = obj.darwin ? write_macho(&obj, fd) : object_writer_build_elf(a, fd, EM_AARCH64);
     if (rc && !writer->error_message[0]) object_writer_set_error(writer, "failed to write AArch64 object");
     return rc;
+}
+
+int object_writer_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerIr *ir,
+                        int fd, int function_sections, int data_sections) {
+    return build_arm64(writer, target, ir, 0, fd, function_sections, data_sections);
+}
+
+int object_writer_assemble_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerSource *source, int fd) {
+    return build_arm64(writer, target, 0, source, fd, 0, 0);
 }

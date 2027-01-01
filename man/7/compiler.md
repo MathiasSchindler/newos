@@ -113,11 +113,12 @@ a private copy. Indirect results use `x8`. This is not a complete
 implementation of variadic or homogeneous aggregate ABIs. The x86-64
 backend makes a private callee copy for its internal indirect convention.
 
-Assembly and IR dumps use checked buffered output. For AArch64 C object
-output, the backend instead delivers instructions and directives directly
-to `object_writer_arm64.c`. It resolves local branches and sends relocations
-to the shared ELF writer or the Mach-O writer. This encoder accepts the
-backend's instruction subset, not arbitrary `.s` input. The backend resets
+Assembly and IR dumps use checked buffered output. For C object output,
+the backend delivers instructions and directives directly to the target
+encoder. The ELF writer tracks named fragments of the text, data and BSS
+buffers. Symbols and relocation offsets are relative to their fragment;
+calls crossing section boundaries must remain relocatable. The encoders
+accept the backend's instruction subset, not arbitrary `.s` input. The backend resets
 counts and indexes per unit, borrows global initializers from the IR and
 allocates literal bytes only for live strings.
 
@@ -131,7 +132,13 @@ The practical progression looks like this:
   separate self-host tree
 4. remove the remaining bootstrap and external assembler dependencies
 
-The `make test-selfhost` check rebuilds the complete canonical tool list, runs a
+On macOS arm64, `make selfhost` requires byte identity of the second and
+third compiler images and the objects compiled for them. The final compiler
+builds the macOS tool list with `--strict-integrated`. `make test-selfhost`
+also compares project-linked programs with the system C compiler. See
+[build](build.md) for the native adapter objects provided by Clang.
+
+On Linux x86-64, `make test-selfhost` rebuilds the complete canonical tool list, runs a
 no-libc smoke suite, and runs the native compiler regression suite through the
 resulting `ncc`. `make test-static-pie` also rebuilds the PIE tree with the
 resulting compiler and linker and checks for byte identity. Neither removes the initial host-compiler bootstrap,

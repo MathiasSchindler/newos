@@ -272,1291 +272,491 @@ static int append_u64(ObjectAssembler *assembler, ObjectSection section, uint64_
     return -1;
 }
 
-static int try_parse_register(const char *text,
-                              const char *name,
-                              int reg,
-                              int is_byte_reg,
-                              int *reg_out,
-                              int *is_byte_reg_out,
-                              const char **rest_out) {
-    size_t len = string_length(name);
-    size_t j;
+typedef enum {
+    X86_REG, X86_XMM, X86_IMM, X86_MEM, X86_RIP
+} X86OperandKind;
 
-    for (j = 0; j < len; ++j) {
-        if (text[j] != name[j]) {
-            return 0;
+typedef struct {
+    X86OperandKind kind;
+    int width;
+    int reg;
+    int index;
+    int scale_bits;
+    int64_t value;
+    char symbol[128];
+} X86Operand;
+
+static int x86_register(const char *text, int *width) {
+    static const char names[][4] = {
+        "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil",
+        "ax", "cx", "dx", "bx", "sp", "bp", "si", "di",
+        "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi",
+        "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"
+    };
+    int i;
+    if (*text != '%') return -1;
+    ++text;
+    if (*text == 'r' && text[1] >= '0' && text[1] <= '9') {
+        ++text;
+        i = *text++ - '0';
+        if (i == 1 && *text >= '0' && *text <= '5') i = 10 + *text++ - '0';
+        if (i < 8) return -1;
+        if (!*text) *width = 8;
+        else if (text[1]) return -1;
+        else if (*text == 'd') *width = 4;
+        else if (*text == 'w') *width = 2;
+        else if (*text == 'b') *width = 1;
+        else return -1;
+        return i;
+    }
+    for (i = 0; i < 32; ++i) {
+        if (names_equal(text, names[i])) {
+            *width = 1 << (i / 8);
+            return i & 7;
         }
     }
-
-    *reg_out = reg;
-    *is_byte_reg_out = is_byte_reg;
-    *rest_out = text + len;
-    return 1;
-}
-
-static int parse_register(const char *text, int *reg_out, int *is_byte_reg_out, const char **rest_out) {
-    if (try_parse_register(text, "%rax", 0, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rcx", 1, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rdx", 2, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rbx", 3, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rsp", 4, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rbp", 5, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rsi", 6, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%rdi", 7, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%r8", 8, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%r9", 9, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%r10", 10, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%r11", 11, 0, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%al", 0, 1, reg_out, is_byte_reg_out, rest_out)) return 0;
-    if (try_parse_register(text, "%cl", 1, 1, reg_out, is_byte_reg_out, rest_out)) return 0;
     return -1;
 }
 
-static int parse_register32(const char *text, int *reg_out, const char **rest_out) {
-    int is_byte = 0;
-
-    if (try_parse_register(text, "%eax", 0, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%ecx", 1, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%edx", 2, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%ebx", 3, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%esp", 4, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%ebp", 5, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%esi", 6, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%edi", 7, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%r8d", 8, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%r9d", 9, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%r10d", 10, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%r11d", 11, 0, reg_out, &is_byte, rest_out)) return 0;
-    return -1;
+static int x86_number(const char *text, int64_t *value, int immediate) {
+    if (parse_signed_value(text, value)) return -1;
+    /* A full-width immediate may also be written as an unsigned bit pattern. */
+    if (*text == '-') return *value > 0 ? -1 : 0;
+    return !immediate && *value < 0 ? -1 : 0;
 }
 
-static int parse_register16(const char *text, int *reg_out, const char **rest_out) {
-    int is_byte = 0;
-
-    if (try_parse_register(text, "%ax", 0, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%cx", 1, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%dx", 2, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%bx", 3, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%sp", 4, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%bp", 5, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%si", 6, 0, reg_out, &is_byte, rest_out)) return 0;
-    if (try_parse_register(text, "%di", 7, 0, reg_out, &is_byte, rest_out)) return 0;
-    return -1;
-}
-
-static int append_rex(ObjectAssembler *assembler, int w, int reg, int index, int base) {
-    unsigned char rex = 0x40U;
-
-    if (w) rex |= 0x08U;
-    if (reg >= 8) rex |= 0x04U;
-    if (index >= 8) rex |= 0x02U;
-    if (base >= 8) rex |= 0x01U;
-
-    if (rex != 0x40U) {
-        return append_byte(assembler, OBJECT_SECTION_TEXT, rex);
+static int x86_symbol(char *text, X86Operand *op) {
+    size_t i;
+    if (!*text || (*text >= '0' && *text <= '9')) return -1;
+    op->value = 0;
+    for (i = 0; text[i] && text[i] != '+' && text[i] != '-'; ++i) {
+        char c = text[i];
+        if (i + 1 >= sizeof(op->symbol) ||
+            !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '$')) return -1;
+        op->symbol[i] = c;
     }
-
+    if (!i || (i >= COMPILER_IR_NAME_CAPACITY && !starts_with(text, ".L"))) return -1;
+    if (text[i] && (x86_number(text + i, &op->value, 0) ||
+                    op->value < -2147483648LL || op->value > 2147483647LL)) return -1;
+    op->symbol[i] = '\0';
     return 0;
 }
 
-static int append_modrm(ObjectAssembler *assembler, unsigned int mod, unsigned int reg, unsigned int rm) {
-    unsigned char byte = (unsigned char)(((mod & 0x3U) << 6U) | ((reg & 0x7U) << 3U) | (rm & 0x7U));
-    return append_byte(assembler, OBJECT_SECTION_TEXT, byte);
-}
-
-static int append_mem_modrm(ObjectAssembler *assembler, unsigned int mod, unsigned int reg, int base_reg) {
-    if ((base_reg & 7) == 4) {
-        return append_modrm(assembler, mod, reg, 4U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT,
-                           (unsigned char)(0x20U | (unsigned int)(base_reg & 7))) == 0 ? 0 : -1;
+static int x86_operand(char *text, X86Operand *op) {
+    char *base;
+    char *end;
+    char *index;
+    int width;
+    op->width = 0;
+    op->reg = 0;
+    op->index = -1;
+    op->scale_bits = 0;
+    op->value = 0;
+    if (*text == '$') {
+        op->kind = X86_IMM;
+        return x86_number(text + 1, &op->value, 1);
     }
-
-    return append_modrm(assembler, mod, reg, (unsigned int)base_reg);
-}
-
-static int encode_push_reg(ObjectAssembler *assembler, int reg) {
-    if (reg >= 8 && append_byte(assembler, OBJECT_SECTION_TEXT, 0x41U) != 0) {
-        return -1;
+    if (starts_with(text, "%xmm")) {
+        unsigned long long number;
+        if (rt_parse_uint(text + 4, &number) || number > 15) return -1;
+        op->kind = X86_XMM;
+        op->reg = (int)number;
+        return 0;
     }
-    return append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)(0x50U + (reg & 7)));
-}
-
-static int encode_pop_reg(ObjectAssembler *assembler, int reg) {
-    if (reg >= 8 && append_byte(assembler, OBJECT_SECTION_TEXT, 0x41U) != 0) {
-        return -1;
+    if (*text == '%') {
+        op->kind = X86_REG;
+        op->reg = x86_register(text, &op->width);
+        return op->reg < 0 ? -1 : 0;
     }
-    return append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)(0x58U + (reg & 7)));
-}
-
-static int encode_push_imm8(ObjectAssembler *assembler, long long value) {
-    return append_byte(assembler, OBJECT_SECTION_TEXT, 0x6AU) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)value)) == 0 ? 0 : -1;
-}
-
-static int encode_mov_reg_reg(ObjectAssembler *assembler, int src, int dst) {
-    return append_rex(assembler, 1, src, 0, dst) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0x89U) == 0 &&
-           append_modrm(assembler, 3U, (unsigned int)src, (unsigned int)dst) == 0 ? 0 : -1;
-}
-
-static int encode_mov_imm_reg(ObjectAssembler *assembler, long long value, int dst) {
-    if (value >= -128 && value <= 127) {
-        return encode_push_imm8(assembler, value) == 0 && encode_pop_reg(assembler, dst) == 0 ? 0 : -1;
+    base = text;
+    while (*base && *base != '(') ++base;
+    if (!*base) return -1;
+    *base++ = '\0';
+    if (names_equal(base, "%rip)")) {
+        op->kind = X86_RIP;
+        return x86_symbol(text, op);
     }
-
-    if (append_rex(assembler, 1, 0, 0, dst) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0xC7U) != 0 ||
-        append_modrm(assembler, 3U, 0U, (unsigned int)dst) != 0 ||
-        append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)(int32_t)value) != 0) {
-        return -1;
+    op->kind = X86_MEM;
+    if (*text && (x86_number(text, &op->value, 0) ||
+                  op->value < -2147483648LL || op->value > 2147483647LL)) return -1;
+    end = base;
+    while (*end && *end != ')') ++end;
+    if (!*end || end[1]) return -1;
+    *end = '\0';
+    index = base;
+    while (*index && *index != ',') ++index;
+    if (*index) {
+        char *scale;
+        *index++ = '\0';
+        scale = index;
+        while (*scale && *scale != ',') ++scale;
+        if (*scale) {
+            *scale++ = '\0';
+            if (names_equal(scale, "2")) op->scale_bits = 1;
+            else if (names_equal(scale, "4")) op->scale_bits = 2;
+            else if (names_equal(scale, "8")) op->scale_bits = 3;
+            else if (!names_equal(scale, "1")) return -1;
+        }
+        op->index = x86_register(skip_spaces(index), &width);
+        if (op->index < 0 || op->index == 4 || width != 8) return -1;
     }
+    op->reg = x86_register(skip_spaces(base), &width);
+    return op->reg < 0 || width != 8 ? -1 : 0;
+}
+
+static int x86_byte(ObjectAssembler *a, int value) {
+    return append_byte(a, OBJECT_SECTION_TEXT, (unsigned char)value);
+}
+
+static int x86_opcode(ObjectAssembler *a, int opcode) {
+    if (opcode > 255 && x86_byte(a, opcode >> 8)) return -1;
+    return x86_byte(a, opcode);
+}
+
+static int x86_prefix(ObjectAssembler *a, int width, int reg, const X86Operand *rm) {
+    int rex = 0x40;
+    if (width == 2 && x86_byte(a, 0x66)) return -1;
+    if (width == 8) rex |= 8;
+    if (reg >= 8) rex |= 4;
+    if (rm->index >= 8) rex |= 2;
+    if (rm->reg >= 8) rex |= 1;
+    /* Without REX, byte register numbers 4..7 denote AH..BH instead of SPL..DIL. */
+    if (rex != 0x40 || (width == 1 && reg >= 4) || (rm->width == 1 && rm->reg >= 4))
+        return x86_byte(a, rex);
     return 0;
 }
 
-static int encode_alu_imm_reg(ObjectAssembler *assembler, unsigned int alu_op, int dst_reg, long long value) {
-    if (value >= -128 && value <= 127) {
-        return append_rex(assembler, 1, 0, 0, dst_reg) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x83U) == 0 &&
-               append_modrm(assembler, 3U, alu_op, (unsigned int)dst_reg) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)value)) == 0 ? 0 : -1;
-    }
-
-    return append_rex(assembler, 1, 0, 0, dst_reg) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0x81U) == 0 &&
-           append_modrm(assembler, 3U, alu_op, (unsigned int)dst_reg) == 0 &&
-           append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)(int32_t)value) == 0 ? 0 : -1;
+static int x86_relative(ObjectAssembler *a, const X86Operand *op, uint32_t type, int trailing) {
+    size_t offset = a->text_size;
+    if (append_u32(a, OBJECT_SECTION_TEXT, 0)) return -1;
+    /* The CPU's PC is past both disp32 and any following immediate. */
+    return object_writer_add_fixup(a, op->symbol, offset, type, op->value - 4 - trailing);
 }
 
-static int parse_local_mem(const char *operand, int *disp_out, int *base_reg_out) {
-    const char *cursor = operand;
-    char disp_text[64];
-    size_t disp_length = 0;
-    long long disp = 0;
-    int reg;
-    int is_byte;
-    const char *rest;
+static int x86_rm(ObjectAssembler *a, int width, int opcode, int reg, const X86Operand *rm, int trailing) {
+    int bits = (reg & 7) << 3;
+    int base = rm->reg & 7;
+    int mod;
+    int sib;
+    if (x86_prefix(a, width, reg, rm) || x86_opcode(a, opcode)) return -1;
+    if (rm->kind == X86_REG || rm->kind == X86_XMM)
+        return x86_byte(a, 0xc0 | bits | base);
+    if (rm->kind == X86_RIP) {
+        if (x86_byte(a, bits | 5)) return -1;
+        return x86_relative(a, rm, R_X86_64_PC32, trailing);
+    }
+    if (rm->kind != X86_MEM) return -1;
+    mod = rm->value == 0 && base != 5 ? 0 : (rm->value >= -128 && rm->value <= 127 ? 1 : 2);
+    sib = base == 4 || rm->index >= 0;
+    if (x86_byte(a, (mod << 6) | bits | (sib ? 4 : base))) return -1;
+    if (sib) {
+        int index = rm->index < 0 ? 4 : rm->index & 7;
+        if (x86_byte(a, (rm->scale_bits << 6) | (index << 3) | base)) return -1;
+    }
+    if (mod == 1) return x86_byte(a, (int)rm->value);
+    if (mod == 2) return append_u32(a, OBJECT_SECTION_TEXT, (uint32_t)rm->value);
+    return 0;
+}
 
-    cursor = skip_spaces(cursor);
+static int x86_immediate(ObjectAssembler *a, int size, int64_t value) {
+    if (size == 1 && value >= -128 && value <= 255) return x86_byte(a, (int)value);
+    if (size == 2 && value >= -32768 && value <= 65535) {
+        if (x86_byte(a, (int)value)) return -1;
+        return x86_byte(a, (int)((uint16_t)value >> 8));
+    }
+    if (size == 4 && value >= -2147483648LL && value <= 4294967295LL)
+        return append_u32(a, OBJECT_SECTION_TEXT, (uint32_t)value);
+    if (size == 8) return append_u64(a, OBJECT_SECTION_TEXT, (uint64_t)value);
+    return -1;
+}
 
-    if (*cursor == '(') {
-        disp = 0;
+static int x86_condition(const char *suffix) {
+    static const char names[][3] = {
+        "o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"
+    };
+    int i;
+    if (names_equal(suffix, "z")) return 4;
+    if (names_equal(suffix, "nz")) return 5;
+    for (i = 0; i < 16; ++i)
+        if (names_equal(suffix, names[i])) return i;
+    return -1;
+}
+
+static int x86_branch(ObjectAssembler *a, const char *mnemonic, char *target) {
+    X86Operand op;
+    int call = names_equal(mnemonic, "call");
+    int jump = names_equal(mnemonic, "jmp");
+    int opcode;
+    if (call || jump) {
+        if (*target == '*') {
+            if (x86_operand(target + 1, &op) || op.kind != X86_REG || op.width != 8) return -1;
+            return x86_rm(a, 0, 0xff, call ? 2 : 4, &op, 0);
+        }
+        opcode = call ? 0xe8 : 0xe9;
     } else {
-        while (cursor[disp_length] != '\0' && cursor[disp_length] != '(' && disp_length + 1 < sizeof(disp_text)) {
-            disp_text[disp_length] = cursor[disp_length];
-            disp_length += 1U;
-        }
-        disp_text[disp_length] = '\0';
-        if (disp_text[0] == '\0' || parse_signed_value(disp_text, &disp) != 0) {
-            return -1;
-        }
-        cursor += disp_length;
+        int cc = x86_condition(mnemonic + 1);
+        if (cc < 0) return -1;
+        opcode = 0x0f80 + cc;
     }
-
-    if (*cursor != '(' || cursor[1] != '%') {
-        return -1;
-    }
-
-    if (parse_register(cursor + 1, &reg, &is_byte, &rest) != 0 || *rest != ')') {
-        return -1;
-    }
-
-    *disp_out = (int)disp;
-    *base_reg_out = reg;
-    return 0;
+    if (target[0] >= '0' && target[0] <= '9' && (target[1] == 'b' || target[1] == 'f') && !target[2]) {
+        op.symbol[0] = target[0];
+        op.symbol[1] = '\0';
+        op.value = 0;
+    } else if (x86_symbol(target, &op)) return -1;
+    if (x86_opcode(a, opcode)) return -1;
+    return x86_relative(a, &op, R_X86_64_PLT32, 0);
 }
 
-static int parse_immediate_operand(const char *text, long long *value_out) {
-    char buffer[64];
-    size_t i = 0;
-
-    text = skip_spaces(text);
-    while (text[i] != '\0' && text[i] != ',' && text[i] != ' ' && text[i] != '\t' && i + 1 < sizeof(buffer)) {
-        buffer[i] = text[i];
-        i += 1U;
-    }
-    buffer[i] = '\0';
-
-    if (buffer[0] == '\0') {
-        return -1;
-    }
-
-    return parse_signed_value(buffer, value_out);
+static int x86_memory(const X86Operand *op) {
+    return op->kind == X86_MEM || op->kind == X86_RIP;
 }
 
-static int append_mem_disp(ObjectAssembler *assembler, unsigned int reg, int base_reg, int disp) {
-    if (disp == 0 && base_reg != 5) {
-        return append_mem_modrm(assembler, 0U, reg, base_reg);
-    }
-    if (disp >= -128 && disp <= 127) {
-        if (append_mem_modrm(assembler, 1U, reg, base_reg) != 0 ||
-            append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)disp)) != 0) {
-            return -1;
-        }
-        return 0;
-    }
-    if (append_mem_modrm(assembler, 2U, reg, base_reg) != 0 ||
-        append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)(int32_t)disp) != 0) {
-        return -1;
-    }
-    return 0;
+static int x86_fits_i32(int64_t value) {
+    return value >= -2147483648LL && value <= 2147483647LL;
 }
 
-static int encode_mov_mem_reg(ObjectAssembler *assembler, int base_reg, int disp, int dst_reg) {
-    if (append_rex(assembler, 1, dst_reg, 0, base_reg) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0x8BU) != 0) {
-        return -1;
+static int x86_move_imm(ObjectAssembler *a, int width, int absolute, int64_t value, const X86Operand *dst) {
+    if (absolute || (width == 8 && !x86_fits_i32(value))) {
+        if (dst->kind != X86_REG || x86_prefix(a, 8, 0, dst) || x86_byte(a, 0xb8 + (dst->reg & 7))) return -1;
+        return x86_immediate(a, 8, value);
     }
-    return append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp);
+    if (width != 8 && dst->kind == X86_REG) {
+        if (x86_prefix(a, width, 0, dst) || x86_byte(a, (width == 1 ? 0xb0 : 0xb8) + (dst->reg & 7))) return -1;
+        return x86_immediate(a, width, value);
+    }
+    int size = width == 8 ? 4 : width;
+    if (x86_rm(a, width, width == 1 ? 0xc6 : 0xc7, 0, dst, size)) return -1;
+    return x86_immediate(a, size, value);
 }
 
-static int encode_mov_reg_mem(ObjectAssembler *assembler, int src_reg, int base_reg, int disp) {
-    if (append_rex(assembler, 1, src_reg, 0, base_reg) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0x89U) != 0) {
-        return -1;
+static int x86_alu(ObjectAssembler *a, int width, int group, const X86Operand *src, const X86Operand *dst) {
+    int opcode = group * 8 + (width != 1);
+    if (src->kind == X86_IMM) {
+        int64_t value = src->value;
+        int size = width == 8 ? 4 : width;
+        int small = width != 1 && value >= -128 && value <= 127;
+        if (width == 8 && !x86_fits_i32(value)) return -1;
+        if (small) size = 1;
+        if (!small && dst->kind == X86_REG && dst->reg == 0) {
+            if (x86_prefix(a, width, 0, dst) || x86_byte(a, opcode + 4)) return -1;
+        } else if (x86_rm(a, width, small ? 0x83 : (width == 1 ? 0x80 : 0x81), group, dst, size)) return -1;
+        return x86_immediate(a, size, value);
     }
-    return append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp);
-}
-
-static int encode_movzx_mem_reg(ObjectAssembler *assembler, int base_reg, int disp, int dst_reg) {
-    if (append_rex(assembler, 1, dst_reg, 0, base_reg) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0xB6U) != 0) {
-        return -1;
-    }
-    return append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp);
-}
-
-static int encode_mov_reg_mem_byte(ObjectAssembler *assembler, int src_reg, int base_reg, int disp) {
-    if (append_rex(assembler, 0, src_reg, 0, base_reg) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0x88U) != 0) {
-        return -1;
-    }
-    return append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp);
-}
-
-static int parse_indexed_mem(const char *operand, int *base_reg_out, int *index_reg_out, int *scale_out) {
-    const char *cursor = skip_spaces(operand);
-    int reg;
-    int is_byte;
-    const char *rest;
-    unsigned long long scale = 1ULL;
-
-    if (*cursor != '(' || cursor[1] != '%') {
-        return -1;
-    }
-
-    if (parse_register(cursor + 1, &reg, &is_byte, &rest) != 0 || *rest != ',') {
-        return -1;
-    }
-    *base_reg_out = reg;
-
-    cursor = skip_spaces(rest + 1);
-    if (parse_register(cursor, &reg, &is_byte, &rest) != 0) {
-        return -1;
-    }
-    *index_reg_out = reg;
-
-    if (*rest == ',') {
-        cursor = skip_spaces(rest + 1);
-        scale = 0ULL;
-        if (*cursor < '0' || *cursor > '9') {
-            return -1;
-        }
-        while (*cursor >= '0' && *cursor <= '9') {
-            scale = (scale * 10ULL) + (unsigned long long)(*cursor - '0');
-            cursor += 1;
-        }
-        rest = cursor;
-    }
-
-    if (*rest != ')' || (scale != 1ULL && scale != 2ULL && scale != 4ULL && scale != 8ULL)) {
-        return -1;
-    }
-
-    *scale_out = (int)scale;
-    return 0;
-}
-
-static int encode_lea_indexed_reg(ObjectAssembler *assembler, int base_reg, int index_reg, int scale, int dst_reg) {
-    unsigned int scale_bits = 0U;
-
-    if (scale == 2) scale_bits = 1U;
-    else if (scale == 4) scale_bits = 2U;
-    else if (scale == 8) scale_bits = 3U;
-    else if (scale != 1) return -1;
-
-    if ((index_reg & 7) == 4 || (base_reg & 7) == 5) {
-        return -1;
-    }
-
-    return append_rex(assembler, 1, dst_reg, index_reg, base_reg) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0x8DU) == 0 &&
-           append_modrm(assembler, 0U, (unsigned int)dst_reg, 4U) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT,
-                       (unsigned char)((scale_bits << 6U) | ((unsigned int)(index_reg & 7) << 3U) | (unsigned int)(base_reg & 7))) == 0 ? 0 : -1;
-}
-
-static int encode_lea_mem_reg(ObjectAssembler *assembler, int base_reg, int disp, int dst_reg) {
-    if (append_rex(assembler, 1, dst_reg, 0, base_reg) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, 0x8DU) != 0) {
-        return -1;
-    }
-    if (disp >= -128 && disp <= 127) {
-        if (append_mem_modrm(assembler, 1U, (unsigned int)dst_reg, base_reg) != 0 ||
-            append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)disp)) != 0) {
-            return -1;
-        }
-        return 0;
-    }
-    if (append_mem_modrm(assembler, 2U, (unsigned int)dst_reg, base_reg) != 0 ||
-        append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)(int32_t)disp) != 0) {
-        return -1;
-    }
-    return 0;
-}
-
-static int parse_symbol_rip(const char *operand, char *name_out, size_t name_size) {
-    const char *rip = operand;
-    size_t length = 0;
-
-    while (*rip != '\0' && *rip != '(' && length + 1 < name_size) {
-        name_out[length++] = *rip++;
-    }
-    name_out[length] = '\0';
-
-    return starts_with(rip, "(%rip)") ? 0 : -1;
-}
-
-static int encode_riprel(ObjectAssembler *assembler, unsigned char opcode, int reg, const char *name, uint32_t reloc_type) {
-    size_t disp_offset;
-
-    if (append_rex(assembler, 1, reg, 0, 5) != 0 ||
-        append_byte(assembler, OBJECT_SECTION_TEXT, opcode) != 0 ||
-        append_modrm(assembler, 0U, (unsigned int)reg, 5U) != 0) {
-        return -1;
-    }
-
-    disp_offset = assembler->text_size;
-    if (append_u32(assembler, OBJECT_SECTION_TEXT, 0U) != 0 ||
-        object_writer_add_fixup(assembler, name, disp_offset, reloc_type, -4) != 0) {
-        return -1;
-    }
-
-    return 0;
-}
-
-static int encode_setcc_al(ObjectAssembler *assembler, unsigned char opcode) {
-    return append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, opcode) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0xC0U) == 0 ? 0 : -1;
-}
-
-static int encode_fixed_instruction(ObjectAssembler *assembler, const unsigned char *bytes, size_t count) {
-    size_t index;
-
-    for (index = 0U; index < count; ++index) {
-        if (append_byte(assembler, OBJECT_SECTION_TEXT, bytes[index]) != 0) {
-            return -1;
-        }
-    }
-    return 0;
-}
-
-static int encode_mov_rax_xmm(ObjectAssembler *assembler, int xmm_register, int to_xmm) {
-    return append_byte(assembler, OBJECT_SECTION_TEXT, 0x66U) == 0 &&
-           append_rex(assembler, 1, xmm_register, 0, 0) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0x0fU) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, to_xmm ? 0x6eU : 0x7eU) == 0 &&
-           append_modrm(assembler, 3U, (unsigned int)xmm_register, 0U) == 0 ? 0 : -1;
-}
-
-static int encode_call_reg(ObjectAssembler *assembler, int reg) {
-    return append_rex(assembler, 0, 0, 0, reg) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0xFFU) == 0 &&
-           append_modrm(assembler, 3U, 2U, (unsigned int)reg) == 0 ? 0 : -1;
-}
-
-static int encode_jmp_reg(ObjectAssembler *assembler, int reg) {
-    return append_rex(assembler, 0, 0, 0, reg) == 0 &&
-           append_byte(assembler, OBJECT_SECTION_TEXT, 0xFFU) == 0 &&
-           append_modrm(assembler, 3U, 4U, (unsigned int)reg) == 0 ? 0 : -1;
-}
-
-static int assemble_instruction(ObjectAssembler *assembler, const char *line) {
-    static const unsigned char mov_rax_xmm0[] = {0x66U, 0x48U, 0x0fU, 0x6eU, 0xc0U};
-    static const unsigned char mov_rax_xmm1[] = {0x66U, 0x48U, 0x0fU, 0x6eU, 0xc8U};
-    static const unsigned char mov_xmm0_rax[] = {0x66U, 0x48U, 0x0fU, 0x7eU, 0xc0U};
-    static const unsigned char addsd_xmm1_xmm0[] = {0xf2U, 0x0fU, 0x58U, 0xc1U};
-    static const unsigned char subsd_xmm1_xmm0[] = {0xf2U, 0x0fU, 0x5cU, 0xc1U};
-    static const unsigned char mulsd_xmm1_xmm0[] = {0xf2U, 0x0fU, 0x59U, 0xc1U};
-    static const unsigned char divsd_xmm1_xmm0[] = {0xf2U, 0x0fU, 0x5eU, 0xc1U};
-    static const unsigned char ucomisd_xmm1_xmm0[] = {0x66U, 0x0fU, 0x2eU, 0xc1U};
-    static const unsigned char ucomisd_xmm0_xmm1[] = {0x66U, 0x0fU, 0x2eU, 0xc8U};
-    static const unsigned char setnp_dl[] = {0x0fU, 0x9bU, 0xc2U};
-    static const unsigned char setp_dl[] = {0x0fU, 0x9aU, 0xc2U};
-    static const unsigned char and_dl_al[] = {0x20U, 0xd0U};
-    static const unsigned char or_dl_al[] = {0x08U, 0xd0U};
-    static const unsigned char cvtsi2sdq_rax_xmm0[] = {0xf2U, 0x48U, 0x0fU, 0x2aU, 0xc0U};
-    static const unsigned char cvttsd2siq_xmm0_rax[] = {0xf2U, 0x48U, 0x0fU, 0x2cU, 0xc0U};
-    size_t line_length = rt_strlen(line);
-
-    if (starts_with(line, "movq %rax, %xmm") && line_length == 16U && line[15] >= '0' && line[15] <= '7') {
-        return encode_mov_rax_xmm(assembler, line[15] - '0', 1);
-    }
-    if (starts_with(line, "movq %xmm") && line_length == 16U && line[9] >= '0' && line[9] <= '7' &&
-        names_equal(line + 10, ", %rax")) {
-        return encode_mov_rax_xmm(assembler, line[9] - '0', 0);
-    }
-
-    if (names_equal(line, "movq %rax, %xmm0")) return encode_fixed_instruction(assembler, mov_rax_xmm0, sizeof(mov_rax_xmm0));
-    if (names_equal(line, "movq %rax, %xmm1")) return encode_fixed_instruction(assembler, mov_rax_xmm1, sizeof(mov_rax_xmm1));
-    if (names_equal(line, "movq %xmm0, %rax")) return encode_fixed_instruction(assembler, mov_xmm0_rax, sizeof(mov_xmm0_rax));
-    if (names_equal(line, "addsd %xmm1, %xmm0")) return encode_fixed_instruction(assembler, addsd_xmm1_xmm0, sizeof(addsd_xmm1_xmm0));
-    if (names_equal(line, "subsd %xmm1, %xmm0")) return encode_fixed_instruction(assembler, subsd_xmm1_xmm0, sizeof(subsd_xmm1_xmm0));
-    if (names_equal(line, "mulsd %xmm1, %xmm0")) return encode_fixed_instruction(assembler, mulsd_xmm1_xmm0, sizeof(mulsd_xmm1_xmm0));
-    if (names_equal(line, "divsd %xmm1, %xmm0")) return encode_fixed_instruction(assembler, divsd_xmm1_xmm0, sizeof(divsd_xmm1_xmm0));
-    if (names_equal(line, "ucomisd %xmm1, %xmm0")) return encode_fixed_instruction(assembler, ucomisd_xmm1_xmm0, sizeof(ucomisd_xmm1_xmm0));
-    if (names_equal(line, "ucomisd %xmm0, %xmm1")) return encode_fixed_instruction(assembler, ucomisd_xmm0_xmm1, sizeof(ucomisd_xmm0_xmm1));
-    if (names_equal(line, "setnp %dl")) return encode_fixed_instruction(assembler, setnp_dl, sizeof(setnp_dl));
-    if (names_equal(line, "setp %dl")) return encode_fixed_instruction(assembler, setp_dl, sizeof(setp_dl));
-    if (names_equal(line, "andb %dl, %al")) return encode_fixed_instruction(assembler, and_dl_al, sizeof(and_dl_al));
-    if (names_equal(line, "orb %dl, %al")) return encode_fixed_instruction(assembler, or_dl_al, sizeof(or_dl_al));
-    if (names_equal(line, "cvtsi2sdq %rax, %xmm0")) return encode_fixed_instruction(assembler, cvtsi2sdq_rax_xmm0, sizeof(cvtsi2sdq_rax_xmm0));
-    if (names_equal(line, "cvttsd2siq %xmm0, %rax")) return encode_fixed_instruction(assembler, cvttsd2siq_xmm0_rax, sizeof(cvttsd2siq_xmm0_rax));
-    if (names_equal(line, "pushq %rbp")) return encode_push_reg(assembler, 5);
-    if (names_equal(line, "pushq %rax")) return encode_push_reg(assembler, 0);
-    if (names_equal(line, "popq %rax")) return encode_pop_reg(assembler, 0);
-    if (names_equal(line, "leave")) return append_byte(assembler, OBJECT_SECTION_TEXT, 0xC9U);
-    if (names_equal(line, "ret")) return append_byte(assembler, OBJECT_SECTION_TEXT, 0xC3U);
-    if (names_equal(line, "pause")) {
-        return append_byte(assembler, OBJECT_SECTION_TEXT, 0xF3U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x90U) == 0 ? 0 : -1;
-    }
-    if (names_equal(line, "syscall")) {
-        return append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x05U) == 0 ? 0 : -1;
-    }
-    if (names_equal(line, "cqto")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x99U) == 0 ? 0 : -1;
-    }
-    if (starts_with(line, "xor %")) {
-        const char *operands = line + 4;
-        const char *comma = find_top_level_comma(operands);
-        char left[32];
-        char right[32];
-        size_t i = 0;
-        int src_reg;
-        int dst_reg;
-        const char *rest;
-
-        if (comma != 0) {
-            while (operands + i < comma && i + 1U < sizeof(left)) {
-                left[i] = operands[i];
-                i += 1U;
-            }
-            left[i] = '\0';
-            rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-            if (parse_register32(left, &src_reg, &rest) == 0 && *rest == '\0' &&
-                parse_register32(right, &dst_reg, &rest) == 0 && *rest == '\0') {
-                return append_rex(assembler, 0, src_reg, 0, dst_reg) == 0 &&
-                       append_byte(assembler, OBJECT_SECTION_TEXT, 0x31U) == 0 &&
-                       append_modrm(assembler, 3U, (unsigned int)src_reg, (unsigned int)dst_reg) == 0 ? 0 : -1;
-            }
-        }
-    }
-
-    if (starts_with(line, "pushq ") || starts_with(line, "popq ")) {
-        int reg;
-        int is_byte;
-        const char *rest;
-        const char *operand = skip_spaces(line + (starts_with(line, "pushq ") ? 6 : 5));
-
-        if (*operand == '$' && starts_with(line, "pushq ")) {
-            long long value;
-            if (parse_signed_value(operand + 1, &value) || value < -2147483648LL || value > 2147483647LL) {
-                set_error(assembler->writer, "invalid pushq immediate");
-                return -1;
-            }
-            if (value >= -128 && value <= 127) return encode_push_imm8(assembler, value);
-            return append_byte(assembler, OBJECT_SECTION_TEXT, 0x68) ||
-                   append_u32(assembler, OBJECT_SECTION_TEXT, (uint32_t)value) ? -1 : 0;
-        }
-        if (parse_register(operand, &reg, &is_byte, &rest) != 0 || *rest != '\0') {
-            set_error(assembler->writer, "unsupported register push/pop form");
-            return -1;
-        }
-        return starts_with(line, "pushq ") ? encode_push_reg(assembler, reg) : encode_pop_reg(assembler, reg);
-    }
-
-    if (starts_with(line, "subq $") || starts_with(line, "addq $")) {
-        char operand[64];
-        const char *args = line + 5;
-        const char *comma = find_top_level_comma(args);
-        size_t i = 0;
-        long long value = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        unsigned int alu_op = starts_with(line, "addq $") ? 0U : 5U;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported stack adjustment form");
-            return -1;
-        }
-        while (args + i < comma && i + 1 < sizeof(operand)) {
-            operand[i] = args[i];
-            i += 1U;
-        }
-        operand[i] = '\0';
-
-        if (parse_immediate_operand(operand + 1, &value) != 0 ||
-            parse_register(skip_spaces(comma + 1), &dst_reg, &is_byte, &rest) != 0 || *rest != '\0') {
-            set_error(assembler->writer, "unsupported stack adjustment immediate");
-            return -1;
-        }
-        return encode_alu_imm_reg(assembler, alu_op, dst_reg, value);
-    }
-
-    if (starts_with(line, "call ")) {
-        size_t disp_offset;
-        const char *name = skip_spaces(line + 5);
-        int reg;
-        int is_byte;
-        const char *rest;
-
-        if (*name == '*' && parse_register(skip_spaces(name + 1), &reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return encode_call_reg(assembler, reg);
-        }
-
-        if (append_byte(assembler, OBJECT_SECTION_TEXT, 0xE8U) != 0) {
-            return -1;
-        }
-        disp_offset = assembler->text_size;
-        if (append_u32(assembler, OBJECT_SECTION_TEXT, 0U) != 0 ||
-            object_writer_add_fixup(assembler, name, disp_offset, R_X86_64_PLT32, -4) != 0) {
-            return -1;
-        }
-        return 0;
-    }
-
-    if (starts_with(line, "je ") || starts_with(line, "jne ") || starts_with(line, "jmp ")) {
-        size_t disp_offset;
-        const char *name = skip_spaces(line + (starts_with(line, "jmp ") ? 4 : 3));
-
-        if (starts_with(line, "jmp ")) {
-            int reg;
-            int is_byte;
-            const char *rest;
-
-            if (*name == '*' && parse_register(skip_spaces(name + 1), &reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return encode_jmp_reg(assembler, reg);
-            }
-            if (append_byte(assembler, OBJECT_SECTION_TEXT, 0xE9U) != 0) {
-                return -1;
-            }
-        } else {
-            if (append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) != 0 ||
-                append_byte(assembler, OBJECT_SECTION_TEXT, starts_with(line, "je ") ? 0x84U : 0x85U) != 0) {
-                return -1;
-            }
-        }
-
-        disp_offset = assembler->text_size;
-        if (append_u32(assembler, OBJECT_SECTION_TEXT, 0U) != 0 ||
-            object_writer_add_fixup(assembler, name, disp_offset, R_X86_64_PC32, -4) != 0) {
-            return -1;
-        }
-        return 0;
-    }
-
-    if (starts_with(line, "movq ") || starts_with(line, "mov ")) {
-        char left[128];
-        char right[128];
-        const char *operands = line + (starts_with(line, "movq ") ? 5 : 4);
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int src_reg;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-        char symbol[COMPILER_IR_NAME_CAPACITY];
-        long long imm = 0;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (left[0] == '$') {
-            if (parse_signed_value(left + 1, &imm) != 0 ||
-                parse_register(right, &dst_reg, &is_byte, &rest) != 0 || *rest != '\0') {
-                set_error(assembler->writer, "unsupported immediate movq form");
-                return -1;
-            }
-            return encode_mov_imm_reg(assembler, imm, dst_reg);
-        }
-
-        if (parse_register(left, &src_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return encode_mov_reg_reg(assembler, src_reg, dst_reg);
-            }
-            if (parse_local_mem(right, &disp, &base_reg) == 0) {
-                return encode_mov_reg_mem(assembler, src_reg, base_reg, disp);
-            }
-            if (parse_symbol_rip(right, symbol, sizeof(symbol)) == 0) {
-                return encode_riprel(assembler, 0x89U, src_reg, symbol, R_X86_64_PC32);
-            }
-        }
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0) {
-            if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return encode_mov_mem_reg(assembler, base_reg, disp, dst_reg);
-            }
-        }
-
-        if (parse_symbol_rip(left, symbol, sizeof(symbol)) == 0) {
-            if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return encode_riprel(assembler, 0x8BU, dst_reg, symbol, R_X86_64_PC32);
-            }
-        }
-
-        set_error(assembler->writer, "unsupported movq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movabsq $")) {
-        char imm_text[64];
-        const char *operands = line + 9;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        long long imm = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movabsq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1U < sizeof(imm_text)) {
-            imm_text[i] = operands[i];
-            i += 1U;
-        }
-        imm_text[i] = '\0';
-
-        if (parse_signed_value(imm_text, &imm) == 0 &&
-            parse_register(skip_spaces(comma + 1), &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 1, 0, 0, dst_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)(0xB8U + (dst_reg & 7))) == 0 &&
-                   append_u64(assembler, OBJECT_SECTION_TEXT, (uint64_t)imm) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movabsq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movb ")) {
-        char left[64];
-        char right[128];
-        const char *operands = line + 5;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int src_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movb form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movb form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register(left, &src_reg, &is_byte, &rest) == 0 && is_byte && *rest == '\0' &&
-            parse_local_mem(right, &disp, &base_reg) == 0) {
-            return encode_mov_reg_mem_byte(assembler, src_reg, base_reg, disp);
-        }
-
-        set_error(assembler->writer, "unsupported movb instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movl ")) {
-        char left[64];
-        char right[128];
-        const char *operands = line + 5;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int src_reg;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movl form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movl form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register32(left, &src_reg, &rest) == 0 && *rest == '\0' && parse_local_mem(right, &disp, &base_reg) == 0) {
-            return append_rex(assembler, 0, src_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x89U) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0 && parse_register32(right, &src_reg, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 0, src_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x8BU) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        rt_copy_string(assembler->writer->error_message,
-                       sizeof(assembler->writer->error_message),
-                       "unsupported movl instruction in object writer: ");
-        rt_copy_string(assembler->writer->error_message + rt_strlen(assembler->writer->error_message),
-                       sizeof(assembler->writer->error_message) - rt_strlen(assembler->writer->error_message),
-                       line);
-        return -1;
-    }
-
-    if (starts_with(line, "movw ")) {
-        char left[64];
-        char right[128];
-        const char *operands = line + 5;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int src_reg;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movw form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movw form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register16(left, &src_reg, &rest) == 0 && *rest == '\0' && parse_local_mem(right, &disp, &base_reg) == 0) {
-            return append_byte(assembler, OBJECT_SECTION_TEXT, 0x66U) == 0 &&
-                   append_rex(assembler, 0, src_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x89U) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movw instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movzbq ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + 7;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movzbq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movzbq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0 &&
-            parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return encode_movzx_mem_reg(assembler, base_reg, disp, dst_reg);
-        }
-
-        if (names_equal(left, "%al") && names_equal(right, "%rax")) {
-            return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0xB6U) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0xC0U) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movzbq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movzwq ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + 7;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movzwq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movzwq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0 &&
-            parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 1, dst_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0xB7U) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movzwq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movslq ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + 7;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movslq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movslq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && !is_byte && *rest == '\0') {
-            int direct = parse_register32(left, &base_reg, &rest) == 0 && *rest == '\0';
-            if (direct || parse_local_mem(left, &disp, &base_reg) == 0) {
-                if (append_rex(assembler, 1, dst_reg, 0, base_reg) ||
-                    append_byte(assembler, OBJECT_SECTION_TEXT, 0x63U)) return -1;
-                if (direct) return append_modrm(assembler, 3U, (unsigned int)dst_reg, (unsigned int)base_reg);
-                return append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp);
-            }
-        }
-
-        set_error(assembler->writer, "unsupported movslq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movsbq ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + 7;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movsbq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movsbq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0 &&
-            parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 1, dst_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0xBEU) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movsbq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "movswq ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + 7;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported movswq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        if (*comma != ',') {
-            set_error(assembler->writer, "unsupported movswq form");
-            return -1;
-        }
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_local_mem(left, &disp, &base_reg) == 0 &&
-            parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            return append_rex(assembler, 1, dst_reg, 0, base_reg) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-                   append_byte(assembler, OBJECT_SECTION_TEXT, 0xBFU) == 0 &&
-                   append_mem_disp(assembler, (unsigned int)dst_reg, base_reg, disp) == 0 ? 0 : -1;
-        }
-
-        set_error(assembler->writer, "unsupported movswq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "leaq ") || starts_with(line, "lea ")) {
-        char left[128];
-        char right[64];
-        const char *operands = line + (starts_with(line, "leaq ") ? 5 : 4);
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-        int index_reg;
-        int scale;
-        char symbol[COMPILER_IR_NAME_CAPACITY];
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported leaq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register(right, &dst_reg, &is_byte, &rest) != 0 || *rest != '\0') {
-            set_error(assembler->writer, "unsupported lea destination");
-            return -1;
-        }
-        if (parse_local_mem(left, &disp, &base_reg) == 0) {
-            return encode_lea_mem_reg(assembler, base_reg, disp, dst_reg);
-        }
-        if (parse_indexed_mem(left, &base_reg, &index_reg, &scale) == 0) {
-            return encode_lea_indexed_reg(assembler, base_reg, index_reg, scale, dst_reg);
-        }
-        if (parse_symbol_rip(left, symbol, sizeof(symbol)) == 0) {
-            return encode_riprel(assembler, 0x8DU, dst_reg, symbol, R_X86_64_PC32);
-        }
-
-        set_error(assembler->writer, "unsupported leaq instruction in object writer");
-        return -1;
-    }
-
-    if (starts_with(line, "addq %") || starts_with(line, "subq %") || starts_with(line, "andq %") ||
-        starts_with(line, "orq %") || starts_with(line, "xorq %")) {
-        char left[32];
-        char right[32];
-        const char *operands = line;
-        const char *comma;
-        size_t i = 0;
-        unsigned char opcode = 0x01U;
-        int src_reg;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-
-        while (*operands != '\0' && *operands != ' ' && *operands != '\t') {
-            operands += 1;
-        }
-        operands = skip_spaces(operands);
-        comma = find_top_level_comma(operands);
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported binary register form");
-            return -1;
-        }
-
-        while (operands + i < comma && i + 1 < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register(left, &src_reg, &is_byte, &rest) != 0 || *rest != '\0' ||
-            parse_register(right, &dst_reg, &is_byte, &rest) != 0 || *rest != '\0') {
-            rt_copy_string(assembler->writer->error_message,
-                           sizeof(assembler->writer->error_message),
-                           "unsupported binary register instruction: ");
-            rt_copy_string(assembler->writer->error_message + rt_strlen(assembler->writer->error_message),
-                           sizeof(assembler->writer->error_message) - rt_strlen(assembler->writer->error_message),
-                           line);
-            return -1;
-        }
-
-        if (line[0] == 's') opcode = 0x29U;
-        else if (line[0] == 'a' && line[1] == 'n') opcode = 0x21U;
-        else if (line[0] == 'o') opcode = 0x09U;
-        else if (line[0] == 'x') opcode = 0x31U;
-
-        return append_rex(assembler, 1, src_reg, 0, dst_reg) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, opcode) == 0 &&
-               append_modrm(assembler, 3U, (unsigned int)src_reg, (unsigned int)dst_reg) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "imulq ")) {
-        if (starts_with(line + 6, "$")) {
-            char imm_text[32];
-            size_t imm_len = 0;
-            const char *cursor = line + 7;
-            long long imm = 0;
-            int src_reg;
-            int dst_reg;
-            int is_byte;
-            const char *rest;
-
-            while (*cursor != '\0' && *cursor != ',' && imm_len + 1U < sizeof(imm_text)) {
-                imm_text[imm_len++] = *cursor++;
-            }
-            imm_text[imm_len] = '\0';
-            if (*cursor == ',') {
-                cursor = skip_spaces(cursor + 1);
-            }
-            if (parse_signed_value(imm_text, &imm) == 0 && imm >= -128 && imm <= 127 &&
-                parse_register(cursor, &src_reg, &is_byte, &rest) == 0 && starts_with(rest, ", %") &&
-                parse_register(rest + 2, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return append_rex(assembler, 1, dst_reg, 0, src_reg) == 0 &&
-                       append_byte(assembler, OBJECT_SECTION_TEXT, 0x6BU) == 0 &&
-                       append_modrm(assembler, 3U, (unsigned int)dst_reg, (unsigned int)src_reg) == 0 &&
-                       append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)imm)) == 0 ? 0 : -1;
-            }
-        }
-
-        int src_reg;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        if (parse_register(line + 6, &src_reg, &is_byte, &rest) != 0 || !starts_with(rest, ", %") ||
-            parse_register(rest + 2, &dst_reg, &is_byte, &rest) != 0 || *rest != '\0') {
-            rt_copy_string(assembler->writer->error_message,
-                           sizeof(assembler->writer->error_message),
-                           "unsupported imulq form: ");
-            rt_copy_string(assembler->writer->error_message + rt_strlen(assembler->writer->error_message),
-                           sizeof(assembler->writer->error_message) - rt_strlen(assembler->writer->error_message),
-                           line);
-            return -1;
-        }
-        return append_rex(assembler, 1, dst_reg, 0, src_reg) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x0FU) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xAFU) == 0 &&
-               append_modrm(assembler, 3U, (unsigned int)dst_reg, (unsigned int)src_reg) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "salq %cl, %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xD3U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xE0U) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "sarq %cl, %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xD3U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF8U) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "shrq %cl, %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xD3U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xE8U) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "cmpq $")) {
-        long long value;
-        if (parse_immediate_operand(line + 6, &value) != 0) {
-            set_error(assembler->writer, "unsupported compare immediate");
-            return -1;
-        }
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x83U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF8U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, (unsigned char)((int8_t)value)) == 0 ? 0 : -1;
-    }
-
-    if (starts_with(line, "cmpq %")) {
-        char left[64];
-        char right[128];
-        const char *operands = line + 5;
-        const char *comma = find_top_level_comma(operands);
-        size_t i = 0;
-        int src_reg;
-        int dst_reg;
-        int is_byte;
-        const char *rest;
-        int disp;
-        int base_reg;
-
-        if (comma == 0) {
-            set_error(assembler->writer, "unsupported cmpq form");
-            return -1;
-        }
-        while (operands + i < comma && i + 1U < sizeof(left)) {
-            left[i] = operands[i];
-            i += 1U;
-        }
-        left[i] = '\0';
-        rt_copy_string(right, sizeof(right), skip_spaces(comma + 1));
-
-        if (parse_register(left, &src_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-            if (parse_register(right, &dst_reg, &is_byte, &rest) == 0 && *rest == '\0') {
-                return append_rex(assembler, 1, src_reg, 0, dst_reg) == 0 &&
-                       append_byte(assembler, OBJECT_SECTION_TEXT, 0x39U) == 0 &&
-                       append_modrm(assembler, 3U, (unsigned int)src_reg, (unsigned int)dst_reg) == 0 ? 0 : -1;
-            }
-            if (parse_local_mem(right, &disp, &base_reg) == 0) {
-                return append_rex(assembler, 1, src_reg, 0, base_reg) == 0 &&
-                       append_byte(assembler, OBJECT_SECTION_TEXT, 0x39U) == 0 &&
-                       append_mem_disp(assembler, (unsigned int)src_reg, base_reg, disp) == 0 ? 0 : -1;
-            }
-        }
-
-        set_error(assembler->writer, "unsupported cmpq register form");
-        return -1;
-    }
-
-    if (names_equal(line, "cmpq %rcx, %rax")) {
-        return append_rex(assembler, 1, 1, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x39U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xC8U) == 0 ? 0 : -1;
-    }
-
-    if (names_equal(line, "sete %al")) return encode_setcc_al(assembler, 0x94U);
-    if (names_equal(line, "setne %al")) return encode_setcc_al(assembler, 0x95U);
-    if (names_equal(line, "setl %al")) return encode_setcc_al(assembler, 0x9CU);
-    if (names_equal(line, "setle %al")) return encode_setcc_al(assembler, 0x9EU);
-    if (names_equal(line, "setg %al")) return encode_setcc_al(assembler, 0x9FU);
-    if (names_equal(line, "setge %al")) return encode_setcc_al(assembler, 0x9DU);
-    if (names_equal(line, "setb %al")) return encode_setcc_al(assembler, 0x92U);
-    if (names_equal(line, "setbe %al")) return encode_setcc_al(assembler, 0x96U);
-    if (names_equal(line, "seta %al")) return encode_setcc_al(assembler, 0x97U);
-    if (names_equal(line, "setae %al")) return encode_setcc_al(assembler, 0x93U);
-
-    if (names_equal(line, "idivq %rcx")) {
-        return append_rex(assembler, 1, 0, 0, 1) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF7U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF9U) == 0 ? 0 : -1;
-    }
-
-    if (names_equal(line, "divq %rcx")) {
-        return append_rex(assembler, 1, 0, 0, 1) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF7U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF1U) == 0 ? 0 : -1;
-    }
-
-    if (names_equal(line, "negq %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF7U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xD8U) == 0 ? 0 : -1;
-    }
-
-    if (names_equal(line, "notq %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xF7U) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0xD0U) == 0 ? 0 : -1;
-    }
-
-    if (names_equal(line, "movq (%rax), %rax")) {
-        return append_rex(assembler, 1, 0, 0, 0) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x8BU) == 0 &&
-               append_byte(assembler, OBJECT_SECTION_TEXT, 0x00U) == 0 ? 0 : -1;
-    }
-
-    rt_copy_string(assembler->writer->error_message,
-                   sizeof(assembler->writer->error_message),
-                   "unsupported assembly pattern in object writer: ");
-    rt_copy_string(assembler->writer->error_message + rt_strlen(assembler->writer->error_message),
-                   sizeof(assembler->writer->error_message) - rt_strlen(assembler->writer->error_message),
-                   line);
+    if (src->kind == X86_REG) return x86_rm(a, width, opcode, src->reg, dst, 0);
+    if (dst->kind == X86_REG) return x86_rm(a, width, opcode + 2, dst->reg, src, 0);
     return -1;
+}
+
+static int x86_sse(ObjectAssembler *a, const char *name, const X86Operand *src, const X86Operand *dst) {
+    if (names_equal(name, "movq")) {
+        if (x86_byte(a, 0x66)) return -1;
+        if (dst->kind == X86_XMM && src->width == 8)
+            return x86_rm(a, 8, 0x0f6e, dst->reg, src, 0);
+        if (src->kind == X86_XMM && dst->width == 8)
+            return x86_rm(a, 8, 0x0f7e, src->reg, dst, 0);
+        return -1;
+    }
+    if (names_equal(name, "cvtsi2sdq") && src->width == 8 && dst->kind == X86_XMM) {
+        if (x86_byte(a, 0xf2)) return -1;
+        return x86_rm(a, 8, 0x0f2a, dst->reg, src, 0);
+    }
+    if (names_equal(name, "cvttsd2siq") && src->kind == X86_XMM && dst->width == 8) {
+        if (x86_byte(a, 0xf2)) return -1;
+        return x86_rm(a, 8, 0x0f2c, dst->reg, src, 0);
+    }
+    if (src->kind != X86_XMM || dst->kind != X86_XMM) return -1;
+    int opcode;
+    if (names_equal(name, "addsd")) opcode = 0x0f58;
+    else if (names_equal(name, "mulsd")) opcode = 0x0f59;
+    else if (names_equal(name, "subsd")) opcode = 0x0f5c;
+    else if (names_equal(name, "divsd")) opcode = 0x0f5e;
+    else if (names_equal(name, "ucomisd")) opcode = 0x0f2e;
+    else return -1;
+    if (x86_byte(a, opcode == 0x0f2e ? 0x66 : 0xf2)) return -1;
+    return x86_rm(a, 0, opcode, dst->reg, src, 0);
+}
+
+static int x86_width(char suffix) {
+    if (suffix == 'b') return 1;
+    if (suffix == 'w') return 2;
+    if (suffix == 'l') return 4;
+    if (suffix == 'q') return 8;
+    return 0;
+}
+
+static int x86_extend(ObjectAssembler *a, const char *name, const X86Operand *src, const X86Operand *dst) {
+    int from = x86_width(name[4]);
+    int to = x86_width(name[5]);
+    int sign = name[3] == 's';
+    if (!from || from >= to || dst->width != to || (!x86_memory(src) && src->width != from)) return -1;
+    if (from == 4) {
+        if (!sign) return -1;
+        return x86_rm(a, to, 0x63, dst->reg, src, 0);
+    }
+    return x86_rm(a, to, (sign ? 0x0fbe : 0x0fb6) + (from == 2), dst->reg, src, 0);
+}
+
+static int x86_unary(ObjectAssembler *a, const char *name, const X86Operand *arg) {
+    int push = names_equal(name, "pushq") || names_equal(name, "push");
+    if (push || names_equal(name, "popq") || names_equal(name, "pop")) {
+        if (push && arg->kind == X86_IMM) {
+            int small = arg->value >= -128 && arg->value <= 127;
+            if (!x86_fits_i32(arg->value) || x86_byte(a, small ? 0x6a : 0x68)) return -1;
+            return x86_immediate(a, small ? 1 : 4, arg->value);
+        }
+        if (arg->width != 8 || x86_prefix(a, 0, 0, arg)) return -1;
+        return x86_byte(a, (push ? 0x50 : 0x58) + (arg->reg & 7));
+    }
+    if (starts_with(name, "set")) {
+        int cc = x86_condition(name + 3);
+        if (cc < 0 || arg->width != 1) return -1;
+        return x86_rm(a, 1, 0x0f90 + cc, 0, arg, 0);
+    }
+    if (arg->width != 8 && !x86_memory(arg)) return -1;
+    int group;
+    if (names_equal(name, "notq")) group = 2;
+    else if (names_equal(name, "negq")) group = 3;
+    else if (names_equal(name, "mulq")) group = 4;
+    else if (names_equal(name, "imulq")) group = 5;
+    else if (names_equal(name, "divq")) group = 6;
+    else if (names_equal(name, "idivq")) group = 7;
+    else return -1;
+    return x86_rm(a, 8, 0xf7, group, arg, 0);
+}
+
+static int x86_ternary(ObjectAssembler *a, const char *name, const X86Operand *args) {
+    const X86Operand *src = &args[1];
+    const X86Operand *dst = &args[2];
+    int64_t imm = args[0].value;
+    if (args[0].kind != X86_IMM || !x86_fits_i32(imm)) return -1;
+    if (names_equal(name, "imulq")) {
+        int small = imm >= -128 && imm <= 127;
+        if (dst->width != 8 || (src->width != 8 && !x86_memory(src)) ||
+            x86_rm(a, 8, small ? 0x6b : 0x69, dst->reg, src, small ? 1 : 4)) return -1;
+        return x86_immediate(a, small ? 1 : 4, imm);
+    }
+    if (names_equal(name, "shldq") || names_equal(name, "shrdq")) {
+        int opcode = names_equal(name, "shldq") ? 0x0fa4 : 0x0fac;
+        if (src->width != 8 || dst->width != 8 || imm < 0 || imm > 255 ||
+            x86_rm(a, 8, opcode, src->reg, dst, 1)) return -1;
+        return x86_byte(a, (int)imm);
+    }
+    return -1;
+}
+
+static int x86_shift(ObjectAssembler *a, int width, int group, const X86Operand *src, const X86Operand *dst) {
+    int wide = width != 1;
+    if (src->width == 1 && src->reg == 1) return x86_rm(a, width, 0xd2 + wide, group, dst, 0);
+    if (src->kind != X86_IMM || src->value < 0 || src->value > 255) return -1;
+    if (src->value == 1) return x86_rm(a, width, 0xd0 + wide, group, dst, 0);
+    if (x86_rm(a, width, 0xc0 + wide, group, dst, 1)) return -1;
+    return x86_byte(a, (int)src->value);
+}
+
+static int x86_binary(ObjectAssembler *a, char *name, int locked, const X86Operand *src, const X86Operand *dst) {
+    static const char alu[][4] = {"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"};
+    size_t length = string_length(name);
+    int width;
+    int i;
+    if (dst->kind == X86_IMM) return -1;
+    if (src->kind == X86_XMM || dst->kind == X86_XMM)
+        return locked ? -1 : x86_sse(a, name, src, dst);
+    if (length == 6 && (starts_with(name, "movs") || starts_with(name, "movz")))
+        return locked ? -1 : x86_extend(a, name, src, dst);
+    if (names_equal(name, "mov") || names_equal(name, "lea") || names_equal(name, "xor") ||
+        names_equal(name, "sub") || names_equal(name, "test")) {
+        width = dst->width ? dst->width : src->width;
+    } else {
+        width = x86_width(name[length - 1]);
+        --length;
+        name[length] = '\0';
+    }
+    if (!width || (dst->width && dst->width != width)) return -1;
+    if (!locked) {
+        if (names_equal(name, "ror")) return x86_shift(a, width, 1, src, dst);
+        if (names_equal(name, "sal") || names_equal(name, "shl")) return x86_shift(a, width, 4, src, dst);
+        if (names_equal(name, "shr")) return x86_shift(a, width, 5, src, dst);
+        if (names_equal(name, "sar")) return x86_shift(a, width, 7, src, dst);
+    }
+    if (src->width && src->width != width) return -1;
+    if (locked || names_equal(name, "xchg")) {
+        int opcode;
+        if (src->kind != X86_REG || !x86_memory(dst)) return -1;
+        if (names_equal(name, "xchg")) opcode = 0x86;
+        else if (names_equal(name, "xadd")) opcode = 0x0fc0;
+        else if (names_equal(name, "cmpxchg")) opcode = 0x0fb0;
+        else return -1;
+        if (locked && width == 2) {
+            if (x86_byte(a, 0x66)) return -1;
+            width = 4;
+        }
+        if (locked && x86_byte(a, 0xf0)) return -1;
+        return x86_rm(a, width, opcode + (width != 1), src->reg, dst, 0);
+    }
+    if (names_equal(name, "movabs")) {
+        if (width != 8 || src->kind != X86_IMM || dst->kind != X86_REG) return -1;
+        return x86_move_imm(a, width, 1, src->value, dst);
+    }
+    if (names_equal(name, "mov")) {
+        if (src->kind == X86_IMM) return x86_move_imm(a, width, 0, src->value, dst);
+        if (src->kind == X86_REG) return x86_rm(a, width, width == 1 ? 0x88 : 0x89, src->reg, dst, 0);
+        if (dst->kind == X86_REG) return x86_rm(a, width, width == 1 ? 0x8a : 0x8b, dst->reg, src, 0);
+        return -1;
+    }
+    if (names_equal(name, "lea") && width != 1 && x86_memory(src) && dst->kind == X86_REG)
+        return x86_rm(a, width, 0x8d, dst->reg, src, 0);
+    if (names_equal(name, "test") && src->kind == X86_REG)
+        return x86_rm(a, width, width == 1 ? 0x84 : 0x85, src->reg, dst, 0);
+    if (names_equal(name, "imul") && width != 1 && dst->kind == X86_REG && src->kind != X86_IMM)
+        return x86_rm(a, width, 0x0faf, dst->reg, src, 0);
+    for (i = 0; i < 8; ++i)
+        if (names_equal(name, alu[i])) return x86_alu(a, width, i, src, dst);
+
+    return -1;
+}
+
+static int assemble_instruction(ObjectAssembler *a, const char *line) {
+    char name[16];
+    X86Operand args[3];
+    size_t length = 0;
+    int count = 0;
+    int locked = starts_with(line, "lock ");
+    if (names_equal(line, "leave")) return x86_byte(a, 0xc9);
+    if (names_equal(line, "ret")) return x86_byte(a, 0xc3);
+    if (names_equal(line, "pause")) return x86_opcode(a, 0xf390);
+    if (names_equal(line, "syscall")) return x86_opcode(a, 0x0f05);
+    if (names_equal(line, "cqto")) return x86_opcode(a, 0x4899);
+    if (names_equal(line, "rep movsb")) return x86_opcode(a, 0xf3a4);
+    if (names_equal(line, "rep stosb")) return x86_opcode(a, 0xf3aa);
+    if (names_equal(line, "mfence")) return x86_opcode(a, 0x0fae) || x86_byte(a, 0xf0) ? -1 : 0;
+    if (locked) line = skip_spaces(line + 5);
+    while (*line && *line != ' ' && *line != '\t') {
+        if (length + 1 >= sizeof(name)) return -1;
+        name[length++] = *line++;
+    }
+    name[length] = '\0';
+    line = skip_spaces(line);
+    if (!length || !*line) return -1;
+    for (;;) {
+        char operand[128];
+        const char *comma = find_top_level_comma(line);
+        size_t size = comma ? (size_t)(comma - line) : string_length(line);
+        while (size && (line[size - 1] == ' ' || line[size - 1] == '\t')) --size;
+        if (!size || size >= sizeof(operand) || count == 3) return -1;
+        memcpy(operand, line, size);
+        operand[size] = '\0';
+        if (name[0] == 'j' || names_equal(name, "call"))
+            return locked || comma ? -1 : x86_branch(a, name, operand);
+        if (x86_operand(operand, &args[count])) return -1;
+        ++count;
+        if (!comma) break;
+        line = skip_spaces(comma + 1);
+    }
+    if (count == 2) return x86_binary(a, name, locked, &args[0], &args[1]);
+    if (locked) return -1;
+    if (count == 1) return x86_unary(a, name, &args[0]);
+    return x86_ternary(a, name, args);
 }
 
 static int append_asciz_directive(ObjectAssembler *assembler, const char *text) {
@@ -1594,201 +794,222 @@ static int append_asciz_directive(ObjectAssembler *assembler, const char *text) 
     return append_byte(assembler, OBJECT_SECTION_DATA, 0U);
 }
 
-static int assemble_from_source(ObjectAssembler *assembler, const CompilerSource *source) {
-    size_t pos = 0;
+/* Encoders append to three physical buffers. Each named ELF section owns
+   a slice, so switching sections never copies code or invalidates fixups. */
+int object_writer_section(ObjectAssembler *a, const char *name, ObjectSection kind) {
+    size_t len = 0;
+    while (name[len] && name[len] != ',') ++len;
+    if (!kind || !len || len >= sizeof(a->fragments[0].name)) return -1;
+    a->current_section = kind;
+    size_t pos = current_section_size(a, kind);
+    if (a->active[kind]) {
+        ObjectFragment *prev = &a->fragments[a->active[kind]];
+        if (rt_strlen(prev->name) == len && !rt_strncmp(prev->name, name, len)) return 0;
+        prev->size = pos - prev->start;
+    }
+    if (a->fragment_count + 1 >= OBJECT_WRITER_MAX_SECTIONS) {
+        set_error(a->writer, "too many ELF sections");
+        return -1;
+    }
+    a->active[kind] = ++a->fragment_count;
+    ObjectFragment *f = &a->fragments[a->fragment_count];
+    rt_memset(f, 0, sizeof(*f));
+    memcpy(f->name, name, len);
+    f->kind = kind;
+    f->start = pos;
+    f->align = 1;
+    return 0;
+}
 
-    assembler->current_section = OBJECT_SECTION_NONE;
-
-    while (pos < source->size) {
-        char raw_line[COMPILER_IR_LINE_CAPACITY];
-        const char *line;
-        size_t length = 0;
-
-        while (pos < source->size && source->data[pos] != '\n' && length + 1 < sizeof(raw_line)) {
-            raw_line[length++] = source->data[pos++];
+static int x86_line(void *context, const char *raw_line) {
+    ObjectAssembler *assembler = context;
+    const char *line = skip_spaces(raw_line);
+    if (!*line || *line == '#') return 0;
+    if (names_equal(line, ".text")) return object_writer_section(assembler, line, OBJECT_SECTION_TEXT);
+    if (names_equal(line, ".data")) return object_writer_section(assembler, line, OBJECT_SECTION_DATA);
+    if (names_equal(line, ".bss")) return object_writer_section(assembler, line, OBJECT_SECTION_BSS);
+    if (starts_with(line, ".p2align ") || starts_with(line, ".balign ")) {
+        int power = line[1] == 'p';
+        unsigned long long value;
+        if (!assembler->current_section || rt_parse_uint(line + (power ? 9 : 8), &value) ||
+            value > (power ? 12U : 4096U))
+            return -1;
+        size_t alignment = power ? 1U << value : (size_t)value;
+        if (!alignment || (alignment & (alignment - 1))) return -1;
+        ObjectFragment *f = &assembler->fragments[assembler->active[assembler->current_section]];
+        if (alignment > f->align) f->align = alignment;
+        size_t padding = (f->start - current_section_size(assembler, f->kind)) & (alignment - 1);
+        if (f->kind != OBJECT_SECTION_TEXT) return append_zero_fill(assembler, f->kind, padding);
+        while (padding--)
+            if (append_byte(assembler, f->kind, 0x90)) return -1;
+        return 0;
+    }
+    if (starts_with(line, ".section ")) {
+        ObjectSection section;
+        if (parse_elf_section_directive(line, &section) <= 0) {
+            set_error(assembler->writer, "unsupported ELF section directive");
+            return -1;
         }
-        raw_line[length] = '\0';
-        if (pos < source->size && source->data[pos] == '\n') {
-            pos += 1U;
+        return object_writer_section(assembler, skip_spaces(line + 9), section);
+    }
+    if (starts_with(line, ".globl ") || starts_with(line, ".global ")) {
+        int symbol_index = object_writer_get_symbol(assembler, line + (starts_with(line, ".globl ") ? 7 : 8));
+        if (symbol_index < 0) {
+            return -1;
         }
-
-        line = skip_spaces(raw_line);
-        if (line[0] == '\0') {
-            continue;
+        assembler->symbols[symbol_index].global = 1;
+        return 0;
+    }
+    if (starts_with(line, ".extern ")) {
+        int symbol_index = object_writer_get_symbol(assembler, line + 8);
+        if (symbol_index < 0) {
+            return -1;
         }
-
-        if (names_equal(line, ".text")) {
-            assembler->current_section = OBJECT_SECTION_TEXT;
-            continue;
-        }
-        if (names_equal(line, ".data")) {
-            assembler->current_section = OBJECT_SECTION_DATA;
-            continue;
-        }
-        if (names_equal(line, ".bss")) {
-            assembler->current_section = OBJECT_SECTION_BSS;
-            continue;
-        }
-        if (starts_with(line, ".p2align ")) {
-            continue;
-        }
-        if (starts_with(line, ".section ")) {
-            ObjectSection section = OBJECT_SECTION_NONE;
-            int section_status = parse_elf_section_directive(line, &section);
-
-            if (section_status <= 0) {
-                set_error(assembler->writer, "unsupported ELF section directive");
-                return -1;
-            }
-            assembler->current_section = section;
-            continue;
-        }
-        if (starts_with(line, ".globl ") || starts_with(line, ".global ")) {
-            int symbol_index = object_writer_get_symbol(assembler, line + (starts_with(line, ".globl ") ? 7 : 8));
-            if (symbol_index < 0) {
-                return -1;
-            }
-            assembler->symbols[symbol_index].global = 1;
-            continue;
-        }
-        if (starts_with(line, ".extern ")) {
-            int symbol_index = object_writer_get_symbol(assembler, line + 8);
-            if (symbol_index < 0) {
-                return -1;
-            }
-            assembler->symbols[symbol_index].global = 1;
-            continue;
-        }
-        if (line[0] == '.') {
-            size_t line_len = string_length(line);
-            if (line_len > 0 && line[line_len - 1] == ':') {
-                char name[COMPILER_IR_NAME_CAPACITY];
-                size_t i;
-                size_t offset = current_section_size(assembler, assembler->current_section);
-
-                for (i = 0; i + 1 < line_len && i + 1 < sizeof(name); ++i) {
-                    name[i] = line[i];
-                }
-                name[i] = '\0';
-                if (object_writer_add_label(assembler, name, assembler->current_section, offset) != 0) {
-                    return -1;
-                }
-                if (assembler->current_section != OBJECT_SECTION_TEXT &&
-                    assembler->current_section != OBJECT_SECTION_NONE) {
-                    int symbol_index = object_writer_get_symbol(assembler, name);
-                    if (symbol_index < 0) {
-                        return -1;
-                    }
-                    assembler->symbols[symbol_index].section = assembler->current_section;
-                    assembler->symbols[symbol_index].offset = current_section_size(assembler, assembler->current_section);
-                    assembler->symbols[symbol_index].defined = 1;
-                    assembler->symbols[symbol_index].is_function = 0;
-                }
-                continue;
-            }
-        }
-        if (line[string_length(line) - 1] == ':') {
-            char name[COMPILER_IR_NAME_CAPACITY];
-            int symbol_index;
+        assembler->symbols[symbol_index].global = 1;
+        return 0;
+    }
+    if (line[0] == '.') {
+        size_t line_len = string_length(line);
+        if (line_len > 0 && line[line_len - 1] == ':') {
+            char name[128];
             size_t i;
-            size_t line_len = string_length(line);
+            size_t offset = current_section_size(assembler, assembler->current_section);
+            if (line_len > sizeof(name) ||
+                (assembler->current_section != OBJECT_SECTION_TEXT && line_len > COMPILER_IR_NAME_CAPACITY)) {
+                set_error(assembler->writer, "assembly label exceeds object writer capacity");
+                return -1;
+            }
 
             for (i = 0; i + 1 < line_len && i + 1 < sizeof(name); ++i) {
                 name[i] = line[i];
             }
             name[i] = '\0';
-
-            symbol_index = object_writer_get_symbol(assembler, name);
-            if (symbol_index < 0) {
+            if (object_writer_add_label(assembler, name, assembler->current_section, offset) != 0) {
                 return -1;
             }
-            assembler->symbols[symbol_index].section = assembler->current_section;
-            assembler->symbols[symbol_index].offset = current_section_size(assembler, assembler->current_section);
-            assembler->symbols[symbol_index].defined = 1;
-            assembler->symbols[symbol_index].is_function = assembler->current_section == OBJECT_SECTION_TEXT;
-            continue;
-        }
-        if (starts_with(line, ".zero ")) {
-            unsigned long long count = 0ULL;
-            if ((assembler->current_section != OBJECT_SECTION_DATA && assembler->current_section != OBJECT_SECTION_BSS) ||
-                rt_parse_uint(skip_spaces(line + 6), &count) != 0 ||
-                append_zero_fill(assembler, assembler->current_section, (size_t)count) != 0) {
-                set_error(assembler->writer, "unsupported .zero initializer");
-                return -1;
-            }
-            continue;
-        }
-        if (starts_with(line, ".quad ")) {
-            long long value = 0;
-            char name[COMPILER_IR_NAME_CAPACITY];
-
-            if (assembler->current_section != OBJECT_SECTION_DATA) {
-                set_error(assembler->writer, "unsupported .quad initializer");
-                return -1;
-            }
-            if (parse_signed_value(line + 6, &value) == 0) {
-                if (append_u64(assembler, OBJECT_SECTION_DATA, (uint64_t)value) != 0) {
-                    set_error(assembler->writer, "unsupported .quad initializer");
-                    return -1;
-                }
-            } else if (parse_symbol_operand(line + 6, name, sizeof(name)) == 0) {
-                int64_t addend;
-                if (object_writer_split_addend(name, &addend)) {
-                    set_error(assembler->writer, "invalid .quad symbol addend");
-                    return -1;
-                }
+            if (assembler->current_section != OBJECT_SECTION_TEXT &&
+                assembler->current_section != OBJECT_SECTION_NONE) {
                 int symbol_index = object_writer_get_symbol(assembler, name);
-                size_t offset = assembler->data_size;
-
-                if (symbol_index < 0 || append_u64(assembler, OBJECT_SECTION_DATA, 0U) != 0) {
+                if (symbol_index < 0) {
                     return -1;
                 }
-                if (!assembler->symbols[symbol_index].defined) {
-                    assembler->symbols[symbol_index].global = 1;
-                }
-                if (object_writer_add_relocation(assembler, OBJECT_SECTION_DATA, name, offset, R_X86_64_64, addend) != 0) {
-                    return -1;
-                }
-            } else {
-                set_error(assembler->writer, "unsupported .quad initializer");
-                return -1;
+                assembler->symbols[symbol_index].section = assembler->current_section;
+                assembler->symbols[symbol_index].fragment = assembler->active[assembler->current_section];
+                assembler->symbols[symbol_index].offset = current_section_size(assembler, assembler->current_section);
+                assembler->symbols[symbol_index].defined = 1;
+                assembler->symbols[symbol_index].is_function = 0;
             }
-            continue;
-        }
-        if (starts_with(line, ".long ")) {
-            long long value = 0;
-            if (assembler->current_section != OBJECT_SECTION_DATA || parse_signed_value(line + 6, &value) != 0 ||
-                append_u32(assembler, OBJECT_SECTION_DATA, (uint32_t)(int32_t)value) != 0) {
-                set_error(assembler->writer, "unsupported .long initializer");
-                return -1;
-            }
-            continue;
-        }
-        if (starts_with(line, ".byte ")) {
-            long long value = 0;
-            if (assembler->current_section != OBJECT_SECTION_DATA || parse_signed_value(line + 6, &value) != 0 ||
-                append_byte(assembler, OBJECT_SECTION_DATA, (unsigned char)value) != 0) {
-                set_error(assembler->writer, "unsupported .byte initializer");
-                return -1;
-            }
-            continue;
-        }
-        if (starts_with(line, ".asciz ")) {
-            if (append_asciz_directive(assembler, line + 7) != 0) {
-                set_error(assembler->writer, "unsupported .asciz initializer");
-                return -1;
-            }
-            continue;
-        }
-
-        if (assembler->current_section != OBJECT_SECTION_TEXT || assemble_instruction(assembler, line) != 0) {
-            if (assembler->writer->error_message[0] == '\0') {
-                set_error(assembler->writer, "unsupported assembly in object writer");
-            }
-            return -1;
+            return 0;
         }
     }
+    if (line[string_length(line) - 1] == ':') {
+        char name[COMPILER_IR_NAME_CAPACITY];
+        int symbol_index;
+        size_t i;
+        size_t line_len = string_length(line);
 
+        for (i = 0; i + 1 < line_len && i + 1 < sizeof(name); ++i) {
+            name[i] = line[i];
+        }
+        name[i] = '\0';
+
+        symbol_index = object_writer_get_symbol(assembler, name);
+        if (symbol_index < 0) {
+            return -1;
+        }
+        assembler->symbols[symbol_index].section = assembler->current_section;
+        assembler->symbols[symbol_index].fragment = assembler->active[assembler->current_section];
+        assembler->symbols[symbol_index].offset = current_section_size(assembler, assembler->current_section);
+        assembler->symbols[symbol_index].defined = 1;
+        assembler->symbols[symbol_index].is_function = assembler->current_section == OBJECT_SECTION_TEXT;
+        return 0;
+    }
+    if (starts_with(line, ".zero ")) {
+        unsigned long long count = 0ULL;
+        if ((assembler->current_section != OBJECT_SECTION_DATA && assembler->current_section != OBJECT_SECTION_BSS) ||
+            rt_parse_uint(skip_spaces(line + 6), &count) != 0 ||
+            append_zero_fill(assembler, assembler->current_section, (size_t)count) != 0) {
+            set_error(assembler->writer, "unsupported .zero initializer");
+            return -1;
+        }
+        return 0;
+    }
+    if (starts_with(line, ".quad ")) {
+        long long value = 0;
+        char name[COMPILER_IR_NAME_CAPACITY];
+
+        if (assembler->current_section != OBJECT_SECTION_DATA) {
+            set_error(assembler->writer, "unsupported .quad initializer");
+            return -1;
+        }
+        if (parse_signed_value(line + 6, &value) == 0) {
+            if (append_u64(assembler, OBJECT_SECTION_DATA, (uint64_t)value) != 0) {
+                set_error(assembler->writer, "unsupported .quad initializer");
+                return -1;
+            }
+        } else if (parse_symbol_operand(line + 6, name, sizeof(name)) == 0) {
+            int64_t addend;
+            if (object_writer_split_addend(name, &addend)) {
+                set_error(assembler->writer, "invalid .quad symbol addend");
+                return -1;
+            }
+            int symbol_index = object_writer_get_symbol(assembler, name);
+            size_t offset = assembler->data_size;
+
+            if (symbol_index < 0 || append_u64(assembler, OBJECT_SECTION_DATA, 0U) != 0) {
+                return -1;
+            }
+            if (object_writer_add_relocation(assembler, OBJECT_SECTION_DATA, name, offset, R_X86_64_64, addend) != 0) {
+                return -1;
+            }
+        } else {
+            set_error(assembler->writer, "unsupported .quad initializer");
+            return -1;
+        }
+        return 0;
+    }
+    if (starts_with(line, ".long ")) {
+        long long value = 0;
+        if (assembler->current_section != OBJECT_SECTION_DATA || parse_signed_value(line + 6, &value) != 0 ||
+            append_u32(assembler, OBJECT_SECTION_DATA, (uint32_t)(int32_t)value) != 0) {
+            set_error(assembler->writer, "unsupported .long initializer");
+            return -1;
+        }
+        return 0;
+    }
+    if (starts_with(line, ".short ")) {
+        long long value;
+        if (assembler->current_section != OBJECT_SECTION_DATA || parse_signed_value(line + 7, &value)) return -1;
+        return append_byte(assembler, OBJECT_SECTION_DATA, (unsigned char)value) ||
+                       append_byte(assembler, OBJECT_SECTION_DATA, (unsigned char)((uint64_t)value >> 8))
+                   ? -1
+                   : 0;
+    }
+    if (starts_with(line, ".byte ")) {
+        long long value = 0;
+        if (assembler->current_section != OBJECT_SECTION_DATA || parse_signed_value(line + 6, &value) != 0 ||
+            append_byte(assembler, OBJECT_SECTION_DATA, (unsigned char)value) != 0) {
+            set_error(assembler->writer, "unsupported .byte initializer");
+            return -1;
+        }
+        return 0;
+    }
+    if (starts_with(line, ".asciz ")) {
+        if (append_asciz_directive(assembler, line + 7) != 0) {
+            set_error(assembler->writer, "unsupported .asciz initializer");
+            return -1;
+        }
+        return 0;
+    }
+
+    if (assembler->current_section != OBJECT_SECTION_TEXT || assemble_instruction(assembler, line) != 0) {
+        if (assembler->writer->error_message[0] == '\0') {
+            set_error(assembler->writer, "cannot encode x86-64: ");
+        }
+        size_t n = rt_strlen(assembler->writer->error_message);
+        rt_copy_string(assembler->writer->error_message + n, COMPILER_ERROR_CAPACITY - n, line);
+        return -1;
+    }
     return 0;
 }
 
@@ -1800,7 +1021,7 @@ static int resolve_fixups(ObjectAssembler *assembler) {
         int label_index = object_writer_find_label(assembler, fixup->name);
         int symbol_index = object_writer_find_symbol(assembler, fixup->name);
 
-        if (label_index >= 0 && assembler->labels[label_index].section == OBJECT_SECTION_TEXT) {
+        if (label_index >= 0 && assembler->labels[label_index].fragment == fixup->fragment) {
             int64_t delta = (int64_t)assembler->labels[label_index].offset + fixup->addend - (int64_t)fixup->offset;
             patch_i32_le(assembler->text + fixup->offset, (int32_t)delta);
             continue;
@@ -1808,7 +1029,7 @@ static int resolve_fixups(ObjectAssembler *assembler) {
 
         if (symbol_index >= 0 &&
             assembler->symbols[symbol_index].defined &&
-            assembler->symbols[symbol_index].section == OBJECT_SECTION_TEXT) {
+            assembler->symbols[symbol_index].fragment == fixup->fragment) {
             int64_t delta = (int64_t)assembler->symbols[symbol_index].offset + fixup->addend - (int64_t)fixup->offset;
             patch_i32_le(assembler->text + fixup->offset, (int32_t)delta);
             continue;
@@ -1828,6 +1049,7 @@ static int resolve_fixups(ObjectAssembler *assembler) {
         if (object_writer_add_relocation(assembler, OBJECT_SECTION_TEXT, fixup->name, fixup->offset, fixup->type, fixup->addend) != 0) {
             return -1;
         }
+        assembler->relocs[assembler->reloc_count - 1].fragment = fixup->fragment;
     }
 
     return 0;
@@ -1859,63 +1081,29 @@ static size_t align_up(size_t value, size_t alignment) {
 int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int machine) {
     static unsigned char file[OBJECT_WRITER_MAX_OUTPUT];
     static unsigned char strtab[OBJECT_WRITER_MAX_SYMBOLS * COMPILER_IR_NAME_CAPACITY + 1];
-    unsigned char shstrtab[256];
-    static unsigned char symtab[(OBJECT_WRITER_MAX_SYMBOLS + 4) * ELF64_SYMBOL_SIZE];
-    static unsigned char rela_text[OBJECT_WRITER_MAX_RELOCS * 24];
-    static unsigned char rela_data[OBJECT_WRITER_MAX_RELOCS * 24];
-    size_t file_size = 0;
+    static unsigned char shstrtab[OBJECT_WRITER_MAX_SECTIONS * (2 * COMPILER_IR_NAME_CAPACITY + 32) + 64];
+    static unsigned char symtab[(OBJECT_WRITER_MAX_SYMBOLS + 1) * ELF64_SYMBOL_SIZE];
+    size_t file_size = 64;
     size_t strtab_size = 1;
     size_t shstrtab_size = 1;
-    size_t symtab_size = 0;
-    size_t rela_text_size = 0;
-    size_t rela_data_size = 0;
-    size_t text_offset;
-    size_t data_offset;
-    size_t bss_offset;
-    size_t rela_text_offset;
-    size_t rela_data_offset;
+    size_t symtab_size = ELF64_SYMBOL_SIZE;
     size_t symtab_offset;
     size_t strtab_offset;
     size_t shstrtab_offset;
     size_t shoff;
-    uint32_t sh_name_text;
-    uint32_t sh_name_data;
-    uint32_t sh_name_bss;
-    uint32_t sh_name_rela_text;
-    uint32_t sh_name_rela_data;
     uint32_t sh_name_symtab;
     uint32_t sh_name_strtab;
     uint32_t sh_name_shstrtab;
     size_t i;
-    unsigned int sym_index = 4U;
-    unsigned int local_symbol_count = 4U;
+    unsigned int sym_index = 1U;
+    unsigned int local_symbol_count = 1U;
     unsigned int pass;
-    const size_t section_count = 9U;
+    unsigned int sym_section = assembler->fragment_count + 1;
 
     file[0] = 0U;
     strtab[0] = 0U;
     shstrtab[0] = 0U;
 
-    if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".text", &sh_name_text) != 0) {
-        set_error(assembler->writer, "failed to build ELF string tables");
-        return -1;
-    }
-    if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".data", &sh_name_data) != 0) {
-        set_error(assembler->writer, "failed to build ELF string tables");
-        return -1;
-    }
-    if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".bss", &sh_name_bss) != 0) {
-        set_error(assembler->writer, "failed to build ELF string tables");
-        return -1;
-    }
-    if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".rela.text", &sh_name_rela_text) != 0) {
-        set_error(assembler->writer, "failed to build ELF string tables");
-        return -1;
-    }
-    if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".rela.data", &sh_name_rela_data) != 0) {
-        set_error(assembler->writer, "failed to build ELF string tables");
-        return -1;
-    }
     if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), ".symtab", &sh_name_symtab) != 0) {
         set_error(assembler->writer, "failed to build ELF string tables");
         return -1;
@@ -1940,24 +1128,50 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
         }
     }
 
-    /* null symbol */
-    rt_memset(symtab + symtab_size, 0, ELF64_SYMBOL_SIZE);
-    symtab_size += ELF64_SYMBOL_SIZE;
-    /* .text section symbol */
-    rt_memset(symtab + symtab_size, 0, ELF64_SYMBOL_SIZE);
-    symtab[symtab_size + 4] = (unsigned char)((STB_LOCAL << 4) | STT_SECTION);
-    write_u16_le(symtab + symtab_size + 6, 1U);
-    symtab_size += ELF64_SYMBOL_SIZE;
-    /* .data section symbol */
-    rt_memset(symtab + symtab_size, 0, ELF64_SYMBOL_SIZE);
-    symtab[symtab_size + 4] = (unsigned char)((STB_LOCAL << 4) | STT_SECTION);
-    write_u16_le(symtab + symtab_size + 6, 2U);
-    symtab_size += ELF64_SYMBOL_SIZE;
-    /* .bss section symbol */
-    rt_memset(symtab + symtab_size, 0, ELF64_SYMBOL_SIZE);
-    symtab[symtab_size + 4] = (unsigned char)((STB_LOCAL << 4) | STT_SECTION);
-    write_u16_le(symtab + symtab_size + 6, 3U);
-    symtab_size += ELF64_SYMBOL_SIZE;
+    for (unsigned int kind = 1; kind <= 3; ++kind) {
+        if (!assembler->active[kind]) continue;
+        ObjectFragment *f = &assembler->fragments[assembler->active[kind]];
+        f->size = current_section_size(assembler, f->kind) - f->start;
+    }
+    for (i = 0; i < assembler->reloc_count; ++i) {
+        unsigned int index = assembler->relocs[i].fragment;
+        if (!index || index > assembler->fragment_count) goto invalid;
+        if (!assembler->fragments[index].reloc_count++) ++sym_section;
+    }
+    /* Reserve section headers up front. Relocations can then be scattered
+       directly into their destination tables in a single linear pass. */
+    unsigned int section_count = sym_section + 3;
+    shoff = file_size;
+    file_size += section_count * ELF64_SECTION_HEADER_SIZE;
+    rt_memset(file, 0, file_size);
+    unsigned int next_rela = assembler->fragment_count + 1;
+    for (i = 1; i <= assembler->fragment_count; ++i) {
+        ObjectFragment *f = &assembler->fragments[i];
+        int bss = f->kind == OBJECT_SECTION_BSS;
+        uint32_t name;
+        uint64_t flags = SHF_ALLOC;
+        if (f->kind == OBJECT_SECTION_TEXT) flags |= SHF_EXECINSTR;
+        else if (!starts_with(f->name, ".rodata")) flags |= SHF_WRITE;
+        if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), f->name, &name)) goto invalid;
+        size_t start = align_up(file_size, f->align);
+        if (start > sizeof(file)) goto invalid;
+        while (file_size < start) file[file_size++] = 0;
+        write_section_header(file + shoff + i * ELF64_SECTION_HEADER_SIZE, name,
+                             bss ? SHT_NOBITS : SHT_PROGBITS, flags, start, f->size, 0, 0, f->align, 0);
+        const unsigned char *bytes = f->kind == OBJECT_SECTION_TEXT ? assembler->text : assembler->data;
+        if (!bss && append_bytes(file, &file_size, sizeof(file), bytes + f->start, f->size)) goto invalid;
+        if (f->reloc_count) {
+            char rela[COMPILER_IR_NAME_CAPACITY + 18] = ".rela";
+            rt_copy_string(rela + 5, sizeof(rela) - 5, f->name);
+            if (add_string(shstrtab, &shstrtab_size, sizeof(shstrtab), rela, &name)) goto invalid;
+            f->reloc_offset = align_up(file_size, 8);
+            if (f->reloc_offset > sizeof(file) || f->reloc_count * 24 > sizeof(file) - f->reloc_offset) goto invalid;
+            while (file_size < f->reloc_offset) file[file_size++] = 0;
+            write_section_header(file + shoff + next_rela++ * ELF64_SECTION_HEADER_SIZE, name,
+                                 SHT_RELA, 0, file_size, f->reloc_count * 24, sym_section, (uint32_t)i, 8, 24);
+            file_size += f->reloc_count * 24;
+        }
+    }
 
     for (pass = 0; pass < 2U; ++pass) {
         int want_global = pass != 0U;
@@ -1966,6 +1180,7 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
         for (i = 0; i < assembler->symbol_count; ++i) {
             ObjectSymbol *symbol = &assembler->symbols[i];
 
+            if (!symbol->defined) symbol->global = 1;
             if (symbol->global != want_global) {
                 continue;
             }
@@ -1976,72 +1191,36 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
                 local_symbol_count += 1U;
             }
             write_symbol_entry(symtab + symtab_size, symbol, binding);
+            if (symbol->defined) {
+                if (!symbol->fragment || symbol->fragment > assembler->fragment_count) goto invalid;
+                ObjectFragment *f = &assembler->fragments[symbol->fragment];
+                if (symbol->offset < f->start || symbol->offset - f->start > f->size) goto invalid;
+                write_u16_le(symtab + symtab_size + 6, (uint16_t)symbol->fragment);
+                write_u64_le(symtab + symtab_size + 8, symbol->offset - f->start);
+            }
             symtab_size += ELF64_SYMBOL_SIZE;
         }
     }
 
     for (i = 0; i < assembler->reloc_count; ++i) {
         int symbol_index = object_writer_find_symbol(assembler, assembler->relocs[i].name);
-        unsigned char *rela;
-        size_t *rela_size;
-
         if (symbol_index < 0) {
             set_error(assembler->writer, "relocation refers to unknown symbol");
             return -1;
         }
 
-        if (assembler->relocs[i].section == OBJECT_SECTION_TEXT) {
-            rela = rela_text;
-            rela_size = &rela_text_size;
-        } else if (assembler->relocs[i].section == OBJECT_SECTION_DATA) {
-            rela = rela_data;
-            rela_size = &rela_data_size;
-        } else {
-            set_error(assembler->writer, "relocation refers to unsupported section");
-            return -1;
-        }
-
-        write_u64_le(rela + *rela_size + 0, (uint64_t)assembler->relocs[i].offset);
-        write_u64_le(
-            rela + *rela_size + 8,
-            (((uint64_t)assembler->symbols[symbol_index].sym_index) << 32U) | (uint64_t)assembler->relocs[i].type
-        );
-        write_i64_le(rela + *rela_size + 16, assembler->relocs[i].addend);
-        *rela_size += 24U;
-    }
-
-    file_size = 64U;
-    text_offset = align_up(file_size, 16U);
-    while (file_size < text_offset) file[file_size++] = 0U;
-    if (append_bytes(file, &file_size, sizeof(file), assembler->text, assembler->text_size) != 0) {
-        set_error(assembler->writer, "ELF text section exceeded object writer capacity");
-        return -1;
-    }
-
-    data_offset = align_up(file_size, machine == EM_AARCH64 ? 16U : 8U);
-    while (file_size < data_offset) file[file_size++] = 0U;
-    if (append_bytes(file, &file_size, sizeof(file), assembler->data, assembler->data_size) != 0) {
-        set_error(assembler->writer, "ELF data section exceeded object writer capacity");
-        return -1;
-    }
-
-    bss_offset = align_up(file_size, machine == EM_AARCH64 ? 16U : 8U);
-
-    rela_text_offset = align_up(file_size, 8U);
-    while (file_size < rela_text_offset) file[file_size++] = 0U;
-    if (append_bytes(file, &file_size, sizeof(file), rela_text, rela_text_size) != 0) {
-        set_error(assembler->writer, "ELF text relocation section exceeded object writer capacity");
-        return -1;
-    }
-
-    rela_data_offset = align_up(file_size, 8U);
-    while (file_size < rela_data_offset) file[file_size++] = 0U;
-    if (append_bytes(file, &file_size, sizeof(file), rela_data, rela_data_size) != 0) {
-        set_error(assembler->writer, "ELF data relocation section exceeded object writer capacity");
-        return -1;
+        ObjectRelocation *r = &assembler->relocs[i];
+        ObjectFragment *f = &assembler->fragments[r->fragment];
+        if (r->offset < f->start || r->offset - f->start >= f->size) goto invalid;
+        unsigned char *rela = file + f->reloc_offset;
+        write_u64_le(rela, r->offset - f->start);
+        write_u64_le(rela + 8, ((uint64_t)assembler->symbols[symbol_index].sym_index << 32U) | r->type);
+        write_i64_le(rela + 16, r->addend);
+        f->reloc_offset += 24;
     }
 
     symtab_offset = align_up(file_size, 8U);
+    if (symtab_offset > sizeof(file)) goto invalid;
     while (file_size < symtab_offset) file[file_size++] = 0U;
     if (append_bytes(file, &file_size, sizeof(file), symtab, symtab_size) != 0) {
         set_error(assembler->writer, "ELF symbol table exceeded object writer capacity");
@@ -2059,9 +1238,6 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
         set_error(assembler->writer, "ELF section-string table exceeded object writer capacity");
         return -1;
     }
-
-    shoff = align_up(file_size, 8U);
-    while (file_size < shoff) file[file_size++] = 0U;
 
     /* ELF header */
     rt_memset(file, 0, 64U);
@@ -2085,92 +1261,17 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
     write_u16_le(file + 56, 0U);
     write_u16_le(file + 58, 64U);
     write_u16_le(file + 60, (uint16_t)section_count);
-    write_u16_le(file + 62, 8U);
-
-    /* section headers */
-    for (i = 0; i < section_count; ++i) {
-        rt_memset(file + shoff + (i * ELF64_SECTION_HEADER_SIZE), 0, ELF64_SECTION_HEADER_SIZE);
-    }
-
-    /* .text */
-    write_section_header(
-        file + shoff + ELF64_SECTION_HEADER_SIZE,
-        sh_name_text,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        (uint64_t)text_offset,
-        (uint64_t)assembler->text_size,
-        0U,
-        0U,
-        16U,
-        0U
-    );
-
-    /* .data */
-    write_section_header(
-        file + shoff + (2U * ELF64_SECTION_HEADER_SIZE),
-        sh_name_data,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_WRITE,
-        (uint64_t)data_offset,
-        (uint64_t)assembler->data_size,
-        0U,
-        0U,
-        machine == EM_AARCH64 ? 16U : 8U,
-        0U
-    );
-
-    /* .bss */
-    write_section_header(
-        file + shoff + (3U * ELF64_SECTION_HEADER_SIZE),
-        sh_name_bss,
-        SHT_NOBITS,
-        SHF_ALLOC | SHF_WRITE,
-        (uint64_t)bss_offset,
-        (uint64_t)assembler->bss_size,
-        0U,
-        0U,
-        machine == EM_AARCH64 ? 16U : 8U,
-        0U
-    );
-
-    /* .rela.text */
-    write_section_header(
-        file + shoff + (4U * ELF64_SECTION_HEADER_SIZE),
-        sh_name_rela_text,
-        SHT_RELA,
-        0U,
-        (uint64_t)rela_text_offset,
-        (uint64_t)rela_text_size,
-        6U,
-        1U,
-        8U,
-        24U
-    );
-
-    /* .rela.data */
-    write_section_header(
-        file + shoff + (5U * ELF64_SECTION_HEADER_SIZE),
-        sh_name_rela_data,
-        SHT_RELA,
-        0U,
-        (uint64_t)rela_data_offset,
-        (uint64_t)rela_data_size,
-        6U,
-        2U,
-        8U,
-        24U
-    );
+    write_u16_le(file + 62, (uint16_t)(sym_section + 2));
 
     /* .symtab */
     write_section_header(
-        file + shoff + (6U * ELF64_SECTION_HEADER_SIZE),
+        file + shoff + (sym_section * ELF64_SECTION_HEADER_SIZE),
         sh_name_symtab,
         SHT_SYMTAB,
         0U,
         (uint64_t)symtab_offset,
         (uint64_t)symtab_size,
-        7U,
+        sym_section + 1,
         local_symbol_count,
         8U,
         24U
@@ -2178,7 +1279,7 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
 
     /* .strtab */
     write_section_header(
-        file + shoff + (7U * ELF64_SECTION_HEADER_SIZE),
+        file + shoff + ((sym_section + 1) * ELF64_SECTION_HEADER_SIZE),
         sh_name_strtab,
         SHT_STRTAB,
         0U,
@@ -2192,7 +1293,7 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
 
     /* .shstrtab */
     write_section_header(
-        file + shoff + (8U * ELF64_SECTION_HEADER_SIZE),
+        file + shoff + ((sym_section + 2) * ELF64_SECTION_HEADER_SIZE),
         sh_name_shstrtab,
         SHT_STRTAB,
         0U,
@@ -2204,8 +1305,10 @@ int object_writer_build_elf(ObjectAssembler *assembler, int fd, unsigned int mac
         0U
     );
 
-    file_size = shoff + (section_count * ELF64_SECTION_HEADER_SIZE);
     return rt_write_all(fd, file, file_size);
+invalid:
+    set_error(assembler->writer, "invalid ELF fragment or object exceeds writer capacity");
+    return -1;
 }
 
 void compiler_object_writer_init(CompilerObjectWriter *writer) {
@@ -2214,11 +1317,13 @@ void compiler_object_writer_init(CompilerObjectWriter *writer) {
 
 ObjectAssembler *object_writer_begin(CompilerObjectWriter *writer) {
     static ObjectAssembler a;
-    compiler_object_writer_init(writer);
+    writer->error_message[0] = '\0';
     a.writer = writer;
     a.text_size = a.data_size = a.bss_size = 0;
     a.symbol_count = a.label_count = a.fixup_count = a.reloc_count = 0;
     a.current_section = OBJECT_SECTION_NONE;
+    a.fragment_count = 0;
+    rt_memset(a.active, 0, sizeof(a.active));
     rt_memset(a.symbol_index, 0, sizeof(a.symbol_index));
     rt_memset(a.label_index, 0, sizeof(a.label_index));
     return &a;
@@ -2330,60 +1435,55 @@ static int write_external_elf_object(CompilerObjectWriter *writer, const char *a
 }
 
 int compiler_object_write_elf64_x86_64(CompilerObjectWriter *writer, const CompilerIr *ir, int fd, int function_sections, int data_sections) {
-    static CompilerSource source;
     ObjectAssembler *assembler = object_writer_begin(writer);
     char temp_path[COMPILER_PATH_CAPACITY];
     char internal_error[COMPILER_ERROR_CAPACITY];
-
-    if (emit_backend_assembly_to_temp(writer, COMPILER_TARGET_LINUX_X86_64, ir, temp_path, sizeof(temp_path), function_sections, data_sections) != 0) {
+    CompilerBackend backend;
+    compiler_backend_init(&backend, COMPILER_TARGET_LINUX_X86_64, function_sections, data_sections);
+    backend.object_line = x86_line;
+    backend.object_context = assembler;
+    if (!compiler_backend_emit_assembly(&backend, ir, -1)) {
+        int status = object_writer_build_elf(assembler, fd, EM_X86_64);
+        if (status && !writer->error_message[0]) set_error(writer, "failed to write x86-64 object");
+        return status;
+    }
+    if (!writer->error_message[0]) {
+        set_error(writer, compiler_backend_error_message(&backend));
         return -1;
     }
-
-    if (function_sections || data_sections) {
-        int external_status = write_external_elf_object(writer, temp_path, fd);
-        (void)platform_remove_file(temp_path);
-        return external_status;
-    }
-
-    if (compiler_load_source(temp_path, &source) != 0) {
-        int fallback_status = write_external_elf_object(writer, temp_path, fd);
-        (void)platform_remove_file(temp_path);
-        return fallback_status;
-    }
-
-    if (assemble_from_source(assembler, &source) != 0) {
-        rt_copy_string(internal_error, sizeof(internal_error), writer->error_message);
-        int fallback_status = write_external_elf_object(writer, temp_path, fd);
-        (void)platform_remove_file(temp_path);
-        if (fallback_status != 0 && internal_error[0] != '\0') {
-            set_error(writer, internal_error);
-        }
-        return fallback_status;
-    }
-
-    if (object_writer_build_elf(assembler, fd, EM_X86_64) != 0) {
-        rt_copy_string(internal_error, sizeof(internal_error), writer->error_message);
-        int fallback_status = write_external_elf_object(writer, temp_path, fd);
-        (void)platform_remove_file(temp_path);
-        if (fallback_status != 0 && internal_error[0] != '\0') {
-            set_error(writer, internal_error);
-        }
-        return fallback_status;
-    }
-
+    if (writer->strict_integrated) return -1;
+    rt_copy_string(internal_error, sizeof(internal_error), writer->error_message);
+    if (emit_backend_assembly_to_temp(writer, COMPILER_TARGET_LINUX_X86_64, ir, temp_path,
+                                      sizeof(temp_path), function_sections, data_sections)) return -1;
+    if (writer->external_assemblies) ++*writer->external_assemblies;
+    int status = write_external_elf_object(writer, temp_path, fd);
     (void)platform_remove_file(temp_path);
+    if (status) set_error(writer, internal_error);
+    return status;
+}
+
+int object_writer_lines(const CompilerSource *source, int (*emit)(void *, const char *), void *context) {
+    char line[COMPILER_IR_LINE_CAPACITY];
+    for (size_t pos = 0; pos < source->size;) {
+        size_t n = 0;
+        while (pos < source->size && source->data[pos] != '\n') {
+            if (n + 1 >= sizeof(line)) return -1;
+            line[n++] = source->data[pos++];
+        }
+        ++pos;
+        while (n && rt_is_space(line[n-1])) --n;
+        line[n] = '\0';
+        if (n && emit(context, line)) return -1;
+    }
     return 0;
 }
 
-int compiler_object_assemble_elf64_x86_64(CompilerObjectWriter *writer, const char *asm_path, int fd) {
-    static CompilerSource source;
+int compiler_object_assemble(CompilerObjectWriter *writer, CompilerTarget target, const CompilerSource *source, int fd) {
+    if (target != COMPILER_TARGET_LINUX_X86_64) return object_writer_assemble_arm64(writer, target, source, fd);
     ObjectAssembler *assembler = object_writer_begin(writer);
-
-    if (compiler_load_source(asm_path, &source) != 0) {
-        set_error(writer, "failed to read assembly source");
-        return -1;
-    }
-    if (assemble_from_source(assembler, &source) != 0) {
+    if (object_writer_section(assembler, ".text", OBJECT_SECTION_TEXT) ||
+        object_writer_lines(source, x86_line, assembler)) {
+        if (!writer->error_message[0]) set_error(writer, "invalid x86-64 assembly input");
         return -1;
     }
     return object_writer_build_elf(assembler, fd, EM_X86_64);

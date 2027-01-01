@@ -798,12 +798,7 @@ static int declare_symbol(
         symbol_type.signature = codes;
     }
 
-    if (!is_typedef && symbol_type.aggregate_layout_id != 0U && symbol_type.aggregate_name[0] == '\0') {
-        /* Untagged objects still need a distinct layout name in the linear IR. */
-        rt_copy_string(symbol_type.aggregate_name, sizeof(symbol_type.aggregate_name), "__anon_");
-        rt_unsigned_to_string(symbol_type.aggregate_layout_id, symbol_type.aggregate_name + sizeof("__anon_") - 1U,
-                              sizeof(symbol_type.aggregate_name) - (sizeof("__anon_") - 1U));
-    }
+    if (!is_typedef) parser_name_anonymous_layout(&symbol_type);
 
     if (is_typedef) {
         if (symbol_type.is_volatile) compiler_ir_mark_volatile(&parser->ir, declarator->name);
@@ -821,7 +816,7 @@ static int declare_symbol(
         if (compiler_semantic_declare(&parser->semantic, declarator->name, COMPILER_SYMBOL_TYPEDEF, &symbol_type, 1) != 0) {
             return semantic_error(parser);
         }
-        if (emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "typedef", declarator->name)) != 0) {
+        if (emit_ir_status(parser, compiler_ir_emit_typedef(&parser->ir, declarator->name, &symbol_type)) != 0) {
             return -1;
         }
         return emit_summary ? emit_ast_line(parser, "typedef", declarator->name) : 0;

@@ -34,6 +34,10 @@ changes.
   `ncc` and `linker` for another build with the object cache off. Compares
   every tool and object byte-for-byte. Requires host `readelf`, Bash and a
   system assembler for the assembly sources.
+- `make test-selfhost` on macOS arm64 — check byte-for-byte convergence
+  of two successive compiler rebuilds, build the Mac tool set, run native
+  smoke tests and compare the self-hosted compiler's project-linked output
+  with the native reference compiler. See [build](build.md) for prerequisites.
 - `tests/suites/userland.sh` — isolated shell-session checks run through
   `scripts/test.sh` and `scripts/run-userland.sh`
 - `tests/benchmarks/` — performance comparisons against host-system tools

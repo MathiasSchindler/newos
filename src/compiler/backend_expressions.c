@@ -483,7 +483,8 @@ static int expr_parse_sizeof(ExprParser *parser) {
                         }
                     }
                 } else {
-                    rt_copy_string(type_text, sizeof(type_text), parser->current.text);
+                    const char *alias = backend_alias_type(parser->state, parser->current.text);
+                    rt_copy_string(type_text, sizeof(type_text), alias ? alias : parser->current.text);
                     expr_next(parser);
                 }
                 while (!known_type_found && expr_match_punct(parser, "*")) {
@@ -4698,6 +4699,14 @@ int emit_object_copy_store(BackendState *state, const char *name, const char *ex
     int local_index = find_local(state, name);
     int bytes = 0;
     int direct_store_size = -1;
+    const char *question, *colon;
+
+    /* Aggregate conditional arms produce addresses, even for objects that
+       fit in the result registers. Copy the selected value, not its address. */
+    if (!ir_find_top_level_conditional(expr, &question, &colon)) {
+        if (emit_expression(state, expr)) return -1;
+        return emit_copy_object_to_name(state, name);
+    }
 
     parser.cursor = expr;
     parser.state = state;
@@ -4742,6 +4751,11 @@ int emit_object_copy_store(BackendState *state, const char *name, const char *ex
 int emit_object_copy_to_pointer_name(BackendState *state, const char *dst_pointer_name, const char *expr, int bytes) {
     ExprParser parser;
     int byte_sized = 0;
+    const char *question, *colon;
+    if (!ir_find_top_level_conditional(expr, &question, &colon)) {
+        if (emit_load_name(state, dst_pointer_name) || emit_push_value(state) || emit_expression(state, expr)) return -1;
+        return emit_copy_object_to_pushed_address(state, bytes);
+    }
 
     parser.cursor = expr;
     parser.state = state;

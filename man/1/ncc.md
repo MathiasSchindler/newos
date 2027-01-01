@@ -27,9 +27,9 @@ choices are isolated in the backend and target-description layers under
 
 - preprocessing with `-E` and additional include or define options
 - token, AST, and IR dumps for compiler debugging
-- assembly output with `-S` and object output with `-c`. For C inputs,
-  both AArch64 targets encode instructions and relocations in-process,
-  without writing temporary assembly or invoking a host assembler
+- assembly output with `-S` and object output with `-c`. All three targets
+  have integrated instruction encoders. ELF targets support per-function
+  and per-data sections; Darwin uses Mach-O subsections via symbols
 - default executable output on supported targets when linking succeeds
 - opt-in `-flto` multi-source linking that combines eligible C inputs into one
   optimized ncc IR object before the final link, renaming file-scope `static`
@@ -75,8 +75,16 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `--dump-tokens`, `--dump-ast`, `--dump-ir` — print intermediate compiler
   stages for inspection
 - `--target TARGET` — choose a backend target
+- `--strict-integrated` — prohibit external assembly, host linking and
+  external LTO prelinking, including during manifest compilation. This
+  option does not supply a startup object or runtime
+- `--toolchain-report` — print the number of external assembler and host
+  link-driver invocations on stderr, summed across the invocation
+- `-nostdlib` on macOS arm64 — link with the in-tree Mach-O linker.
+  Supply the startup and project runtime objects, or use
+  `-Wl,--entry=_main` for a standalone C entry that needs no runtime
 - `-nostdlib -static -Wl,--static-pie` — request a relocation-free static PIE
-  from the native Linux x86-64 linker; supply a suitable `_start` object
+  from the native Linux ELF linker; supply a suitable `_start` object
 - `-flto`, `--lto` — during executable linking, compile multiple C inputs as a
   single ncc whole-program object when it is safe to do so
 - `--help` — print command usage and supported targets
@@ -99,8 +107,10 @@ an individual pass and compare `--dump-ir` or the executable's result.
   passing them. AArch64 also supports selected integer structures. Do not
   assume general interoperability for variadic calls, indirect calls,
   floating-point aggregates or the x86-64 aggregate calling convention
-- final executable linking usually delegates to the host toolchain, but Linux
-  x86-64 `-nostdlib -static` builds can use the in-tree native ELF linker
+- hosted executable linking normally delegates to the host toolchain.
+  Linux `-nostdlib -static` and macOS `-nostdlib` select in-tree linking
+- the integrated assemblers accept the instruction and directive subset
+  used by the backend and startup files, not general system assembler syntax
 - target-specific linker-option compatibility is intentionally small; for
   Darwin targets, `-Wl,--gc-sections` is translated to Apple ld's
   `-Wl,-dead_strip` spelling when `ncc` delegates to the host linker driver
@@ -109,12 +119,8 @@ an individual pass and compare `--dump-ir` or the executable's result.
   relocatable objects, and Unix `ar` archives, but it is still narrower than a
   system linker and does not yet implement the full relocation surface of
   clang/lld
-- Linux AArch64 produces relocatable ELF64 objects. The in-tree linker does
-  not yet link Linux AArch64 executables. Its object writer uses standard
-  text, data and BSS sections, not separate ELF sections per symbol
-- macOS/AArch64 hosted self-builds are progressing with native object and
-  executable validation, but some real-world sources may still expose unsupported
-  C constructs or backend gaps
+- macOS arm64 project-linked executables have a Darwin loader entry; they
+  are not loader-free ELF binaries. See `build(7)` for bootstrap requirements
 
 ## EXAMPLES
 
@@ -124,6 +130,7 @@ ncc hello.c -o hello
 ncc --dump-ir source.c
 ncc -S source.c -o source.s
 ncc -c file.c -o file.o
+ncc --strict-integrated --toolchain-report -nostdlib -Wl,--entry=_main answer.c -o answer
 ncc -flto main.c helper.c -o app
 ```
 

@@ -36,6 +36,8 @@
 #define MACHO_ARM64_RELOC_BRANCH26  2U
 #define MACHO_ARM64_RELOC_PAGE21    3U
 #define MACHO_ARM64_RELOC_PAGEOFF12 4U
+#define MACHO_ARM64_RELOC_GOT_PAGE21 5U
+#define MACHO_ARM64_RELOC_GOT_PAGEOFF12 6U
 #define MACHO_ARM64_RELOC_ADDEND    10U
 #define MACHO_SECTION_TYPE_MASK     0xffU
 #define MACHO_S_ZEROFILL            0x1U
@@ -429,6 +431,31 @@ static int macho_symbol_value(MachoLinkImage *link, size_t object_index, uint32_
     return 0;
 }
 
+/* The linker's own object contains these names as string literals. Only
+   an actual section in a segment command identifies embedded bitcode. */
+int macho_has_bitcode(const unsigned char *file, size_t size) {
+    if (size < MACHO_HEADER64_SIZE || read_u32(file) != MACHO64_MAGIC) return 0;
+    uint64_t pos = MACHO_HEADER64_SIZE;
+    uint64_t end = pos + read_u32(file + 20);
+    if (end > size) return 0;
+    uint32_t commands = read_u32(file + 16);
+    for (uint32_t i = 0; i < commands; ++i) {
+        if (!range_valid(pos, 8, end)) return 0;
+        uint32_t length = read_u32(file + pos + 4);
+        if (length < 8 || !range_valid(pos, length, end)) return 0;
+        if (read_u32(file + pos) == MACHO_LC_SEGMENT_64 && length >= 72) {
+            uint32_t n = read_u32(file + pos + 64);
+            if (n > (length - 72) / MACHO_SECTION64_SIZE) return 0;
+            for (uint32_t j = 0; j < n; ++j) {
+                const char *section = (const char *)(file + pos + 72 + j * MACHO_SECTION64_SIZE);
+                if (!rt_strncmp(section, "__bitcode", 16) && !rt_strncmp(section + 16, "__LLVM", 16)) return 1;
+            }
+        }
+        pos += length;
+    }
+    return 0;
+}
+
 static int macho_apply_arm64_relocations(MachoLinkImage *link, size_t object_index, unsigned char *image, size_t image_size, char *error_out, size_t error_size) {
     MachoInputObject *object = &link->objects[object_index];
     size_t section_index;
@@ -502,6 +529,20 @@ static int macho_apply_arm64_relocations(MachoLinkImage *link, size_t object_ind
                 addend = 0;
             }
 
+            /* All referenced symbols are bound in this image. Relax an
+               ADRP/LDR of a GOT slot to ADRP/ADD of the symbol itself. */
+            if (type == MACHO_ARM64_RELOC_GOT_PAGE21 || type == MACHO_ARM64_RELOC_GOT_PAGEOFF12) {
+                instruction = read_u32(patch);
+                int page = type == MACHO_ARM64_RELOC_GOT_PAGE21;
+                if (!external || length != 2U || pcrel != page || (offset & 3U) ||
+                    (page ? (instruction & 0xffffffe0U) != 0x90000000U
+                          : (instruction & 0xfffffc00U) != 0xf9400000U)) {
+                    set_link_error(error_out, error_size, "invalid Mach-O arm64 GOT load relocation", section->sectname);
+                    return -1;
+                }
+                if (!page) write_u32(patch, 0x91000000U | (instruction & 0x3ffU));
+                type = page ? MACHO_ARM64_RELOC_PAGE21 : MACHO_ARM64_RELOC_PAGEOFF12;
+            }
             if (type == MACHO_ARM64_RELOC_BRANCH26) {
                 int64_t delta;
                 int64_t imm26;
@@ -1549,7 +1590,24 @@ static int macho_write_executable(MachoLinkImage *link, const char *entry_symbol
         set_link_error(error_out, error_size, "failed to create Mach-O ad-hoc code signature", output_path);
         return -1;
     }
-    output_fd = platform_open_write(output_path, 0755U);
+    /* Darwin can retain the old code signature for a rewritten inode. Publish
+       a new file only after the complete signed image has been closed. */
+    char temporary[COMPILER_PATH_CAPACITY];
+    size_t directory = 0;
+    for (size_t i = 0; output_path[i]; ++i) {
+        if (output_path[i] == '/') directory = i + 1;
+    }
+    output_fd = -1;
+    if (directory + sizeof(".ncc-") + 20 <= sizeof(temporary)) {
+        memcpy(temporary, output_path, directory);
+        rt_copy_string(temporary + directory, sizeof(temporary) - directory, ".ncc-");
+        size_t start = directory + 5;
+        unsigned long long id = platform_get_monotonic_time_ns() ^ ((unsigned long long)platform_get_process_id() << 32);
+        for (unsigned int attempt = 0; attempt < 16 && output_fd < 0; ++attempt) {
+            rt_unsigned_to_string(id + attempt, temporary + start, sizeof(temporary) - start);
+            output_fd = platform_open_create_exclusive(temporary, 0755U);
+        }
+    }
     if (output_fd < 0) {
         rt_free(image);
         rt_free(signature);
@@ -1558,6 +1616,7 @@ static int macho_write_executable(MachoLinkImage *link, const char *entry_symbol
     }
     if (rt_write_all(output_fd, image, (size_t)signature_offset) != 0) {
         platform_close(output_fd);
+        platform_remove_file(temporary);
         rt_free(image);
         rt_free(signature);
         set_link_error(error_out, error_size, "failed to write Mach-O output", output_path);
@@ -1565,6 +1624,7 @@ static int macho_write_executable(MachoLinkImage *link, const char *entry_symbol
     }
     if (rt_write_all(output_fd, signature, signature_size) != 0) {
         platform_close(output_fd);
+        platform_remove_file(temporary);
         rt_free(image);
         rt_free(signature);
         set_link_error(error_out, error_size, "failed to write Mach-O code signature", output_path);
@@ -1573,7 +1633,13 @@ static int macho_write_executable(MachoLinkImage *link, const char *entry_symbol
     rt_free(image);
     rt_free(signature);
     if (platform_close(output_fd) != 0) {
+        platform_remove_file(temporary);
         set_link_error(error_out, error_size, "failed to close Mach-O output", output_path);
+        return -1;
+    }
+    if (platform_rename_path(temporary, output_path) != 0) {
+        platform_remove_file(temporary);
+        set_link_error(error_out, error_size, "failed to publish Mach-O output", output_path);
         return -1;
     }
     if (options != 0 && options->map_path != 0 && options->map_path[0] != '\0') {

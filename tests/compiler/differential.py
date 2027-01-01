@@ -50,6 +50,13 @@ CASES = {
     "sizeof_no_eval": "int x=7; int n=sizeof(x++); return x+n;",
     "sizeof_cast": "return sizeof((unsigned char)123);",
     "sizeof_string": r'return sizeof("a\0b");',
+    "joined_strings": r'static char digits[]="01" "23" "\0" "45";return sizeof(digits)+digits[6]+digits[7];',
+    "alias_width": """
+        typedef unsigned char Byte;
+        unsigned char bytes[8]={1,2,3,4,5,6,7,8};
+        *(volatile Byte *)bytes=42;
+        return sizeof(Byte)+bytes[0]+bytes[1]+bytes[7];
+    """,
     "sizeof_unary": "return sizeof -1;",
     "sizeof_promote": "unsigned char x=7; return sizeof(x+1);",
     "sizeof_comparison": "long x=7; return sizeof(x<0);",
@@ -112,6 +119,13 @@ CASES = {
 }
 
 PROGRAMS = {
+    "segment_size": """
+        unsigned size(unsigned count) {
+            enum {header=72, entry=80};
+            return header + entry * count;
+        }
+        int main(void){return size(3)==312;}
+    """,
     "switch_call": """
         int f(int v) {int n=0; switch(v){case 3:n=7;break;default:n=1;} return n;}
         int main(void){return 11+f(3)+f(2);}
@@ -177,6 +191,16 @@ PROGRAMS = {
         typedef struct{long a,b;} P;
         P f(long a){return (P){a,a+1};}
         int main(void){P p=f(3);return p.a+p.b;}
+    """,
+    "conditional_struct_return": """
+        typedef struct {long a,b;} Pair;
+        Pair fallback(void){Pair p={4,5};return p;}
+        Pair choose(int n){Pair p[1]={{2,3}};return n==1 ? p[0] : fallback();}
+        int main(void){Pair x=choose(1);Pair y=choose(0);return x.a+x.b+10*y.a+y.b;}
+    """,
+    "nested_untagged_member": """
+        typedef struct {int tag; union {struct {long start, length;} number; long other;};} Op;
+        int main(void){Op op; op.number.start=7; op.number.length=3; return 10*op.number.start+op.number.length;}
     """,
     "register_loop": """
         unsigned tally(const unsigned *a,unsigned n) {
@@ -412,6 +436,10 @@ def main():
         sys.exit("Native differential tests require macOS arm64 or Linux x86-64")
     reference = os.environ.get("REFERENCE_CC", "cc")
     ncc = [sys.argv[1], "--target", target]
+    if "--project-link" in sys.argv[2:]:
+        if target != "macos-aarch64":
+            sys.exit("The project-linked differential runner requires macOS arm64")
+        ncc.extend(["--strict-integrated", "-nostdlib", "-Wl,--entry=_main"])
     failures = 0
     count = 0
     Path("tests/tmp").mkdir(exist_ok=True)

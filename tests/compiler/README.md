@@ -22,6 +22,13 @@ not change the output. Invalid programs must produce diagnostics in both
 Failures include the C input and flags. Temporary builds live in `tests/tmp`.
 These checks exercise individual semantics, not a self-hosting build.
 
+On macOS arm64, `make test-selfhost` builds the full native tool tree and
+runs these checks using the self-hosted compiler and its Mach-O linker.
+To repeat just the differential checks, run
+`python3 tests/compiler/differential.py build/selfhost-macos-aarch64/ncc --project-link`.
+The test programs enter at `_main` and link without a C runtime. The separate
+tool smoke tests use the project's startup assembly and runtime.
+
 Run `make test-phase1 PHASE1_FILTER='tools/compiler/frontend tools/compiler/codegen tools/compiler/native'`
 after a freestanding build for driver, object and native linkage coverage.
 The codegen group also compiles with an empty assembler search path and

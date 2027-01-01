@@ -38,6 +38,7 @@
 #define ET_DYN        3U
 #define ET_REL        1U
 #define EM_X86_64     62U
+#define EM_AARCH64    183U
 #define PT_LOAD       1U
 #define PF_X          1U
 #define PF_W          2U
@@ -47,21 +48,37 @@
 #define SHT_STRTAB    3U
 #define SHT_RELA      4U
 #define SHT_NOBITS    8U
+#define SHT_REL       9U
 #define SHF_WRITE     1ULL
 #define SHF_ALLOC     2ULL
 #define SHF_EXECINSTR 4ULL
 #define SHF_MERGE     16ULL
 #define SHF_STRINGS   32ULL
+#define SHF_TLS       1024ULL
 #define SHN_UNDEF     0U
 #define SHN_ABS       0xfff1U
 #define STB_GLOBAL    1U
-#define R_X86_64_NONE  0U
+#define R_ELF_NONE     0U
 #define R_X86_64_64    1U
 #define R_X86_64_PC32  2U
 #define R_X86_64_PLT32 4U
 #define R_X86_64_32    10U
 #define R_X86_64_32S   11U
 #define R_X86_64_REX_GOTPCRELX 42U
+#define R_AARCH64_ABS64                 257U
+#define R_AARCH64_ABS32                 258U
+#define R_AARCH64_PREL64                260U
+#define R_AARCH64_PREL32                261U
+#define R_AARCH64_ADR_PREL_LO21         274U
+#define R_AARCH64_ADR_PREL_PG_HI21      275U
+#define R_AARCH64_ADD_ABS_LO12_NC       277U
+#define R_AARCH64_LDST8_ABS_LO12_NC     278U
+#define R_AARCH64_JUMP26                282U
+#define R_AARCH64_CALL26                283U
+#define R_AARCH64_LDST16_ABS_LO12_NC    284U
+#define R_AARCH64_LDST32_ABS_LO12_NC    285U
+#define R_AARCH64_LDST64_ABS_LO12_NC    286U
+#define R_AARCH64_LDST128_ABS_LO12_NC   299U
 
 /* ── ELF structure sizes ─────────────────────────────────────────────────── */
 #define ELF64_EHDR_SIZE 64U
@@ -127,6 +144,7 @@ typedef struct {
     char            path[COMPILER_PATH_CAPACITY];
     unsigned char  *file;
     size_t          size;
+    uint16_t        machine;
     uint64_t        shoff;
     uint16_t        shentsize;
     uint16_t        shnum;
@@ -270,6 +288,11 @@ static inline int range_valid(uint64_t offset, uint64_t size, uint64_t limit) {
     return size <= limit && offset <= limit - size;
 }
 
+/* Separate RX/RW mappings even on Linux arm64 kernels with 64 KiB pages. */
+static inline uint64_t elf_page_size(uint16_t machine) {
+    return machine == EM_AARCH64 ? 65536ULL : 4096ULL;
+}
+
 /* ── linker_util.c ───────────────────────────────────────────────────────── */
 void     set_link_error(char *error_out, size_t error_size, const char *message, const char *detail);
 int      ends_with_text(const char *text, const char *suffix);
@@ -288,8 +311,8 @@ const LinkRelaSection *find_rela_section_const(const LinkObject *object, uint16_
 
 /* ── linker_object.c ─────────────────────────────────────────────────────── */
 int read_file_alloc(const char *path, size_t capacity, unsigned char **file_out, size_t *size_out, char *error_out, size_t error_size);
-int load_object(LinkObject *object, const char *path, char *error_out, size_t error_size);
-int load_archive(const char *path, LinkObject *objects, size_t *object_count, char *error_out, size_t error_size);
+int load_object(LinkObject *object, const char *path, uint16_t machine, char *error_out, size_t error_size);
+int load_archive(const char *path, LinkObject *objects, size_t *object_count, uint16_t machine, char *error_out, size_t error_size);
 
 /* ── linker_symbols.c ────────────────────────────────────────────────────── */
 int  linker_find_global(const char *name);
@@ -330,7 +353,7 @@ void count_short_jump_relaxation_candidates(LinkObject *objects, size_t object_c
 int      layout_objects(LinkObject *objects, size_t object_count, const char *entry_symbol, int call_graph_order, const char *symbol_ordering_file, const char *call_graph_profile, uint64_t *text_size_out, uint64_t *data_size_out, uint64_t *bss_size_out, char *error_out, size_t error_size);
 uint64_t max_live_section_alignment(const LinkObject *objects, size_t object_count, LinkSectionKind kind);
 void     copy_sections(LinkObject *objects, size_t object_count, unsigned char *output);
-void     write_elf_header(unsigned char *output, uint64_t entry, uint64_t text_file_offset, uint64_t text_size, uint64_t data_file_offset, uint64_t data_size, uint64_t bss_size, uint64_t file_size, uint64_t memory_size, int tiny, int static_pie);
+void     write_elf_header(unsigned char *output, uint16_t machine, uint64_t entry, uint64_t text_file_offset, uint64_t text_size, uint64_t data_file_offset, uint64_t data_size, uint64_t bss_size, uint64_t file_size, uint64_t memory_size, int tiny, int static_pie);
 
 /* ── linker_report.c ─────────────────────────────────────────────────────── */
 #if COMPILER_LINKER_ENABLE_REPORTING
@@ -341,6 +364,7 @@ int write_why_live(int fd, const LinkObject *objects, size_t object_count, const
 #endif
 
 /* ── linker_lto.c ────────────────────────────────────────────────────────── */
+int macho_has_bitcode(const unsigned char *file, size_t size);
 LinkLtoKind detect_lto_ir_kind(const unsigned char *file, size_t size);
 int detect_lto_ir(const unsigned char *file, size_t size);
 int run_gcc_lto_prelink(const char *const *paths, size_t count, const char *entry_symbol, const char *lto_cc, const char *out_path, int static_pie, char *error_out, size_t error_size);

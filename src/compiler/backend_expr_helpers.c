@@ -9,6 +9,13 @@ int expr_operand_prefers_byte_load(ExprParser *parser) {
 
     type_text[0] = '\0';
 
+    if (expr_looks_like_cast(parser)) {
+        char pointee[128];
+        expr_infer_result_type(&snapshot, type_text, sizeof(type_text));
+        copy_dereferenced_type(type_text, pointee, sizeof(pointee));
+        return type_access_size(pointee, should_prefer_word_index("", pointee));
+    }
+
     while (snapshot.current.kind == EXPR_TOKEN_PUNCT && names_equal(snapshot.current.text, "(")) {
         expr_next(&snapshot);
     }
@@ -283,7 +290,8 @@ int expr_looks_like_cast(ExprParser *parser) {
             continue;
         }
         if (snapshot.current.kind == EXPR_TOKEN_IDENTIFIER) {
-            if (identifier_looks_like_type(snapshot.current.text) || expect_tag_name) {
+            if (identifier_looks_like_type(snapshot.current.text) || expect_tag_name ||
+                backend_alias_type(snapshot.state, snapshot.current.text)) {
                 saw_typeish = 1;
                 expect_tag_name = names_equal(snapshot.current.text, "struct") ||
                                   names_equal(snapshot.current.text, "union") ||
@@ -391,7 +399,10 @@ static void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t bu
         char aggregate_name[128];
         rt_copy_string(aggregate_name, sizeof(aggregate_name), "struct:");
         rt_copy_string(aggregate_name + rt_strlen(aggregate_name), sizeof(aggregate_name) - rt_strlen(aggregate_name), first_identifier);
-        if (lookup_aggregate_size(parser->state, aggregate_name) > 0) {
+        const char *alias = backend_alias_type(parser->state, first_identifier);
+        if (alias) {
+            rt_copy_string(buffer, buffer_size, alias);
+        } else if (lookup_aggregate_size(parser->state, aggregate_name) > 0) {
             rt_copy_string(buffer, buffer_size, aggregate_name);
         } else {
             if (saw_unsigned) {

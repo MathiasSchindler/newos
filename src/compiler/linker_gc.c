@@ -94,7 +94,7 @@ static int mark_relocation_dependencies(LinkObject *objects,
             set_link_error(error_out, error_size, "invalid relocation in object", object->path);
             return -1;
         }
-        if (read_u16(symbol + 6) != SHN_UNDEF) {
+        if ((uint32_t)info == R_ELF_NONE || read_u16(symbol + 6) != SHN_UNDEF) {
             continue;
         }
         name = symbol_name(object, symbol);
@@ -221,7 +221,7 @@ int mark_live_sections(LinkObject *objects, size_t object_count, const char *ent
                 set_link_error(error_out, error_size, "invalid relocation in object", object->path);
                 return -1;
             }
-            if (type == R_X86_64_NONE) {
+            if (type == R_ELF_NONE) {
                 continue;
             }
             changed = 0;

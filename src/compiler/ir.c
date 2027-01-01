@@ -17,8 +17,7 @@ static const char *ir_trim_trailing_spaces(const char *start, const char *end);
 static int ir_strip_outer_parens(const char *expr, char *buffer, size_t buffer_size);
 static int ir_find_top_level_operator(const char *expr, const char *op, const char **position_out);
 static int ir_operator_precedence(const char *op);
-static int ir_operator_has_right_precedence_boundary(const char *expr, const char *position, const char *op);
-static int ir_find_top_level_conditional(const char *expr, const char **question_out, const char **colon_out);
+static int ir_operator_is_nested(const char *expr, const char *position, const char *op);
 static int ir_try_simplify_conditional_expr(const char *expr, char *buffer, size_t buffer_size);
 static int ir_try_simplify_identity_expr(const char *expr, const IrOptimizerState *state, char *buffer, size_t buffer_size);
 static int ir_has_many_logical_operators(const char *expr);
@@ -1877,7 +1876,7 @@ static int ir_operator_precedence(const char *op) {
     return 0;
 }
 
-static int ir_operator_has_right_precedence_boundary(const char *expr, const char *position, const char *op) {
+static int ir_operator_is_nested(const char *expr, const char *position, const char *op) {
     const char ops[][3] = {"||", "&&", "|", "^", "&", "==", "!=", "<=", ">=", "<", ">", "<<", ">>", "+", "-", "*", "/", "%"};
     size_t i;
     int precedence = ir_operator_precedence(op);
@@ -1888,8 +1887,11 @@ static int ir_operator_has_right_precedence_boundary(const char *expr, const cha
 
     for (i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
         const char *other_position = 0;
-        if (ir_find_top_level_operator(expr, ops[i], &other_position) == 0 && other_position > position &&
-            ir_operator_precedence(ops[i]) <= precedence) {
+        /* Split only at the rightmost operator of lowest precedence.
+           Otherwise a + b * n can be rewritten as (a + b) * n. */
+        int other = ir_operator_precedence(ops[i]);
+        if (other <= precedence && ir_find_top_level_operator(expr, ops[i], &other_position) == 0 &&
+            (other < precedence || other_position > position)) {
             return 1;
         }
     }
@@ -1897,7 +1899,7 @@ static int ir_operator_has_right_precedence_boundary(const char *expr, const cha
     return 0;
 }
 
-static int ir_find_top_level_conditional(const char *expr, const char **question_out, const char **colon_out) {
+int ir_find_top_level_conditional(const char *expr, const char **question_out, const char **colon_out) {
     size_t i = 0;
     int paren_depth = 0;
     int bracket_depth = 0;
@@ -2043,7 +2045,7 @@ static int ir_try_simplify_identity_expr(const char *expr, const IrOptimizerStat
         if (ir_find_top_level_operator(expr, op, &position) != 0) {
             continue;
         }
-        if (ir_operator_has_right_precedence_boundary(expr, position, op)) {
+        if (ir_operator_is_nested(expr, position, op)) {
             continue;
         }
 
@@ -3173,6 +3175,12 @@ int compiler_ir_emit_constant(CompilerIr *ir, const char *name, long long value)
     char number_text[32];
     ir_format_signed_value(value, number_text, sizeof(number_text));
     return emit_line(ir, "const ", name, " = ", number_text);
+}
+
+int compiler_ir_emit_typedef(CompilerIr *ir, const char *name, const CompilerType *type) {
+    char text[128];
+    format_type(type, text, sizeof(text));
+    return emit_line(ir, "typedef ", name, " ", text);
 }
 
 int compiler_ir_emit_decl(CompilerIr *ir, const char *storage, int is_function, const CompilerType *type, const char *name) {

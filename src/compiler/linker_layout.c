@@ -744,6 +744,7 @@ static void write_load_header(unsigned char *output, uint64_t program_header_off
 }
 
 void write_elf_header(unsigned char *output,
+                      uint16_t machine,
                       uint64_t entry,
                       uint64_t text_file_offset,
                       uint64_t text_size,
@@ -755,7 +756,7 @@ void write_elf_header(unsigned char *output,
                       int tiny,
                       int static_pie) {
     uint16_t program_count = tiny ? 1U : (data_size != 0 || bss_size != 0 ? 2U : 1U);
-    uint64_t segment_alignment = tiny ? 1U : 0x1000U;
+    uint64_t segment_alignment = tiny ? 1U : elf_page_size(machine);
     uint64_t program_header_offset = tiny ? ELF64_EHDR_SIZE - ELF64_TINY_PHDR_OVERLAP : ELF64_EHDR_SIZE;
 
     output[0] = 0x7fU;
@@ -767,7 +768,7 @@ void write_elf_header(unsigned char *output,
     output[6] = EV_CURRENT;
     output[7] = 0U;
     write_u16(output + 16, static_pie ? ET_DYN : ET_EXEC);
-    write_u16(output + 18, EM_X86_64);
+    write_u16(output + 18, machine);
     write_u32(output + 20, EV_CURRENT);
     write_u64(output + 24, entry);
     write_u64(output + 32, program_header_offset);

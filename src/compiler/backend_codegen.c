@@ -1367,6 +1367,7 @@ static int enter_local_scope(BackendState *state) {
         return -1;
     }
     state->local_scope_markers[state->local_scope_count] = state->local_count;
+    state->alias_scope_markers[state->local_scope_count] = state->alias_count;
     state->local_scope_count += 1U;
     return 0;
 }
@@ -1377,6 +1378,7 @@ static void exit_local_scope(BackendState *state) {
     }
     state->local_scope_count -= 1U;
     state->local_count = state->local_scope_markers[state->local_scope_count];
+    state->alias_count = state->alias_scope_markers[state->local_scope_count];
     rebuild_local_index(state);
     backend_invalidate_block_cache(state);
 }
@@ -2005,6 +2007,14 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
         const char *line = ir->lines[i];
         state.current_ir_index = (int)i;
 
+        if (starts_with(line, "typedef ")) {
+            if (state.alias_count >= COMPILER_MAX_SYMBOLS) {
+                backend_set_error(backend, "too many type aliases");
+                return -1;
+            }
+            state.aliases[state.alias_count++] = line + 8;
+            continue;
+        }
         if (starts_with(line, "func ")) {
             char name[COMPILER_IR_NAME_CAPACITY];
             size_t j = 5;

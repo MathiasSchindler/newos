@@ -164,6 +164,70 @@ int collect_globals(LinkObject *objects, size_t object_count, char *error_out, s
     return 0;
 }
 
+static const char *patch_aarch64(unsigned char *patch, uint32_t type, uint64_t value, uint64_t place, uint64_t flags) {
+    int64_t delta = (int64_t)(value - place);
+    uint32_t word;
+    uint32_t immediate;
+    unsigned int scale;
+
+    if (type == R_AARCH64_ABS64 || type == R_AARCH64_PREL64) {
+        write_u64(patch, type == R_AARCH64_ABS64 ? value : (uint64_t)delta);
+        return 0;
+    }
+    if (type == R_AARCH64_ABS32 || type == R_AARCH64_PREL32) {
+        int64_t result = type == R_AARCH64_ABS32 ? (int64_t)value : delta;
+        if (result < -2147483648LL || result > 4294967295LL) return "AArch64 relocation is out of range";
+        write_u32(patch, (uint32_t)result);
+        return 0;
+    }
+    if (!(flags & SHF_EXECINSTR) || (place & 3ULL)) return "invalid AArch64 instruction relocation site";
+    word = read_u32(patch);
+    switch (type) {
+        case R_AARCH64_CALL26:
+        case R_AARCH64_JUMP26:
+            if ((word & 0xfc000000U) != (type == R_AARCH64_CALL26 ? 0x94000000U : 0x14000000U))
+                return "invalid AArch64 branch instruction";
+            if ((value & 3ULL) || delta < -134217728LL || delta >= 134217728LL)
+                return "AArch64 branch is unaligned or out of range";
+            word = (word & 0xfc000000U) | (((uint32_t)delta >> 2U) & 0x03ffffffU);
+            break;
+        case R_AARCH64_ADR_PREL_LO21:
+        case R_AARCH64_ADR_PREL_PG_HI21:
+            if (type == R_AARCH64_ADR_PREL_PG_HI21) {
+                if ((word & 0x9f000000U) != 0x90000000U) return "invalid AArch64 ADRP instruction";
+                /* ADRP always uses 4 KiB pages, independent of the kernel page size. */
+                delta = (int64_t)(value >> 12U) - (int64_t)(place >> 12U);
+            } else if ((word & 0x9f000000U) != 0x10000000U) {
+                return "invalid AArch64 ADR instruction";
+            }
+            if (delta < -1048576LL || delta >= 1048576LL) return "AArch64 address is out of range";
+            immediate = (uint32_t)delta & 0x1fffffU;
+            word = (word & 0x9f00001fU) | ((immediate & 3U) << 29U) | ((immediate >> 2U) << 5U);
+            break;
+        case R_AARCH64_ADD_ABS_LO12_NC:
+            if ((word & 0x7fc00000U) != 0x11000000U) return "invalid AArch64 ADD instruction";
+            word = (word & ~0x003ffc00U) | (((uint32_t)value & 0xfffU) << 10U);
+            break;
+        case R_AARCH64_LDST8_ABS_LO12_NC:
+        case R_AARCH64_LDST16_ABS_LO12_NC:
+        case R_AARCH64_LDST32_ABS_LO12_NC:
+        case R_AARCH64_LDST64_ABS_LO12_NC:
+        case R_AARCH64_LDST128_ABS_LO12_NC:
+            scale = type == R_AARCH64_LDST8_ABS_LO12_NC ? 0U :
+                    type == R_AARCH64_LDST128_ABS_LO12_NC ? 4U : type - R_AARCH64_LDST16_ABS_LO12_NC + 1U;
+            if ((word & 0x3b000000U) != 0x39000000U || (word >> 30U) != (scale & 3U) ||
+                ((word & 0x04800000U) == 0x04800000U) != (scale == 4U))
+                return "invalid AArch64 load/store instruction";
+            if (value & ((1ULL << scale) - 1ULL)) return "unaligned AArch64 load/store relocation";
+            word = (word & ~0x003ffc00U) | ((((uint32_t)value & 0xfffU) >> scale) << 10U);
+            break;
+        default:
+            return "unsupported AArch64 relocation in object";
+    }
+    write_u32(patch, word);
+    return 0;
+}
+
 static int apply_relocation_table(LinkObject *object,
                                   uint64_t rela_offset,
                                   uint64_t rela_size,
@@ -199,10 +263,10 @@ static int apply_relocation_table(LinkObject *object,
             set_link_error(error_out, error_size, "invalid relocation in object", object->path);
             return -1;
         }
-        if (type == R_X86_64_NONE) {
+        if (type == R_ELF_NONE) {
             continue;
         }
-        if (type == R_X86_64_REX_GOTPCRELX) {
+        if (object->machine == EM_X86_64 && type == R_X86_64_REX_GOTPCRELX) {
             /* A static definition has no interposition: mov foo@GOTPCREL(%rip),%reg
                can use the address directly via a same-length lea. */
             unsigned char *code = output + out_target_offset;
@@ -226,12 +290,33 @@ static int apply_relocation_table(LinkObject *object,
                 }
                 definition = owner->symbol;
             }
-            if ((type != R_X86_64_PC32 && type != R_X86_64_PLT32) || read_u16(definition + 6) == SHN_ABS) {
+            /* AArch64 low-12 fields are unchanged by a page-aligned load bias. */
+            if (read_u16(definition + 6) == SHN_ABS ||
+                (object->machine == EM_X86_64 && type != R_X86_64_PC32 && type != R_X86_64_PLT32) ||
+                (object->machine == EM_AARCH64 && (type == R_AARCH64_ABS64 || type == R_AARCH64_ABS32))) {
                 set_link_error(error_out, error_size, "static PIE requires PC-relative references to image symbols", object->path);
                 return -1;
             }
         }
-        if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
+        if (object->machine == EM_AARCH64) {
+            uint64_t width = type == R_AARCH64_ABS64 || type == R_AARCH64_PREL64 ? 8ULL : 4ULL;
+            const char *error;
+
+            if (!range_valid(offset, width, target_size)) {
+                set_link_error(error_out, error_size, "invalid AArch64 relocation offset", object->path);
+                return -1;
+            }
+            if (relocation_symbol_value(object, symbol, type, addend, &symbol_addr, &relocation_addend, error_out, error_size) != 0) {
+                return -1;
+            }
+            patch_offset = out_target_offset + offset;
+            error = patch_aarch64(output + patch_offset, type, symbol_addr + (uint64_t)relocation_addend,
+                                  LINKER_BASE_VADDR + patch_offset, target->flags);
+            if (error != 0) {
+                set_link_error(error_out, error_size, error, object->path);
+                return -1;
+            }
+        } else if (type == R_X86_64_PC32 || type == R_X86_64_PLT32) {
             int64_t patched;
 
             if (offset + 4ULL > target_size) {
@@ -313,6 +398,10 @@ int apply_relocations(LinkObject *objects, size_t object_count, unsigned char *o
                 continue;
             }
             if (target->kind == LINK_SECTION_BSS) {
+                if (object->machine == EM_AARCH64 && rela->size != 0ULL) {
+                    set_link_error(error_out, error_size, "unsupported AArch64 relocation in BSS", object->path);
+                    return -1;
+                }
                 continue;
             }
             if (apply_relocation_table(object, rela->offset, rela->size, rela->entsize, target, static_pie, output, error_out, error_size) != 0) {

@@ -817,6 +817,15 @@ int allocate_static_local(BackendState *state, const char *name, const char *sym
     return 0;
 }
 
+const char *backend_alias_type(const BackendState *state, const char *name) {
+    size_t n = rt_strlen(name);
+    for (size_t i = state->alias_count; i; --i) {
+        const char *alias = state->aliases[i-1];
+        if (!rt_strncmp(alias, name, n) && alias[n] == ' ') return alias + n + 1;
+    }
+    return 0;
+}
+
 const char *lookup_name_type_text(const BackendState *state, const char *name) {
     int local_index = find_local(state, name);
     int global_index = find_global(state, name);

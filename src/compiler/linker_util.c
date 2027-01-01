@@ -4,6 +4,8 @@ const char *compiler_linker_target_name(CompilerLinkerTarget target) {
     switch (target) {
         case COMPILER_LINKER_TARGET_ELF64_X86_64:
             return "elf64-x86_64";
+        case COMPILER_LINKER_TARGET_ELF64_AARCH64:
+            return "elf64-aarch64";
         case COMPILER_LINKER_TARGET_MACHO64_AARCH64:
             return "macho64-aarch64";
         case COMPILER_LINKER_TARGET_PE32PLUS_AARCH64:
@@ -23,6 +25,15 @@ int compiler_linker_target_parse(const char *text, CompilerLinkerTarget *target_
         rt_strcmp(text, "x86_64-linux") == 0 ||
         rt_strcmp(text, "linux-x86_64") == 0) {
         target = COMPILER_LINKER_TARGET_ELF64_X86_64;
+    } else if (rt_strcmp(text, "aarch64linux") == 0 ||
+               rt_strcmp(text, "elf_aarch64") == 0 ||
+               rt_strcmp(text, "elf64-aarch64") == 0 ||
+               rt_strcmp(text, "elf64-arm64") == 0 ||
+               rt_strcmp(text, "aarch64-linux") == 0 ||
+               rt_strcmp(text, "aarch64-linux-gnu") == 0 ||
+               rt_strcmp(text, "linux-aarch64") == 0 ||
+               rt_strcmp(text, "linux-arm64") == 0) {
+        target = COMPILER_LINKER_TARGET_ELF64_AARCH64;
     } else if (rt_strcmp(text, "macho64-aarch64") == 0 ||
                rt_strcmp(text, "mach-o-arm64") == 0 ||
                rt_strcmp(text, "mach-o-aarch64") == 0 ||

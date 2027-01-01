@@ -1,34 +1,5 @@
 #include "linker_internal.h"
 
-static int buffer_contains_text(const unsigned char *file, size_t size, const char *needle) {
-    size_t needle_size = rt_strlen(needle);
-    size_t i;
-    size_t j;
-
-    if (needle_size == 0U || needle_size > size) {
-        return 0;
-    }
-    for (i = 0; i + needle_size <= size; ++i) {
-        for (j = 0; j < needle_size; ++j) {
-            if (file[i + j] != (unsigned char)needle[j]) {
-                break;
-            }
-        }
-        if (j == needle_size) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int looks_like_macho64(const unsigned char *file, size_t size) {
-    if (size < 4U) {
-        return 0;
-    }
-    return (file[0] == 0xcfU && file[1] == 0xfaU && file[2] == 0xedU && file[3] == 0xfeU) ||
-           (file[0] == 0xfeU && file[1] == 0xedU && file[2] == 0xfaU && file[3] == 0xcfU);
-}
-
 LinkLtoKind detect_lto_ir_kind(const unsigned char *file, size_t size) {
     uint64_t shoff;
     uint16_t shentsize, shnum, shstrndx;
@@ -42,7 +13,7 @@ LinkLtoKind detect_lto_ir_kind(const unsigned char *file, size_t size) {
             return LINK_LTO_LLVM;
         }
     }
-    if (looks_like_macho64(file, size) && buffer_contains_text(file, size, "__LLVM") && buffer_contains_text(file, size, "__bitcode")) {
+    if (macho_has_bitcode(file, size)) {
         return LINK_LTO_LLVM;
     }
     if (size < ELF64_EHDR_SIZE) return LINK_LTO_NONE;

@@ -2,7 +2,7 @@
 
 ## NAME
 
-**linker** - link static ELF64 x86-64, Mach-O arm64, and PE32+ ARM64 executables
+**linker** - link static ELF64 x86-64 or AArch64, Mach-O arm64, and PE32+ ARM64 executables
 
 ## SYNOPSIS
 
@@ -12,7 +12,7 @@ linker [-o OUTPUT] [-m elf_x86_64] [--target=TARGET] [options] object-or-archive
 
 ## DESCRIPTION
 
-`linker` combines ELF64 little-endian x86-64 relocatable objects and simple
+`linker` combines ELF64 little-endian x86-64 or AArch64 relocatable objects and simple
 `ar` archives into a static Linux executable. It also owns the Mach-O arm64
 backend for the macOS project-linked freestanding build. It is intended as the
 project entry point for small freestanding binaries: no standard C library
@@ -28,7 +28,7 @@ project runtime and Darwin syscall layer. The PE ARM64 target accepts raw COFF
 objects and project-owned `.def` import files and enters at `mainCRTStartup`.
 
 The command-line parser has an explicit linker target boundary. The supported
-ELF spellings select the existing ELF64 x86-64 backend. Mach-O arm64 spellings
+ELF spellings select the corresponding Linux machine. Mach-O arm64 spellings
 select the Darwin backend used by `make freestanding` on local macOS/aarch64.
 This keeps Darwin work in a target-specific path instead of hiding it behind ELF
 aliases.
@@ -38,6 +38,7 @@ aliases.
 - `-o OUTPUT`, `--output=OUTPUT` - write the executable to OUTPUT instead of `a.out`
 - `-m elf_x86_64` - select the ELF x86-64 emulation
 - `--target=elf64-x86_64`, `--target=x86_64-linux`, `--target=linux-x86_64` - select the implemented ELF64 x86-64 target
+- `--target=elf64-aarch64`, `--target=linux-aarch64` - select the ELF64 AArch64 target
 - `--target=mach-o-arm64`, `--target=macho64-aarch64`, `--target=macos-aarch64` - select the early Mach-O arm64 target
 - `--target=pe-arm64`, `--target=pe-aarch64`, `--target=windows-aarch64` - select the PE32+ ARM64 target
 - `-e SYMBOL`, `--entry=SYMBOL` - use SYMBOL as the entry symbol instead of `_start`
@@ -153,7 +154,8 @@ The linker does not parse compiler IR. It detects LTO containers and asks the
 selected compiler driver to lower all inputs into one native relocatable, then
 applies the normal newlinker target pass. GCC LTO uses `.gnu.lto_*` section
 detection and `-flinker-output=nolto-rel`. LLVM/Clang bitcode detection covers
-raw bitcode magic and Mach-O `__LLVM,__bitcode` markers. The ELF64 x86-64 path
+raw bitcode magic and the Mach-O `__LLVM,__bitcode` section, not matching
+string literals in ordinary objects. The ELF64 x86-64 path
 expects a clang/lld toolchain capable of
 `-target x86_64-unknown-linux-elf -flto -r`. The Mach-O arm64 path uses Apple
 clang/ld64 with `-Wl,-object_path_lto` and then links the native object itself.
@@ -182,7 +184,10 @@ groups same-kind sections into one output section per kind and resolves external
 defined symbols across input objects. The relocation pass supports the arm64
 `BRANCH26`, `PAGE21`, `PAGEOFF12`, and simple absolute `UNSIGNED` records needed
 by local and cross-object calls, `adrp`/`add` references, and clang's
-unsigned-offset load/store references to static data. The writer emits
+unsigned-offset load/store references to static data. For symbols bound
+within the image, `GOT_LOAD_PAGE21` and `GOT_LOAD_PAGEOFF12` pairs are
+relaxed from `adrp`/`ldr` to direct `adrp`/`add` addressing. This does not
+provide dynamic imports. The writer emits
 `__PAGEZERO`, `__TEXT`, optional `__DATA`, `__LINKEDIT`, `LC_DYLD_INFO_ONLY`,
 `LC_LOAD_DYLINKER`, `LC_BUILD_VERSION`, `LC_MAIN`, and `LC_CODE_SIGNATURE`. With
 `--macho-compact`, the `LC_BUILD_VERSION` command uses `ntools 0` and omits the

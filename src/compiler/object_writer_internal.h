@@ -21,8 +21,10 @@ typedef long long int64_t;
 #define OBJECT_WRITER_LABEL_INDEX_CAPACITY 32768
 #define OBJECT_WRITER_MAX_FIXUPS 32768
 #define OBJECT_WRITER_MAX_RELOCS 32768
+#define OBJECT_WRITER_MAX_SECTIONS (OBJECT_WRITER_MAX_SYMBOLS + 4)
 #define OBJECT_WRITER_MAX_OUTPUT (OBJECT_WRITER_MAX_TEXT + OBJECT_WRITER_MAX_DATA + \
-    OBJECT_WRITER_MAX_RELOCS * 24 + OBJECT_WRITER_MAX_SYMBOLS * (COMPILER_IR_NAME_CAPACITY + 24) + 4096)
+    OBJECT_WRITER_MAX_RELOCS * 24 + OBJECT_WRITER_MAX_SYMBOLS * (COMPILER_IR_NAME_CAPACITY + 24) + \
+    OBJECT_WRITER_MAX_SECTIONS * (2 * (COMPILER_IR_NAME_CAPACITY + 80) + 32) + 4096)
 
 #define ELFCLASS64 2U
 #define ELFDATA2LSB 1U
@@ -64,8 +66,19 @@ typedef enum {
 } ObjectSection;
 
 typedef struct {
+    char name[COMPILER_IR_NAME_CAPACITY + 12];
+    ObjectSection kind;
+    size_t start;
+    size_t size;
+    size_t align;
+    size_t reloc_count;
+    size_t reloc_offset;
+} ObjectFragment;
+
+typedef struct {
     char name[COMPILER_IR_NAME_CAPACITY];
     ObjectSection section;
+    unsigned int fragment;
     size_t offset;
     int defined;
     int global;
@@ -77,11 +90,13 @@ typedef struct {
 typedef struct {
     char name[128];
     ObjectSection section;
+    unsigned int fragment;
     size_t offset;
 } ObjectLabel;
 
 typedef struct {
     char name[128];
+    unsigned int fragment;
     size_t offset;
     uint32_t type;
     int64_t addend;
@@ -90,6 +105,7 @@ typedef struct {
 typedef struct {
     size_t offset;
     ObjectSection section;
+    unsigned int fragment;
     char name[COMPILER_IR_NAME_CAPACITY];
     uint32_t type;
     int64_t addend;
@@ -113,8 +129,14 @@ typedef struct {
     ObjectRelocation relocs[OBJECT_WRITER_MAX_RELOCS];
     size_t reloc_count;
     ObjectSection current_section;
+    ObjectFragment fragments[OBJECT_WRITER_MAX_SECTIONS];
+    unsigned int active[4];
+    unsigned int fragment_count;
 } ObjectAssembler;
 
+int object_writer_section(ObjectAssembler *a, const char *name, ObjectSection kind);
+int object_writer_lines(const CompilerSource *source, int (*emit)(void *, const char *), void *context);
+int object_writer_assemble_arm64(CompilerObjectWriter *writer, CompilerTarget target, const CompilerSource *source, int fd);
 void object_writer_set_error(CompilerObjectWriter *writer, const char *message);
 int object_writer_split_addend(char *name, int64_t *addend);
 ObjectAssembler *object_writer_begin(CompilerObjectWriter *writer);

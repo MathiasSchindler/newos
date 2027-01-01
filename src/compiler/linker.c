@@ -9,12 +9,13 @@ static const char *linker_entry_symbol(const CompilerLinkerOptions *options) {
     return "_start";
 }
 
-static int link_elf64_x86_64_static_options(const char *const *object_paths,
-                                            size_t object_count,
-                                            const char *output_path,
-                                            const CompilerLinkerOptions *options,
-                                            char *error_out,
-                                            size_t error_size) {
+static int link_elf64_static_options(uint16_t machine,
+                                     const char *const *object_paths,
+                                     size_t object_count,
+                                     const char *output_path,
+                                     const CompilerLinkerOptions *options,
+                                     char *error_out,
+                                     size_t error_size) {
     uint64_t text_size;
     uint64_t data_size;
     uint64_t bss_size;
@@ -25,10 +26,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     uint64_t memory_size;
     int has_writable_segment;
     uint64_t header_size;
-    uint64_t padding_size;
     uint64_t text_alignment;
     uint64_t data_alignment;
     uint64_t bss_alignment;
+    uint64_t page_size = elf_page_size(machine);
     uint64_t entry;
     int start_index;
     int fd;
@@ -81,6 +82,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
             }
         }
         if (lto_kind != LINK_LTO_NONE) {
+            if (machine != EM_X86_64) {
+                set_link_error(error_out, error_size, "LTO prelink is unavailable for ELF64 AArch64", output_path);
+                return -1;
+            }
             out_len = rt_strlen(output_path);
             if (out_len + 16U >= sizeof(lto_prelink_path)) {
                 set_link_error(error_out, error_size, "output path too long for LTO prelink temp file", output_path);
@@ -103,7 +108,7 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     }
     for (i = 0; i < object_count; ++i) {
         if (ends_with_text(object_paths[i], ".a")) {
-            if (load_archive(object_paths[i], linker_objects, &loaded_object_count, error_out, error_size) != 0) {
+            if (load_archive(object_paths[i], linker_objects, &loaded_object_count, machine, error_out, error_size) != 0) {
                 return -1;
             }
         } else {
@@ -111,7 +116,7 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
                 set_link_error(error_out, error_size, "too many objects for native linker", object_paths[i]);
                 return -1;
             }
-            if (load_object(&linker_objects[loaded_object_count], object_paths[i], error_out, error_size) != 0) {
+            if (load_object(&linker_objects[loaded_object_count], object_paths[i], machine, error_out, error_size) != 0) {
                 return -1;
             }
             loaded_object_count += 1U;
@@ -132,7 +137,7 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         const LinkDefinedSymbol *main_start = find_defined_symbol("__newos_start_main");
         const LinkDefinedSymbol *env = find_defined_symbol("__newos_environ");
         int marked = 0;
-        if (start != 0 && main_start != 0 && env != 0 && rt_strcmp(entry_symbol, "_start") == 0 &&
+        if (machine == EM_X86_64 && start != 0 && main_start != 0 && env != 0 && rt_strcmp(entry_symbol, "_start") == 0 &&
             start->object_index == main_start->object_index && start->object_index == env->object_index) {
             const LinkSection *slot = find_link_section_const(&linker_objects[env->object_index], read_u16(env->symbol + 6));
             if (mark_live_sections(linker_objects, object_count, main_start->name, error_out, error_size) != 0) return -1;
@@ -183,9 +188,14 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     text_alignment = max_live_section_alignment(linker_objects, object_count, LINK_SECTION_TEXT);
     data_alignment = max_live_section_alignment(linker_objects, object_count, LINK_SECTION_DATA);
     bss_alignment = max_live_section_alignment(linker_objects, object_count, LINK_SECTION_BSS);
+    if (machine == EM_AARCH64 && static_pie &&
+        (text_alignment > page_size || data_alignment > page_size || bss_alignment > page_size)) {
+        set_link_error(error_out, error_size, "unsupported AArch64 static PIE section alignment", output_path);
+        return -1;
+    }
     text_file_offset = align_u64(header_size, tiny ? text_alignment : (text_alignment > 16ULL ? text_alignment : 16ULL));
     if (has_writable_segment) {
-        data_file_offset = align_u64(text_file_offset + text_size, tiny ? data_alignment : (data_alignment > 0x1000ULL ? data_alignment : 0x1000ULL));
+        data_file_offset = align_u64(text_file_offset + text_size, tiny || data_alignment > page_size ? data_alignment : page_size);
         bss_vaddr_offset = align_u64(data_file_offset + data_size, bss_alignment > 8ULL ? bss_alignment : 8ULL);
         file_size = data_file_offset + data_size;
         memory_size = bss_vaddr_offset + bss_size;
@@ -198,10 +208,6 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     if (file_size > LINKER_MAX_OUTPUT || memory_size > LINKER_MAX_MEMORY) {
         set_link_error(error_out, error_size, "linked executable exceeds native linker capacity", output_path);
         return -1;
-    }
-    padding_size = text_file_offset - header_size;
-    if (has_writable_segment && data_file_offset > text_file_offset + text_size) {
-        padding_size += data_file_offset - (text_file_offset + text_size);
     }
     output = (unsigned char *)rt_malloc((size_t)file_size);
     if (output == 0) {
@@ -240,6 +246,16 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         return -1;
     }
     entry = linker_globals[start_index].value;
+    if (machine == EM_AARCH64) {
+        const LinkDefinedSymbol *root = find_defined_symbol(entry_symbol);
+        const LinkSection *code = find_link_section_const(&linker_objects[root->object_index], read_u16(root->symbol + 6));
+        if (code == 0 || code->kind != LINK_SECTION_TEXT || !(code->flags & SHF_EXECINSTR) ||
+            (entry & 3ULL) != 0ULL || !range_valid(read_u64(root->symbol + 8), 4ULL, code->size)) {
+            set_link_error(error_out, error_size, "AArch64 entry must be an aligned instruction in executable text", entry_symbol);
+            rt_free(output);
+            return -1;
+        }
+    }
     if (static_pie && (entry < LINKER_BASE_VADDR + text_file_offset || entry >= LINKER_BASE_VADDR + text_file_offset + text_size ||
                        read_u16(find_defined_symbol(entry_symbol)->symbol + 6) == SHN_ABS)) {
         set_link_error(error_out, error_size, "static PIE needs a relative text entry", entry_symbol);
@@ -253,10 +269,9 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
     file_size = trim_trailing_zero_bytes(output, file_size, (!tiny && has_writable_segment) ? data_file_offset : header_size);
     if (!tiny && has_writable_segment && file_size == data_file_offset) {
         /* A pure zero-fill segment has no file bytes, including alignment padding. */
-        padding_size -= data_file_offset - (text_file_offset + text_size);
         file_size = text_file_offset + text_size;
     }
-    write_elf_header(output, entry, text_file_offset, text_size, data_file_offset, data_size, bss_size, file_size, memory_size, tiny, static_pie);
+    write_elf_header(output, machine, entry, text_file_offset, text_size, data_file_offset, data_size, bss_size, file_size, memory_size, tiny, static_pie);
 
     fd = platform_open_write(output_path, 0755U);
     if (fd < 0) {
@@ -298,6 +313,10 @@ static int link_elf64_x86_64_static_options(const char *const *object_paths,
         }
     }
     if (options != 0 && options->stats) {
+        uint64_t padding_size = text_file_offset - header_size;
+        if (has_writable_segment && (tiny || file_size > data_file_offset)) {
+            padding_size += data_file_offset - (text_file_offset + text_size);
+        }
         if (write_link_stats(1,
                              linker_objects,
                              object_count,
@@ -347,11 +366,12 @@ int compiler_link_static_options(const char *const *object_paths,
                                  size_t error_size) {
     CompilerLinkerTarget target = options != 0 ? options->target : COMPILER_LINKER_TARGET_ELF64_X86_64;
 
-    if (target == COMPILER_LINKER_TARGET_ELF64_X86_64) {
-        return link_elf64_x86_64_static_options(object_paths, object_count, output_path, options, error_out, error_size);
+    if (target == COMPILER_LINKER_TARGET_ELF64_X86_64 || target == COMPILER_LINKER_TARGET_ELF64_AARCH64) {
+        uint16_t machine = target == COMPILER_LINKER_TARGET_ELF64_AARCH64 ? EM_AARCH64 : EM_X86_64;
+        return link_elf64_static_options(machine, object_paths, object_count, output_path, options, error_out, error_size);
     }
     if (options->static_pie) {
-        set_link_error(error_out, error_size, "--static-pie requires ELF64 x86-64", output_path);
+        set_link_error(error_out, error_size, "--static-pie requires ELF64 x86-64 or AArch64", output_path);
         return -1;
     }
     if (target == COMPILER_LINKER_TARGET_MACHO64_AARCH64) {
@@ -370,7 +390,7 @@ int compiler_link_elf64_x86_64_static_options(const char *const *object_paths,
                                               const CompilerLinkerOptions *options,
                                               char *error_out,
                                               size_t error_size) {
-    return link_elf64_x86_64_static_options(object_paths, object_count, output_path, options, error_out, error_size);
+    return link_elf64_static_options(EM_X86_64, object_paths, object_count, output_path, options, error_out, error_size);
 }
 
 int compiler_link_elf64_x86_64_static(const char *const *object_paths, size_t object_count, const char *output_path, char *error_out, size_t error_size) {

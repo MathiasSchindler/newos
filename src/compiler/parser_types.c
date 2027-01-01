@@ -390,6 +390,13 @@ static int emit_pending_aggregate_layout(CompilerParser *parser, const CompilerT
     return 0;
 }
 
+void parser_name_anonymous_layout(CompilerType *type) {
+    if (!type->aggregate_layout_id || type->aggregate_name[0]) return;
+    rt_copy_string(type->aggregate_name, sizeof(type->aggregate_name), "__anon_");
+    rt_unsigned_to_string(type->aggregate_layout_id, type->aggregate_name + sizeof("__anon_") - 1U,
+                          sizeof(type->aggregate_name) - (sizeof("__anon_") - 1U));
+}
+
 int parser_emit_type_layout_notes(CompilerParser *parser, const CompilerType *type) {
     return emit_pending_aggregate_layout(parser, type);
 }
@@ -449,6 +456,12 @@ static int parse_aggregate_definition(CompilerParser *parser, CompilerType *type
             continue;
         }
 
+        /* A named member still needs its own layout when its type is an
+           untagged struct or union, unlike a promoted anonymous member. */
+        if (field_base.aggregate_layout_id && !field_base.aggregate_name[0]) {
+            parser_name_anonymous_layout(&field_base);
+            if (emit_pending_aggregate_layout(parser, &field_base)) return -1;
+        }
         for (;;) {
             CompilerDeclarator declarator;
             CompilerType member_type = field_base;

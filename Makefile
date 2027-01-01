@@ -181,6 +181,9 @@ COMPILER_SOURCES := $(shell grep -oE '"src/compiler/[^"]+\.c"' src/compiler/sour
 COMPILER_IMPL_INCLUDES := \
 	src/compiler/backend_internal.h \
 	src/compiler/ir_internal.h \
+	src/compiler/linker.h \
+	src/compiler/linker_internal.h \
+	src/compiler/object_writer.h \
 	src/compiler/object_writer_internal.h \
 	src/compiler/parser_internal.h \
 	src/compiler/targets/target_info.h
@@ -344,8 +347,12 @@ benchmark-loader:
 endif
 
 test-selfhost: selfhost
+ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+	python3 tests/compiler/differential.py "$(SELFHOST_BUILD_DIR)/ncc" --project-link
+else
 	NEWOS_INCEPTION_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" sh ./tests/suites/inception.sh
 	NEWOS_TEST_BUILD_DIR="$(abspath $(SELFHOST_BUILD_DIR))" PHASE1_JOBS=1 sh ./tests/phase1/run_phase1_tests.sh tools/compiler/native
+endif
 
 ifeq ($(STATIC_PIE),1)
 test-static-pie: freestanding test-selfhost
@@ -443,9 +450,25 @@ else
 endif
 endif
 
+ifeq ($(LOCAL_MACOS_FREESTANDING),1)
+MACOS_BOOTSTRAP_ADAPTERS := freestanding newlinker_runtime iokit
+MACOS_SELFHOST_GROUPS := HASH GIT TLS AWK ARCHIVE IMAGE PGP PGPQUERY PDF XML SSH SSHD HTTPD SHELL MAIL MAKE SERVICE USB
+$(SELFHOST_BUILD_DIR)/bootstrap/%.o: src/platform/macos/%.c $(wildcard src/platform/macos/*.h src/arch/aarch64/macos/*.h) $(SHARED_DEPS)
+	@mkdir -p "$(@D)"
+	$(MACOS_FREESTANDING_CC) $(filter-out -flto,$(MACOS_CFLAGS)) -Isrc/shared -Isrc/compiler -Isrc/platform/macos -Isrc/arch/aarch64/macos -c $< -o $@
+
+selfhost: $(MACOS_BUILD_DIR)/ncc $(addprefix $(SELFHOST_BUILD_DIR)/bootstrap/,$(addsuffix .o,$(MACOS_BOOTSTRAP_ADAPTERS)))
+	@python3 scripts/selfhost-macos.py "$<" "$(SELFHOST_BUILD_DIR)" \
+		--adapters $(filter %.o,$^) \
+		--compiler "$(COMPILER_SOURCES) $(LINKER_SIGNING_SOURCE) src/shared/compression/lzss.c" \
+		--runtime "$(MACOS_PLATFORM_SOURCES)" --tools "$(MACOS_FREESTANDING_TOOLS)" \
+		--group "$(MACOS_FREESTANDING_TUI_TOOLS)" "$(MACOS_FREESTANDING_EDITOR_SOURCES)" \
+		$(foreach group,$(MACOS_SELFHOST_GROUPS),--group "$(MACOS_FREESTANDING_$(group)_TOOLS)" "$(MACOS_FREESTANDING_$(group)_SOURCES)")
+else
 selfhost: $(DEFAULT_HOST_BUILD_DIR)/ncc $(DEFAULT_HOST_BUILD_DIR)/linker
 	@if [ "$(HOST_OS_NAME)-$(HOST_ARCH_NAME)" != "linux-x86_64" ]; then echo "selfhost: static no-libc self-hosting currently requires Linux/x86-64" >&2; exit 1; fi
 	@WORK="$(abspath $(SELFHOST_BUILD_DIR))" LINKER="$(abspath $(DEFAULT_HOST_BUILD_DIR)/linker)" NEWLINKER_CC="$(abspath $(DEFAULT_HOST_BUILD_DIR)/ncc)" NEWLINKER_AS="$${NEWLINKER_AS:-cc}" PARALLEL_JOBS="$(PARALLEL_JOBS)" TOOLS="$(TOOLS)" bash scripts/build-freestanding-newlinker.sh
+endif
 
 selfhost-hosted: $(DEFAULT_HOST_BUILD_DIR)/ncc
 	+@$(MAKE) --no-print-directory BUILD_DIR="$(SELFHOST_HOSTED_BUILD_DIR)" CC="$(abspath $(DEFAULT_HOST_BUILD_DIR)/ncc)" CFLAGS="$(CFLAGS) $(SELFHOST_SIZE_FLAGS)" HOST_PLATFORM_SOURCES="$(SELFHOST_PLATFORM_SOURCES)" NEWOS_NCC_LINKER="$${NEWOS_NCC_LINKER:-cc}" host

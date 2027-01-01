@@ -150,20 +150,20 @@ static int grow_rela_sections(LinkObject *object) {
     return 0;
 }
 
-static void remember_section(LinkObject *object, uint16_t index) {
+static int remember_section(LinkObject *object, uint16_t index) {
     const unsigned char *section = section_header(object, index);
     uint32_t type;
     uint64_t flags;
 
     if (section == 0) {
-        return;
+        return -1;
     }
     type = read_u32(section + 4);
     flags = read_u64(section + 8);
     if ((flags & SHF_ALLOC) != 0ULL && (type == SHT_PROGBITS || type == SHT_NOBITS)) {
         LinkSection *link_section;
         if (grow_sections(object) != 0) {
-            return;
+            return -1;
         }
         link_section = &object->sections[object->section_count++];
 
@@ -194,7 +194,7 @@ static void remember_section(LinkObject *object, uint16_t index) {
     if (type == SHT_RELA) {
         LinkRelaSection *rela;
         if (grow_rela_sections(object) != 0) {
-            return;
+            return -1;
         }
         rela = &object->rela_sections[object->rela_section_count++];
 
@@ -235,9 +235,10 @@ static void remember_section(LinkObject *object, uint16_t index) {
         object->rela_data_size = read_u64(section + 32);
         object->rela_data_entsize = read_u64(section + 56);
     }
+    return 0;
 }
 
-static int parse_loaded_object(LinkObject *object, const char *path, unsigned char *file, size_t size, char *error_out, size_t error_size) {
+static int parse_loaded_object(LinkObject *object, const char *path, unsigned char *file, size_t size, uint16_t machine, char *error_out, size_t error_size) {
     uint16_t section_index;
     size_t link_section_index;
     size_t rela_section_index;
@@ -249,22 +250,56 @@ static int parse_loaded_object(LinkObject *object, const char *path, unsigned ch
     if (looks_like_macho64_object(object->file, object->size)) {
         return parse_macho64_aarch64_object_boundary(object->file, object->size, path, error_out, error_size);
     }
-    if (object->size < ELF64_EHDR_SIZE || object->file[0] != 0x7fU || object->file[1] != 'E' || object->file[2] != 'L' || object->file[3] != 'F' ||
-        object->file[4] != ELFCLASS64 || object->file[5] != ELFDATA2LSB || read_u16(object->file + 16) != ET_REL || read_u16(object->file + 18) != EM_X86_64) {
+    if (size < ELF64_EHDR_SIZE || file[0] != 0x7fU || file[1] != 'E' || file[2] != 'L' || file[3] != 'F' ||
+        file[4] != ELFCLASS64 || file[5] != ELFDATA2LSB || read_u16(file + 16) != ET_REL) {
         set_link_error(error_out, error_size, "unsupported object format", path);
+        return -1;
+    }
+    if (read_u16(file + 18) != machine) {
+        set_link_error(error_out, error_size, machine == EM_AARCH64 ? "expected ELF64 AArch64 object" : "expected ELF64 x86-64 object", path);
+        return -1;
+    }
+    object->machine = machine;
+    if (machine == EM_AARCH64 && (file[6] != EV_CURRENT || read_u32(file + 20) != EV_CURRENT ||
+                                  read_u32(file + 48) != 0U || read_u16(file + 52) != ELF64_EHDR_SIZE)) {
+        set_link_error(error_out, error_size, "unsupported AArch64 ELF header", path);
         return -1;
     }
     object->shoff = read_u64(object->file + 40);
     object->shentsize = read_u16(object->file + 58);
     object->shnum = read_u16(object->file + 60);
     object->shstrndx = read_u16(object->file + 62);
-    if (object->shnum == 0 || object->shstrndx >= object->shnum || !range_valid(object->shoff, (uint64_t)object->shnum * object->shentsize, object->size)) {
+    if (object->shnum == 0 || object->shentsize < ELF64_SHDR_SIZE || object->shstrndx >= object->shnum ||
+        !range_valid(object->shoff, (uint64_t)object->shnum * object->shentsize, object->size)) {
         set_link_error(error_out, error_size, "invalid section table in object", path);
         return -1;
     }
 
     for (section_index = 1U; section_index < object->shnum; ++section_index) {
-        remember_section(object, section_index);
+        if (machine == EM_AARCH64) {
+            const unsigned char *header = section_header(object, section_index);
+            uint32_t type = read_u32(header + 4);
+            uint64_t flags = read_u64(header + 8);
+            if (type == SHT_REL || (flags & SHF_TLS) != 0ULL ||
+                ((flags & SHF_EXECINSTR) && ((flags & SHF_WRITE) || type == SHT_NOBITS)) ||
+                ((flags & SHF_ALLOC) && type != SHT_PROGBITS && type != SHT_NOBITS)) {
+                set_link_error(error_out, error_size, "unsupported AArch64 section", section_name(object, section_index));
+                return -1;
+            }
+            if (type == SHT_RELA) {
+                uint32_t index = read_u32(header + 44);
+                if (index == 0U || index >= object->shnum || find_rela_section_const(object, (uint16_t)index) != 0) {
+                    set_link_error(error_out, error_size, "invalid AArch64 relocation target", path);
+                    return -1;
+                }
+                /* Non-allocated debug records do not contribute to a stripped executable. */
+                if (!(read_u64(section_header(object, (uint16_t)index) + 8) & SHF_ALLOC)) continue;
+            }
+        }
+        if (remember_section(object, section_index) != 0) {
+            set_link_error(error_out, error_size, "failed to load object section", path);
+            return -1;
+        }
     }
     if (object->section_count == 0 || object->symtab_index == 0 || object->strtab_index == 0 || object->symtab_entsize < ELF64_SYM_SIZE) {
         for (section_index = 1U; section_index < object->shnum; ++section_index) {
@@ -278,7 +313,18 @@ static int parse_loaded_object(LinkObject *object, const char *path, unsigned ch
         return -1;
     }
     for (link_section_index = 0U; link_section_index < object->section_count; ++link_section_index) {
-        if (object->sections[link_section_index].type != SHT_NOBITS && !range_valid(object->sections[link_section_index].offset, object->sections[link_section_index].size, object->size)) {
+        LinkSection *section = &object->sections[link_section_index];
+        if (machine == EM_AARCH64) {
+            if (section->size > LINKER_MAX_MEMORY || section->align > LINKER_BASE_VADDR ||
+                (section->align & (section->align - 1ULL)) != 0ULL) {
+                set_link_error(error_out, error_size, "invalid AArch64 section size or alignment", path);
+                return -1;
+            }
+            if ((section->flags & SHF_EXECINSTR) && section->align < 4ULL) {
+                section->align = 4ULL;
+            }
+        }
+        if (section->type != SHT_NOBITS && !range_valid(section->offset, section->size, size)) {
             set_link_error(error_out, error_size, "object section extends past end of file", path);
             return -1;
         }
@@ -288,12 +334,25 @@ static int parse_loaded_object(LinkObject *object, const char *path, unsigned ch
         set_link_error(error_out, error_size, "object section extends past end of file", path);
         return -1;
     }
+    if (machine == EM_AARCH64 &&
+        (object->symtab_entsize != ELF64_SYM_SIZE || object->symtab_size % ELF64_SYM_SIZE != 0ULL ||
+         read_u32(section_header(object, object->symtab_index) + 40) != object->strtab_index ||
+         !object->strtab_size || file[object->strtab_offset + object->strtab_size - 1ULL] != 0)) {
+        set_link_error(error_out, error_size, "invalid AArch64 symbol table", path);
+        return -1;
+    }
     for (rela_section_index = 0U; rela_section_index < object->rela_section_count; ++rela_section_index) {
-        if (!range_valid(object->rela_sections[rela_section_index].offset, object->rela_sections[rela_section_index].size, object->size)) {
+        const LinkRelaSection *rela = &object->rela_sections[rela_section_index];
+        if (machine == EM_AARCH64 && (rela->entsize != ELF64_RELA_SIZE || rela->size % ELF64_RELA_SIZE != 0ULL ||
+                                      read_u32(section_header(object, rela->index) + 40) != object->symtab_index)) {
+            set_link_error(error_out, error_size, "invalid AArch64 relocation table", path);
+            return -1;
+        }
+        if (!range_valid(rela->offset, rela->size, size)) {
             set_link_error(error_out, error_size, "object section extends past end of file", path);
             return -1;
         }
-        if (object->rela_sections[rela_section_index].entsize < ELF64_RELA_SIZE) {
+        if (rela->entsize < ELF64_RELA_SIZE) {
             set_link_error(error_out, error_size, "unsupported relocation entry size", path);
             return -1;
         }
@@ -340,7 +399,7 @@ int read_file_alloc(const char *path, size_t capacity, unsigned char **file_out,
     return 0;
 }
 
-int load_object(LinkObject *object, const char *path, char *error_out, size_t error_size) {
+int load_object(LinkObject *object, const char *path, uint16_t machine, char *error_out, size_t error_size) {
     unsigned char *file;
     size_t size;
     LinkLtoKind kind;
@@ -350,11 +409,15 @@ int load_object(LinkObject *object, const char *path, char *error_out, size_t er
     }
     kind = detect_lto_ir_kind(file, size);
     if (kind != LINK_LTO_NONE) {
-        set_link_error(error_out, error_size, kind == LINK_LTO_GCC ? "GCC LTO IR object; add --lto-cc=gcc to enable transparent prelink" : "LLVM/Clang LTO bitcode object; add --lto-cc=clang to enable transparent prelink", path);
+        if (machine == EM_AARCH64) {
+            set_link_error(error_out, error_size, "LTO prelink is unavailable for ELF64 AArch64", path);
+        } else {
+            set_link_error(error_out, error_size, kind == LINK_LTO_GCC ? "GCC LTO IR object; add --lto-cc=gcc to enable transparent prelink" : "LLVM/Clang LTO bitcode object; add --lto-cc=clang to enable transparent prelink", path);
+        }
         rt_free(file);
         return -1;
     }
-    return parse_loaded_object(object, path, file, size, error_out, error_size);
+    return parse_loaded_object(object, path, file, size, machine, error_out, error_size);
 }
 
 static unsigned long long parse_ar_decimal_field(const unsigned char *field, size_t field_size) {
@@ -403,7 +466,7 @@ static void copy_ar_string_table_name(char *buffer, size_t buffer_size, const un
     buffer[i] = '\0';
 }
 
-int load_archive(const char *path, LinkObject *objects, size_t *object_count, char *error_out, size_t error_size) {
+int load_archive(const char *path, LinkObject *objects, size_t *object_count, uint16_t machine, char *error_out, size_t error_size) {
     unsigned char *archive;
     const unsigned char *string_table = 0;
     size_t archive_size;
@@ -503,7 +566,7 @@ int load_archive(const char *path, LinkObject *objects, size_t *object_count, ch
             object_name[used++] = ')';
             object_name[used] = '\0';
         }
-        if (parse_loaded_object(&objects[*object_count], object_name, archive + data_offset, data_size, error_out, error_size) != 0) {
+        if (parse_loaded_object(&objects[*object_count], object_name, archive + data_offset, data_size, machine, error_out, error_size) != 0) {
             rt_free(archive);
             return -1;
         }

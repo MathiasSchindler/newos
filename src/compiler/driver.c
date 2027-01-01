@@ -44,6 +44,11 @@ typedef struct {
 } CompilerLtoRenameMap;
 
 typedef struct {
+    unsigned int assemblies;
+    unsigned int links;
+} ExternalTools;
+
+typedef struct {
     const char *program_name;
     const char *input_path;
     const char *output_path;
@@ -66,6 +71,9 @@ typedef struct {
     int lto;
     unsigned int disabled_optimizations;
     int time_report;
+    int strict_integrated;
+    int toolchain_report;
+    ExternalTools *external;
     char include_dirs[COMPILER_MAX_INCLUDE_DIRS][COMPILER_PATH_CAPACITY];
     size_t include_dir_count;
     const char *extra_link_args[COMPILER_MAX_EXTRA_LINK_ARGS];
@@ -162,6 +170,10 @@ static void apply_native_linker_option_token(CompilerLinkerOptions *link_options
     }
     if (text_equals(token, "--static-pie")) {
         link_options->static_pie = 1;
+        return;
+    }
+    if (text_equals(token, "--macho-compact")) {
+        link_options->macho_compact = 1;
         return;
     }
     if (text_equals(token, "--separate-code") || text_equals(token, "--page-align")) {
@@ -289,7 +301,9 @@ static void configure_native_linker_options(const CompilerOptions *options,
     size_t i;
 
     rt_memset(link_options, 0, sizeof(*link_options));
-    link_options->target = COMPILER_LINKER_TARGET_ELF64_X86_64;
+    link_options->target = options->target == COMPILER_TARGET_LINUX_AARCH64 ? COMPILER_LINKER_TARGET_ELF64_AARCH64 :
+                           options->target == COMPILER_TARGET_MACOS_AARCH64 ? COMPILER_LINKER_TARGET_MACHO64_AARCH64 :
+                           COMPILER_LINKER_TARGET_ELF64_X86_64;
 
     for (i = 0; i < options->extra_link_arg_count; ++i) {
         apply_native_wl_arg(link_options, entry_buffer, entry_buffer_size, lto_cc_buffer, lto_cc_buffer_size,
@@ -337,7 +351,7 @@ static int parse_target(const char *text, CompilerTarget *target_out) {
 }
 
 static void write_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-o OUTPUT] FILE...");
+    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [-I DIR] [-DNAME=VALUE] [-c] [--compile-manifest FILE] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-o OUTPUT] FILE...");
     rt_write_cstr(2, "Targets: ");
     compiler_target_write_names(2);
     rt_write_char(2, '\n');
@@ -1226,6 +1240,8 @@ static CompilerLtoBuildStatus compile_c_inputs_to_lto_object(
         return COMPILER_LTO_BUILD_FAILED;
     }
     compiler_object_writer_init(&writer);
+    writer.strict_integrated = options->strict_integrated;
+    writer.external_assemblies = &options->external->assemblies;
     if (compiler_object_write_target(&writer, options->target, &combined_ir, fd, options->function_sections, options->data_sections) != 0) {
         (void)platform_close(fd);
         (void)platform_remove_file(path_buffer);
@@ -1244,13 +1260,34 @@ static CompilerLtoBuildStatus compile_c_inputs_to_lto_object(
     return COMPILER_LTO_BUILD_OK;
 }
 
+static int assemble_input(const CompilerOptions *options, const char *input_path, int fd) {
+    static CompilerSource source;
+    CompilerObjectWriter writer;
+    compiler_object_writer_init(&writer);
+    if (ends_with(input_path, ".S")) {
+        CompilerPreprocessor preprocessor;
+        if (configure_preprocessor(&preprocessor, options) ||
+            compiler_preprocess_file(&preprocessor, input_path, &source)) {
+            write_preprocessor_error(options->program_name, &preprocessor);
+            return 1;
+        }
+    } else if (compiler_load_source(input_path, &source)) {
+        tool_write_error(options->program_name, "failed to read assembly source ", input_path);
+        return 1;
+    }
+    if (compiler_object_assemble(&writer, options->target, &source, fd)) {
+        tool_write_error(options->program_name, compiler_object_writer_error_message(&writer), "");
+        return 1;
+    }
+    return 0;
+}
+
 static int assemble_input_to_object(
     const CompilerOptions *options,
     const char *input_path,
     char *path_buffer,
     size_t path_buffer_size
 ) {
-    CompilerObjectWriter writer;
     int fd;
 
     fd = platform_create_temp_file(path_buffer, path_buffer_size, "/tmp/newos-ncc-asmobj-", 0600U);
@@ -1259,10 +1296,9 @@ static int assemble_input_to_object(
         return 1;
     }
 
-    if (options->target != COMPILER_TARGET_LINUX_X86_64 || compiler_object_assemble_elf64_x86_64(&writer, input_path, fd) != 0) {
+    if (assemble_input(options, input_path, fd)) {
         (void)platform_close(fd);
         (void)platform_remove_file(path_buffer);
-        tool_write_error(options->program_name, compiler_object_writer_error_message(&writer), "");
         return 1;
     }
     if (platform_close(fd) != 0) {
@@ -1275,7 +1311,7 @@ static int assemble_input_to_object(
 }
 
 static int can_use_native_static_linker(const CompilerOptions *options) {
-    return options->target == COMPILER_TARGET_LINUX_X86_64 && options->no_stdlib && options->static_link;
+    return options->no_stdlib && (options->static_link || options->target == COMPILER_TARGET_MACOS_AARCH64);
 }
 
 static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *options) {
@@ -1304,6 +1340,10 @@ static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *
                                     native_lto_cc, sizeof(native_lto_cc),
                                     native_symbol_order, sizeof(native_symbol_order),
                                     native_call_graph_profile, sizeof(native_call_graph_profile));
+    if (options->strict_integrated && link_options.lto_cc) {
+        tool_write_error(options->program_name, "--strict-integrated forbids external LTO prelinking", "");
+        return 1;
+    }
 
     if (options->lto && count_c_inputs(options) > 1U) {
         CompilerLtoBuildStatus lto_status = compile_c_inputs_to_lto_object(options, temp_paths[temp_count], sizeof(temp_paths[temp_count]));
@@ -1353,7 +1393,7 @@ static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *
         object_paths[object_count++] = temp_paths[temp_count++];
     }
 
-    if (compiler_link_elf64_x86_64_static_options(object_paths, object_count, output_path, &link_options, error, sizeof(error)) != 0) {
+    if (compiler_link_static_options(object_paths, object_count, output_path, &link_options, error, sizeof(error)) != 0) {
         cleanup_temp_paths(temp_paths, temp_count);
         tool_write_error(options->program_name, error[0] != '\0' ? error : "native link failed", "");
         return 1;
@@ -1378,6 +1418,11 @@ static DRIVER_NOINLINE int link_executable_output(const CompilerOptions *options
 
     if (can_use_native_static_linker(options)) {
         return link_executable_output_native(options);
+    }
+    if (options->strict_integrated) {
+        tool_write_error(options->program_name, "--strict-integrated forbids external linking; supply startup objects and -nostdlib",
+                         options->target == COMPILER_TARGET_MACOS_AARCH64 ? "" : " -static");
+        return 1;
     }
 
     rt_memset(temp_paths, 0, sizeof(temp_paths));
@@ -1454,6 +1499,7 @@ static DRIVER_NOINLINE int link_executable_output(const CompilerOptions *options
     append_link_arg(argv, &argc, sizeof(argv) / sizeof(argv[0]), output_path);
     argv[argc] = 0;
 
+    ++options->external->links;
     if (platform_spawn_process(argv, -1, -1, 0, 0, 0, &pid) != 0) {
         cleanup_temp_paths(temp_paths, temp_count);
         tool_write_error(options->program_name, "failed to invoke linker driver for ", target_name(options->target));
@@ -1558,6 +1604,14 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         }
         if (text_equals(arg, "-fno-constant-propagation")) {
             options->disabled_optimizations |= COMPILER_DISABLE_PROPAGATION;
+            continue;
+        }
+        if (text_equals(arg, "--strict-integrated")) {
+            options->strict_integrated = 1;
+            continue;
+        }
+        if (text_equals(arg, "--toolchain-report")) {
+            options->toolchain_report = 1;
             continue;
         }
         if (text_equals(arg, "--time") || text_equals(arg, "-ftime-report")) {
@@ -1940,6 +1994,20 @@ static int parse_translation_unit(const CompilerOptions *options) {
 
     output_path = pick_output_path(options, derived_output_path, sizeof(derived_output_path));
 
+    if (options->compile_only && is_assembly_input(options->input_path)) {
+        int fd = output_path ? platform_open_write(output_path, 0644U) : 1;
+        if (fd < 0) {
+            tool_write_error(options->program_name, "cannot open output ", output_path);
+            return 1;
+        }
+        int result = assemble_input(options, options->input_path, fd);
+        if (output_path && platform_close(fd)) {
+            tool_write_error(options->program_name, "failed to close output file ", output_path);
+            return 1;
+        }
+        return result;
+    }
+
     if ((options->compile_only || options->emit_assembly) && (options->dump_ast || options->dump_ir)) {
         tool_write_error(options->program_name, "cannot combine dump modes with ", "-c or -S");
         return 1;
@@ -2030,6 +2098,8 @@ static int parse_translation_unit(const CompilerOptions *options) {
 
     if (options->compile_only) {
         compiler_object_writer_init(&object_writer);
+        object_writer.strict_integrated = options->strict_integrated;
+        object_writer.external_assemblies = &options->external->assemblies;
         if (compiler_object_write_target(&object_writer, options->target, &parser.ir, out_fd, options->function_sections, options->data_sections) != 0) {
             if (should_close) {
                 (void)platform_close(out_fd);
@@ -2164,48 +2234,39 @@ static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *option
     return status;
 }
 
-static DRIVER_NOINLINE int run_compiler(int argc, char **argv) {
-    CompilerOptions options;
+static DRIVER_NOINLINE int run_compiler(const CompilerOptions *options) {
     size_t i;
-    int parse_result = parse_options(argc, argv, &options);
 
-    if (parse_result == 1 || parse_result == 2) {
-        return 0;
-    }
-    if (parse_result != 0) {
-        return 1;
-    }
-
-    if (options.compile_manifest_path != 0) {
-        if (options.output_path != 0 || options.preprocess_only || options.dump_tokens || options.dump_ast || options.dump_ir || options.emit_assembly || options.syntax_only) {
-            tool_write_error(options.program_name, "--compile-manifest only supports object compilation", "");
+    if (options->compile_manifest_path != 0) {
+        if (options->output_path != 0 || options->preprocess_only || options->dump_tokens || options->dump_ast || options->dump_ir || options->emit_assembly || options->syntax_only) {
+            tool_write_error(options->program_name, "--compile-manifest only supports object compilation", "");
             return 1;
         }
-        return compile_manifest_inputs(&options);
+        return compile_manifest_inputs(options);
     }
 
-    if ((options.preprocess_only || options.dump_tokens || options.dump_ast || options.dump_ir) && options.input_count > 1U) {
-        tool_write_error(options.program_name, "this mode currently accepts only one input file: ", options.input_paths[1]);
+    if ((options->preprocess_only || options->dump_tokens || options->dump_ast || options->dump_ir) && options->input_count > 1U) {
+        tool_write_error(options->program_name, "this mode currently accepts only one input file: ", options->input_paths[1]);
         return 1;
     }
 
-    if ((options.compile_only || options.emit_assembly) && options.output_path != 0 && options.input_count > 1U) {
-        tool_write_error(options.program_name, "cannot use -o when compiling multiple input files with ", options.compile_only ? "-c" : "-S");
+    if ((options->compile_only || options->emit_assembly) && options->output_path != 0 && options->input_count > 1U) {
+        tool_write_error(options->program_name, "cannot use -o when compiling multiple input files with ", options->compile_only ? "-c" : "-S");
         return 1;
     }
 
-    if (options.preprocess_only) {
-        return emit_preprocessed_output(&options);
+    if (options->preprocess_only) {
+        return emit_preprocessed_output(options);
     }
 
-    if (options.dump_tokens) {
-        return dump_tokens(&options);
+    if (options->dump_tokens) {
+        return dump_tokens(options);
     }
 
-    if (options.compile_only || options.emit_assembly || options.syntax_only || options.dump_ast || options.dump_ir) {
-        for (i = 0; i < options.input_count; ++i) {
-            CompilerOptions per_input = options;
-            per_input.input_path = options.input_paths[i];
+    if (options->compile_only || options->emit_assembly || options->syntax_only || options->dump_ast || options->dump_ir) {
+        for (i = 0; i < options->input_count; ++i) {
+            CompilerOptions per_input = *options;
+            per_input.input_path = options->input_paths[i];
             if (parse_translation_unit(&per_input) != 0) {
                 return 1;
             }
@@ -2213,7 +2274,7 @@ static DRIVER_NOINLINE int run_compiler(int argc, char **argv) {
         return 0;
     }
 
-    return link_executable_output(&options);
+    return link_executable_output(options);
 }
 
 int compiler_main(int argc, char **argv) {
@@ -2225,5 +2286,18 @@ int compiler_main(int argc, char **argv) {
         write_usage(tool_base_name(argv[0]));
         return 0;
     }
-    return run_compiler(argc, argv);
+    CompilerOptions options;
+    ExternalTools external = {0};
+    int parsed = parse_options(argc, argv, &options);
+    if (parsed != 0) return parsed == 1 || parsed == 2 ? 0 : 1;
+    options.external = &external;
+    int result = run_compiler(&options);
+    if (options.toolchain_report) {
+        rt_write_cstr(2, "ncc external_assemblies=");
+        rt_write_uint(2, external.assemblies);
+        rt_write_cstr(2, " external_links=");
+        rt_write_uint(2, external.links);
+        rt_write_char(2, '\n');
+    }
+    return result;
 }

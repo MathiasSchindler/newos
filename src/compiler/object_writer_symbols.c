@@ -73,6 +73,7 @@ int object_writer_get_symbol(ObjectAssembler *assembler, const char *name) {
     index = (unsigned int)assembler->symbol_count;
     rt_copy_string(assembler->symbols[index].name, sizeof(assembler->symbols[index].name), name);
     assembler->symbols[index].section = OBJECT_SECTION_NONE;
+    assembler->symbols[index].fragment = 0;
     assembler->symbols[index].offset = 0;
     assembler->symbols[index].defined = 0;
     assembler->symbols[index].global = 0;
@@ -129,6 +130,7 @@ int object_writer_add_label(ObjectAssembler *assembler, const char *name, Object
 
     if (existing >= 0) {
         assembler->labels[existing].section = section;
+        assembler->labels[existing].fragment = assembler->active[section];
         assembler->labels[existing].offset = offset;
         return 0;
     }
@@ -140,6 +142,7 @@ int object_writer_add_label(ObjectAssembler *assembler, const char *name, Object
 
     rt_copy_string(assembler->labels[assembler->label_count].name, sizeof(assembler->labels[assembler->label_count].name), name);
     assembler->labels[assembler->label_count].section = section;
+    assembler->labels[assembler->label_count].fragment = assembler->active[section];
     assembler->labels[assembler->label_count].offset = offset;
     remember_label_index(assembler, name, (unsigned int)assembler->label_count);
     assembler->label_count += 1U;
@@ -154,6 +157,7 @@ int object_writer_add_fixup(ObjectAssembler *assembler, const char *name, size_t
 
     rt_copy_string(assembler->fixups[assembler->fixup_count].name, sizeof(assembler->fixups[assembler->fixup_count].name), name);
     assembler->fixups[assembler->fixup_count].offset = offset;
+    assembler->fixups[assembler->fixup_count].fragment = assembler->active[OBJECT_SECTION_TEXT];
     assembler->fixups[assembler->fixup_count].type = type;
     assembler->fixups[assembler->fixup_count].addend = addend;
     assembler->fixup_count += 1U;
@@ -168,6 +172,7 @@ int object_writer_add_relocation(ObjectAssembler *assembler, ObjectSection secti
 
     assembler->relocs[assembler->reloc_count].offset = offset;
     assembler->relocs[assembler->reloc_count].section = section;
+    assembler->relocs[assembler->reloc_count].fragment = assembler->active[section];
     assembler->relocs[assembler->reloc_count].type = type;
     assembler->relocs[assembler->reloc_count].addend = addend;
     rt_copy_string(assembler->relocs[assembler->reloc_count].name, sizeof(assembler->relocs[assembler->reloc_count].name), name);
