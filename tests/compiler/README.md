@@ -16,7 +16,9 @@ or `REFERENCE_CC=gcc` to select another native reference. Set
 `NEWOS_TEST_BUILD_DIR` to test a different project binary tree.
 
 The runner compares exit status, stdout and stderr for focused and seeded C
-programs. It checks the normal pipeline and disables inlining and local
+programs. It also uses a pseudo-terminal to check that `ncc` does not
+implicitly read interactive stdin or send binary objects to a terminal.
+It checks the normal pipeline and disables inlining and local
 constant propagation separately and together. Cases cover switch control
 flow, pointer arithmetic, inlining, static initializers, `sizeof`, by-value
 aggregates, mixed scalar conversions, volatile reads and narrowing. Branch
@@ -43,6 +45,9 @@ tool smoke tests use the project's startup assembly and runtime.
 
 Run `make test-phase1 PHASE1_FILTER='tools/compiler/frontend tools/compiler/codegen tools/compiler/native'`
 after a freestanding build for driver, object and native linkage coverage.
+The frontend group compares piped and file-based compilation, including
+byte-identical assembly and objects for all three targets. The native group
+links and runs C supplied on stdin.
 The codegen group also compiles with an empty assembler search path and
 compares manifest output against a fresh invocation to detect stale state.
 The AArch64 checks cover stack-free integer loops, scaled and updating

@@ -7,7 +7,7 @@ ncc - self-hosting C compiler for the project toolchain
 ## SYNOPSIS
 
 ```
-ncc [OPTIONS] FILE...
+ncc [OPTIONS] [-x c] [-o OUTPUT|-] [FILE|- ...]
 ncc [OPTIONS] [-c|-S|-fsyntax-only] --compile-manifest FILE
 ```
 
@@ -23,6 +23,37 @@ The compiler is structured so the lexer, parser, semantic analysis, and IR stay
 target-neutral while target-specific ABI, symbol-format, and object-format
 choices are isolated in the backend and target-description layers under
 `src/compiler`.
+
+## STANDARD INPUT AND OUTPUT
+
+With no input files, `ncc` reads C source from a pipe or redirected stdin.
+If stdin is a terminal, it prints usage and exits instead of waiting for
+input. A positional `-` explicitly reads C from stdin, even at a terminal.
+Enter EOF to finish interactive input. Quoted includes start in the current
+directory. No temporary C file is needed.
+
+For a single stdin input, the defaults are:
+
+| Invocation | Result |
+| --- | --- |
+| `ncc`, `ncc -` or `ncc -S` | Assembly on stdout |
+| `ncc -E` | Preprocessed C on stdout |
+| `ncc --dump-tokens`, `--dump-ast` or `--dump-ir` | Selected stage on stdout |
+| `ncc -fsyntax-only` | Exit status and diagnostics, no compiled output |
+| `ncc -c` | Binary object on stdout; redirect it to a file or pipe |
+| `ncc -o program` | Compile and link a named executable using normal linker rules |
+
+`-o FILE` with a stage option saves that stage's output instead. `-o -`
+explicitly selects stdout for non-linking output, including for named
+inputs. Object output to a terminal is refused. Diagnostics, timing and
+toolchain reports go to stderr.
+
+Named input files retain their usual defaults: link to `a.out`, or derive
+`.s` and `.o` filenames with `-S` and `-c`. A positional `-` may appear
+once among other inputs, for example to link piped C with a named object.
+Mixed links containing stdin compile each C input separately even with
+`-flto`, because a fallback from combined compilation cannot rewind a pipe.
+Executable links require a named output, not `-o -`.
 
 ## CURRENT CAPABILITIES
 
@@ -76,20 +107,24 @@ an individual pass and compare `--dump-ir` or the executable's result.
 - `-E`, `--preprocess` — stop after preprocessing and write preprocessed output
 - `-S`, `--emit-asm` — compile to assembly output
 - `-c` — compile to object file without linking
+- `-x c`, `-xc` — treat subsequent inputs as C regardless of suffix.
+  Stdin already defaults to C; no other `-x` language is supported.
 - `-ffunction-sections`, `-fdata-sections` — preserve separate functions
   or data for dead stripping. On Darwin either enables the single Mach-O
   subsections flag. Use `-fno-function-sections -fno-data-sections` to
   produce an indivisible object
 - `--compile-manifest FILE` — compile a stream of translation units; `-`
-  reads the manifest from standard input. Object mode is the default.
+  reads the manifest, **not C source**, from standard input. Object mode
+  is the default.
   For `-c` and `-S`, give an input path and output path per line, separated
   by a tab or spaces. With `-fsyntax-only`, give just an input path per line.
   Blank lines and lines beginning with `#` are ignored. Do not combine a
-  manifest with positional inputs, `-o`, preprocessing or dump modes.
+  manifest with positional inputs, `-x`, `-o`, preprocessing or dump modes.
+  A manifest read from stdin cannot also use stdin as a source.
   Processing stops at the first error; earlier outputs are retained.
 - `--time`, `-ftime-report` — report preprocessing, parsing, optimization,
   output and total compiler time in microseconds on stderr for each C input
-- `-o FILE` — write output to FILE
+- `-o FILE` — write output to FILE; use `-o -` for stdout without linking
 - `-I DIR` — add an include search directory
 - `-DNAME[=VALUE]` — define a preprocessor macro
 - `--dump-tokens`, `--dump-ast`, `--dump-ir` — print intermediate compiler
@@ -153,6 +188,25 @@ an individual pass and compare `--dump-ir` or the executable's result.
   are not loader-free ELF binaries. See `build(7)` for bootstrap requirements
 
 ## EXAMPLES
+
+Inspect a small function without creating any source or assembly files:
+
+```sh
+echo 'int answer(void) { return 6 * 7; }' | ncc
+echo 'int answer(void) { return 6 * 7; }' | ncc --dump-ir
+echo 'unsigned f(unsigned x) { return x / 10; }' | ncc --target linux-x86_64 -S
+echo 'int square(int x) { return x*x; }' | ncc -x c -S -o - -
+```
+
+Stream an object, save one, or link an executable on a supported host:
+
+```sh
+echo 'int answer(void) { return 42; }' | ncc -c | hexdump -C
+echo 'int answer(void) { return 42; }' | ncc -c -o answer.o
+echo 'int main(void) { return 42; }' | ncc -o answer
+```
+
+With named sources:
 
 ```
 ncc -E -I include -DDEBUG=1 hello.c

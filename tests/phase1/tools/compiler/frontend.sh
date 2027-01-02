@@ -34,6 +34,57 @@ assert_file_contains "$WORK_DIR/ast.out" '^function main$' "compiler AST output 
 assert_file_contains "$WORK_DIR/ir.out" '^func main' "compiler IR output missing function header"
 assert_file_contains "$WORK_DIR/ir.out" '^ret 42$' "compiler IR output missing return instruction"
 
+(
+    ncc_dir=$(CDPATH= cd -- "$TEST_BIN_DIR" && pwd)
+    cd "$WORK_DIR"
+    ncc="$ncc_dir/ncc"
+    "$ncc" --dump-tokens < sample.c > stdin.tokens
+    "$ncc" --dump-ast - < sample.c > stdin.ast
+    "$ncc" --dump-ir -o - < sample.c > stdin.ir
+    assert_files_equal tokens.out stdin.tokens "stdin tokens differ from file input"
+    assert_files_equal ast.out stdin.ast "stdin AST differs from file input"
+    assert_files_equal ir.out stdin.ir "stdin IR differs from file input"
+    "$ncc" -fsyntax-only < sample.c > syntax.stdout
+    [ ! -s syntax.stdout ] || fail "syntax check wrote to stdout"
+    printf '#define VALUE 42\n' > stream.h
+    printf '#include "stream.h"\nint answer = VALUE + EXTRA;\n' |
+        "$ncc" -E -DEXTRA=1 > stdin.i
+    assert_file_contains stdin.i 'int answer = 42 + 1;' "stdin lost current directory or preprocessor options"
+
+    "$ncc" -S sample.c
+    cat sample.c | "$ncc" > default.s
+    assert_files_equal sample.s default.s "piped source should default to assembly"
+    cp sample.c forced.s
+    for target in macos-aarch64 linux-aarch64 linux-x86_64; do
+        "$ncc" --target "$target" -S sample.c -o expected.s
+        "$ncc" --target "$target" -x c -S -o - - < sample.c > stdin.s
+        assert_files_equal expected.s stdin.s "explicit stdin assembly differs on $target"
+        "$ncc" --strict-integrated --target "$target" -c sample.c
+        "$ncc" --strict-integrated --target "$target" -x c -c forced.s -o - > forced.o
+        assert_files_equal sample.o forced.o "-x c did not override the assembly suffix on $target"
+        "$ncc" --strict-integrated --target "$target" -c --toolchain-report < sample.c > stdin.o 2> report
+        assert_files_equal sample.o stdin.o "binary stdout differs on $target"
+        assert_file_contains report 'external_assemblies=0 external_links=0' "missing stderr toolchain report"
+        "$ncc" --strict-integrated --target "$target" -c - -o piped.o < sample.c > empty
+        [ ! -s empty ] || fail "named object output leaked to stdout"
+        assert_files_equal sample.o piped.o "named object from stdin differs on $target"
+    done
+    [ ! -e ./- ] && [ ! -e ./-.s ] && [ ! -e ./-.o ] && [ ! -e a.out ] || fail "stream modes created stray files"
+    if printf 'int bad(void){return missing;}\n' | "$ncc" -c > invalid.stdout 2> invalid.stderr; then
+        fail "invalid C on stdin was accepted"
+    fi
+    [ ! -s invalid.stdout ] && [ -s invalid.stderr ] || fail "stdin diagnostics contaminated object output"
+    if "$ncc" -S - - < sample.c > empty 2> duplicate.err; then
+        fail "stdin was accepted twice"
+    fi
+    if "$ncc" -x unknown - < sample.c > empty 2> language.err; then
+        fail "unsupported stdin language was accepted"
+    fi
+    if printf '%s\n' '- result.o' | "$ncc" --compile-manifest - 2> conflict.err; then
+        fail "manifest and source shared stdin"
+    fi
+)
+
 cat > "$WORK_DIR/constant_fold.c" <<'EOF'
 int main(void) {
     return (6 * 7) - (2 + 1);

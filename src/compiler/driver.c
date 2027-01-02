@@ -41,12 +41,17 @@ typedef struct {
     unsigned int links;
 } ExternalTools;
 
+typedef enum {
+    INPUT_C, INPUT_ASSEMBLY, INPUT_LINK, INPUT_UNKNOWN
+} InputKind;
+
 typedef struct {
     const char *program_name;
     const char *input_path;
     const char *output_path;
     const char *compile_manifest_path;
     const char *input_paths[COMPILER_MAX_INPUT_FILES];
+    InputKind input_kinds[COMPILER_MAX_INPUT_FILES];
     size_t input_count;
     CompilerTarget target;
     int compile_only;
@@ -318,19 +323,11 @@ static void configure_native_linker_options(const CompilerOptions *options,
     }
 }
 
-static int is_direct_link_input(const char *path) {
-    return ends_with(path, ".o") ||
-           ends_with(path, ".a") ||
-           ends_with(path, ".s") ||
-           ends_with(path, ".S");
-}
-
-static int is_assembly_input(const char *path) {
-    return ends_with(path, ".s") || ends_with(path, ".S");
-}
-
-static int is_c_input(const char *path) {
-    return ends_with(path, ".c");
+static InputKind input_kind(const char *path) {
+    if (tool_path_is_dash(path) || ends_with(path, ".c")) return INPUT_C;
+    if (ends_with(path, ".s") || ends_with(path, ".S")) return INPUT_ASSEMBLY;
+    if (ends_with(path, ".o") || ends_with(path, ".a")) return INPUT_LINK;
+    return INPUT_UNKNOWN;
 }
 
 static int looks_like_ncc_driver(const char *path) {
@@ -357,7 +354,9 @@ static int parse_target(const char *text, CompilerTarget *target_out) {
 }
 
 static void write_usage(const char *program_name) {
-    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [--time] [-I DIR] [-DNAME=VALUE] [-c] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-fno-vectorize] ([-o OUTPUT] FILE... | --compile-manifest FILE|-)");
+    tool_write_usage(program_name, "[-E|--preprocess] [-S|--emit-asm] [--dump-tokens|--dump-ast|--dump-ir] [--target TARGET] [--strict-integrated] [--toolchain-report] [--time] [-I DIR] [-DNAME=VALUE] [-c] [-fsyntax-only] [-flto] [-fno-inline] [-fno-constant-propagation] [-fno-vectorize] ([-x c] [-o OUTPUT|-] [FILE|- ...] | --compile-manifest FILE|-)");
+    rt_write_line(2, "Use - for C on stdin or -o - for stdout. With no files, read non-terminal stdin.");
+    rt_write_line(2, "Stdin alone defaults to assembly on stdout; -o FILE links an executable.");
     rt_write_cstr(2, "Targets: ");
     compiler_target_write_names(2);
     rt_write_char(2, '\n');
@@ -375,6 +374,7 @@ static const char *pick_output_path(const CompilerOptions *options, char *buffer
     if (!options->compile_only && !options->emit_assembly) {
         return 0;
     }
+    if (tool_path_is_dash(options->input_path)) return "-";
 
     while (options->input_path[i] != '\0') {
         if (options->input_path[i] == '/') {
@@ -405,7 +405,7 @@ static CompilerParser parser;
 static CompilerSource unit_source;
 static CompilerPreprocessor unit_preprocessor;
 
-static int parse_translation_unit(const CompilerOptions *options);
+static int parse_translation_unit(const CompilerOptions *options, InputKind kind);
 static void write_preprocessor_error(const char *program_name, const CompilerPreprocessor *preprocessor);
 static int configure_preprocessor(CompilerPreprocessor *preprocessor, const CompilerOptions *options);
 
@@ -472,16 +472,17 @@ static void cleanup_temp_paths(char paths[][COMPILER_PATH_CAPACITY], size_t coun
     }
 }
 
-static size_t count_c_inputs(const CompilerOptions *options) {
+static int combine_c_inputs(const CompilerOptions *options) {
     size_t count = 0;
     size_t i;
 
+    if (!options->lto) return 0;
     for (i = 0; i < options->input_count; ++i) {
-        if (is_c_input(options->input_paths[i])) {
-            count += 1U;
-        }
+        /* LTO can fall back to compiling each input again. A pipe cannot rewind. */
+        if (tool_path_is_dash(options->input_paths[i])) return 0;
+        if (options->input_kinds[i] == INPUT_C) ++count;
     }
-    return count;
+    return count > 1;
 }
 
 static int driver_ir_reserve_lines(CompilerIr *ir, size_t needed) {
@@ -1102,7 +1103,7 @@ static int compile_input_to_object(
     compile_options.dump_ir = 0;
     compile_options.emit_assembly = 0;
 
-    if (parse_translation_unit(&compile_options) != 0) {
+    if (parse_translation_unit(&compile_options, INPUT_C) != 0) {
         (void)platform_remove_file(path_buffer);
         return 1;
     }
@@ -1209,7 +1210,7 @@ static CompilerLtoBuildStatus compile_c_inputs_to_lto_object(
     for (i = 0; i < options->input_count; ++i) {
         int parse_status;
 
-        if (!is_c_input(options->input_paths[i])) {
+        if (options->input_kinds[i] != INPUT_C) {
             continue;
         }
         parse_status = parse_lto_input_to_ir(options, options->input_paths[i], &combined_ir, &defined_names, i);
@@ -1345,7 +1346,7 @@ static NEWOS_NOINLINE int link_executable_output_native(const CompilerOptions *o
         return 1;
     }
 
-    if (options->lto && count_c_inputs(options) > 1U) {
+    if (combine_c_inputs(options)) {
         CompilerLtoBuildStatus lto_status = compile_c_inputs_to_lto_object(options, temp_paths[temp_count], sizeof(temp_paths[temp_count]));
 
         if (lto_status == COMPILER_LTO_BUILD_FAILED) {
@@ -1361,19 +1362,16 @@ static NEWOS_NOINLINE int link_executable_output_native(const CompilerOptions *o
     for (i = 0; i < options->input_count; ++i) {
         const char *input_path = options->input_paths[i];
 
-        if (use_lto_object && is_c_input(input_path)) {
+        InputKind kind = options->input_kinds[i];
+        if (use_lto_object && kind == INPUT_C) {
             continue;
         }
 
-        if (ends_with(input_path, ".o")) {
+        if (kind == INPUT_LINK) {
             object_paths[object_count++] = input_path;
             continue;
         }
-        if (ends_with(input_path, ".a")) {
-            object_paths[object_count++] = input_path;
-            continue;
-        }
-        if (is_assembly_input(input_path)) {
+        if (kind == INPUT_ASSEMBLY) {
             if (temp_count >= COMPILER_MAX_INPUT_FILES || assemble_input_to_object(options, input_path, temp_paths[temp_count], sizeof(temp_paths[temp_count])) != 0) {
                 cleanup_temp_paths(temp_paths, temp_count + 1U);
                 return 1;
@@ -1381,7 +1379,7 @@ static NEWOS_NOINLINE int link_executable_output_native(const CompilerOptions *o
             object_paths[object_count++] = temp_paths[temp_count++];
             continue;
         }
-        if (!is_c_input(input_path)) {
+        if (kind != INPUT_C) {
             cleanup_temp_paths(temp_paths, temp_count);
             tool_write_error(options->program_name, "unsupported native linker input ", input_path);
             return 1;
@@ -1454,7 +1452,7 @@ static NEWOS_NOINLINE int link_executable_output(const CompilerOptions *options)
         append_target_link_arg(argv, &argc, sizeof(argv) / sizeof(argv[0]), options->target, options->extra_link_args[i]);
     }
 
-    if (options->lto && count_c_inputs(options) > 1U) {
+    if (combine_c_inputs(options)) {
         CompilerLtoBuildStatus lto_status = compile_c_inputs_to_lto_object(options, temp_paths[temp_count], sizeof(temp_paths[temp_count]));
 
         if (lto_status == COMPILER_LTO_BUILD_FAILED) {
@@ -1471,16 +1469,17 @@ static NEWOS_NOINLINE int link_executable_output(const CompilerOptions *options)
     for (i = 0; i < options->input_count; ++i) {
         const char *input_path = options->input_paths[i];
 
-        if (use_lto_object && is_c_input(input_path)) {
+        InputKind kind = options->input_kinds[i];
+        if (use_lto_object && kind == INPUT_C) {
             continue;
         }
 
-        if (is_direct_link_input(input_path)) {
+        if (kind == INPUT_LINK || kind == INPUT_ASSEMBLY) {
             append_link_arg(argv, &argc, sizeof(argv) / sizeof(argv[0]), input_path);
             continue;
         }
 
-        if (!is_c_input(input_path)) {
+        if (kind != INPUT_C) {
             cleanup_temp_paths(temp_paths, temp_count);
             tool_write_error(options->program_name, "unsupported linker input ", input_path);
             return 1;
@@ -1571,6 +1570,8 @@ static void write_version(void) {
 static int parse_options(int argc, char **argv, CompilerOptions *options) {
     int i;
     int explicit_sections = 0;
+    int force_c = 0;
+    int have_stdin = 0;
 
     rt_memset(options, 0, sizeof(*options));
     options->program_name = (argc > 0) ? tool_base_name(argv[0]) : "ncc";
@@ -1586,6 +1587,22 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         if (text_equals(arg, "--version")) {
             write_version();
             return 2;
+        }
+        if (starts_with(arg, "-x")) {
+            const char *language = arg + 2;
+            if (!*language) {
+                if (i + 1 >= argc) {
+                    tool_write_error(options->program_name, "missing language after ", "-x");
+                    return -1;
+                }
+                language = argv[++i];
+            }
+            if (!text_equals(language, "c")) {
+                tool_write_error(options->program_name, "unsupported input language: ", language);
+                return -1;
+            }
+            force_c = 1;
+            continue;
         }
         if (text_equals(arg, "--dump-tokens") || text_equals(arg, "--lex")) {
             options->dump_tokens = 1;
@@ -1755,7 +1772,13 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         if (is_ignored_option(arg)) {
             continue;
         }
-        if (arg[0] == '-') {
+        if (tool_path_is_dash(arg)) {
+            if (have_stdin) {
+                tool_write_error(options->program_name, "cannot read standard input more than once", "");
+                return -1;
+            }
+            have_stdin = 1;
+        } else if (arg[0] == '-') {
             tool_write_error(options->program_name, "unknown option ", arg);
             return -1;
         }
@@ -1763,6 +1786,7 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
             tool_write_error(options->program_name, "too many input files; last one was ", arg);
             return -1;
         }
+        options->input_kinds[options->input_count] = force_c ? INPUT_C : input_kind(arg);
         options->input_paths[options->input_count++] = arg;
         if (options->input_path == 0) {
             options->input_path = arg;
@@ -1773,9 +1797,29 @@ static int parse_options(int argc, char **argv, CompilerOptions *options) {
         options->function_sections = 1;
         options->data_sections = 1;
     }
-    if (options->input_count == 0 && options->compile_manifest_path == 0) {
-        write_usage(options->program_name);
-        return -1;
+    if (options->compile_manifest_path) {
+        if (force_c) {
+            tool_write_error(options->program_name, "cannot combine -x with ", "--compile-manifest");
+            return -1;
+        }
+        return 0;
+    }
+    if (!options->input_count) {
+        if (platform_isatty(0)) {
+            write_usage(options->program_name);
+            return -1;
+        }
+        options->input_path = "-";
+        options->input_paths[0] = options->input_path;
+        options->input_kinds[0] = INPUT_C;
+        options->input_count = 1;
+        have_stdin = 1;
+    }
+    if (have_stdin && options->input_count == 1 &&
+        (!options->output_path || tool_path_is_dash(options->output_path)) &&
+        !options->compile_only && !options->syntax_only && !options->preprocess_only &&
+        !options->dump_ast && !options->dump_ir && !options->dump_tokens) {
+        options->emit_assembly = 1;
     }
 
     return 0;
@@ -1833,7 +1877,7 @@ static NEWOS_NOINLINE int emit_preprocessed_output(const CompilerOptions *option
         return 1;
     }
 
-    if (options->output_path != 0) {
+    if (options->output_path && !tool_path_is_dash(options->output_path)) {
         out_fd = platform_open_write(options->output_path, 0644U);
         if (out_fd < 0) {
             tool_write_error(options->program_name, "cannot open output ", options->output_path);
@@ -1928,7 +1972,7 @@ static NEWOS_NOINLINE int dump_tokens(const CompilerOptions *options) {
     int out_fd = 1;
     int should_close = 0;
 
-    if (options->output_path != 0) {
+    if (options->output_path && !tool_path_is_dash(options->output_path)) {
         out_fd = platform_open_write(options->output_path, 0644U);
         if (out_fd < 0) {
             tool_write_error(options->program_name, "cannot open output ", options->output_path);
@@ -1990,7 +2034,7 @@ static NEWOS_NOINLINE int dump_tokens(const CompilerOptions *options) {
     return 0;
 }
 
-static int parse_translation_unit(const CompilerOptions *options) {
+static int parse_translation_unit(const CompilerOptions *options, InputKind kind) {
     CompilerBackend backend;
     CompilerObjectWriter object_writer;
     char derived_output_path[COMPILER_PATH_CAPACITY];
@@ -2005,8 +2049,19 @@ static int parse_translation_unit(const CompilerOptions *options) {
     unsigned long long after_output;
 
     output_path = pick_output_path(options, derived_output_path, sizeof(derived_output_path));
+    if (!output_path && (options->compile_only || options->emit_assembly)) {
+        tool_write_error(options->program_name, "output path too long for ", options->input_path);
+        return 1;
+    }
+    if (tool_path_is_dash(output_path)) {
+        if (options->compile_only && platform_isatty(1)) {
+            tool_write_error(options->program_name, "refusing to write object code to a terminal; use -o FILE or redirect stdout", "");
+            return 1;
+        }
+        output_path = 0;
+    }
 
-    if (options->compile_only && is_assembly_input(options->input_path)) {
+    if (options->compile_only && kind == INPUT_ASSEMBLY) {
         int fd = output_path ? platform_open_write(output_path, 0644U) : 1;
         if (fd < 0) {
             tool_write_error(options->program_name, "cannot open output ", output_path);
@@ -2162,6 +2217,7 @@ static NEWOS_NOINLINE int compile_manifest_inputs(const CompilerOptions *options
     char output_path[COMPILER_PATH_CAPACITY];
     int fd, close_fd;
     int status = 0;
+    int used_stdin = tool_path_is_dash(options->compile_manifest_path);
 
     if (tool_open_input(options->compile_manifest_path, &fd, &close_fd)) {
         tool_write_error(options->program_name, "cannot open compile manifest ", options->compile_manifest_path);
@@ -2205,7 +2261,15 @@ static NEWOS_NOINLINE int compile_manifest_inputs(const CompilerOptions *options
             break;
         }
 
-        if (parse_translation_unit(&per_input) != 0) {
+        if (tool_path_is_dash(input_path)) {
+            if (used_stdin) {
+                tool_write_error(options->program_name, "cannot read standard input more than once", "");
+                status = 1;
+                break;
+            }
+            used_stdin = 1;
+        }
+        if (parse_translation_unit(&per_input, input_kind(input_path)) != 0) {
             status = 1;
             break;
         }
@@ -2236,6 +2300,10 @@ static NEWOS_NOINLINE int run_compiler(const CompilerOptions *options) {
         tool_write_error(options->program_name, "cannot use -o when compiling multiple input files with ", options->compile_only ? "-c" : "-S");
         return 1;
     }
+    if (options->compile_only && options->emit_assembly) {
+        tool_write_error(options->program_name, "cannot combine -c and -S", "");
+        return 1;
+    }
 
     if (options->preprocess_only) {
         return emit_preprocessed_output(options);
@@ -2249,13 +2317,17 @@ static NEWOS_NOINLINE int run_compiler(const CompilerOptions *options) {
         CompilerOptions per_input = *options;
         for (i = 0; i < options->input_count; ++i) {
             per_input.input_path = options->input_paths[i];
-            if (parse_translation_unit(&per_input) != 0) {
+            if (parse_translation_unit(&per_input, options->input_kinds[i]) != 0) {
                 return 1;
             }
         }
         return 0;
     }
 
+    if (tool_path_is_dash(options->output_path)) {
+        tool_write_error(options->program_name, "linking requires a named output; use -S or -c for stdout", "");
+        return 1;
+    }
     return link_executable_output(options);
 }
 

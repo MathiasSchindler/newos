@@ -13,6 +13,22 @@ EOF
 
 compile_and_check_native "$WORK_DIR/sample.c" "$WORK_DIR/sample_native_bin" "42" "compiler linker did not produce a runnable executable"
 
+if [ -n "$RUN_TARGET" ]; then
+    printf 'int main(void) { return 42; }\n' | "$TEST_BIN_DIR/ncc" -o "$WORK_DIR/from_stdin"
+    status=0
+    "$WORK_DIR/from_stdin" || status=$?
+    assert_text_equals "$status" 42 "linking C from stdin produced the wrong executable"
+    if [ "$RUN_TARGET" = macos-aarch64 ]; then
+        printf 'int answer(void) { return 42; }\n' > "$WORK_DIR/answer.c"
+        printf 'int answer(void); int main(void) { return answer(); }\n' |
+            "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main -flto \
+                - "$WORK_DIR/answer.c" -o "$WORK_DIR/mixed_stdin"
+        status=0
+        "$WORK_DIR/mixed_stdin" || status=$?
+        assert_text_equals "$status" 42 "mixed linking lost the stdin translation unit"
+    fi
+fi
+
 if [ "$RUN_TARGET" = "linux-x86_64" ]; then
     cat > "$WORK_DIR/pause.c" <<'EOF'
 int main(void) {

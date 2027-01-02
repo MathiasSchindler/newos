@@ -226,6 +226,12 @@ accept the backend's instruction subset, not arbitrary `.s` input. The backend r
 counts and indexes per unit, borrows global initializers from the IR and
 allocates literal bytes only for live strings.
 
+The driver represents C from stdin as the input path `-`. The source
+loader borrows descriptor 0 and does not cache it. A single stream defaults
+to assembly on stdout unless a stage or a named output is requested. Links
+with stdin bypass combined IR compilation so an LTO fallback never has
+to read the stream twice. Normal linking may still use temporary objects.
+
 Multi-input and manifest builds are sequential. The driver resets the
 parser, symbol scopes, volatile facts and IR arena between units while
 retaining allocated capacity. A bounded invocation-local cache holds raw

@@ -5,6 +5,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -648,6 +649,26 @@ def check_switch_joins(asm):
         raise RuntimeError("switch fixture did not exercise any control-flow joins")
 
 
+def check_terminal_io(compiler, directory):
+    master, slave = os.openpty()
+    try:
+        usage = subprocess.run([compiler], stdin=slave, capture_output=True, cwd=directory, timeout=5)
+        if not usage.returncode or usage.stdout or b"Usage:" not in usage.stderr:
+            raise RuntimeError("ncc should show usage instead of implicitly reading the terminal")
+        obj = subprocess.run([compiler, "-c"], input=b"int x;\n", stdout=slave, stderr=subprocess.PIPE,
+                             cwd=directory, timeout=5)
+        if not obj.returncode or b"terminal" not in obj.stderr or select.select([master], [], [], 0)[0]:
+            raise RuntimeError("ncc did not protect the terminal from binary output")
+        os.write(master, b"int answer(void) { return 42; }\n\x04")
+        explicit = subprocess.run([compiler, "--dump-ir", "-"], stdin=slave, capture_output=True,
+                                  cwd=directory, timeout=5)
+        if explicit.returncode or b"ret 42" not in explicit.stdout:
+            raise RuntimeError("an explicit - should read interactive stdin")
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
 def main():
     target = {("Darwin", "arm64"): "macos-aarch64",
               ("Linux", "x86_64"): "linux-x86_64"}.get((platform.system(), platform.machine()))
@@ -664,6 +685,7 @@ def main():
     Path("tests/tmp").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir="tests/tmp") as root:
         directory = Path(root).resolve()
+        check_terminal_io(Path(ncc[0]).resolve(), directory)
         for name, text in programs():
             source = directory / (name + ".c")
             source.write_text(text + "\n")
