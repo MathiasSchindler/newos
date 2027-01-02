@@ -28,7 +28,8 @@ tac reads one or more files (or standard input) and writes their contents with t
 
 ## LIMITATIONS
 
-- each input must fit in memory; there is no fixed record count or file size limit
+- seekable inputs are scanned backwards in blocks. Nonseekable inputs,
+  such as pipes, must fit in memory. There is no fixed record count limit.
 - no `-r` (treat separator as a regex) as in GNU tac
 - custom separators are literal byte sequences, not locale-aware patterns
 

@@ -9,6 +9,7 @@
 
 #include "platform.h"
 #include "common.h"
+#include "../common/directory_posix.h"
 
 #include <limits.h>
 #ifndef NAME_MAX
@@ -816,70 +817,6 @@ int platform_collect_entries(
         closedir(dir);
     }
 
-    *count_out = count;
-    *path_is_directory = 1;
-    return 0;
-}
-
-int platform_collect_light_entries(
-    const char *path,
-    int include_hidden,
-    PlatformLightDirEntry *entries_out,
-    size_t entry_capacity,
-    size_t *count_out,
-    int *path_is_directory
-) {
-    struct stat st;
-    size_t count = 0;
-    DIR *dir;
-    struct dirent *de;
-
-    if (path == NULL || entries_out == NULL || count_out == NULL || path_is_directory == NULL) {
-        errno = EINVAL;
-        return -1;
-    }
-
-    *count_out = 0;
-    *path_is_directory = 0;
-    if (lstat(path, &st) != 0) {
-        return -1;
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        errno = ENOTDIR;
-        return -1;
-    }
-
-    dir = opendir(path);
-    if (dir == NULL) {
-        return -1;
-    }
-    while ((de = readdir(dir)) != NULL) {
-        PlatformLightDirEntry *entry;
-
-        if (!include_hidden && de->d_name[0] == '.') {
-            continue;
-        }
-        if (count >= entry_capacity) {
-            closedir(dir);
-            errno = ENOSPC;
-            return PLATFORM_ENTRIES_FULL;
-        }
-        entry = &entries_out[count];
-        memset(entry, 0, sizeof(*entry));
-        posix_copy_string(entry->name, sizeof(entry->name), de->d_name);
-        entry->is_hidden = de->d_name[0] == '.' ? 1 : 0;
-#ifdef DT_DIR
-        if (de->d_type != DT_UNKNOWN) {
-            entry->has_type = 1;
-            entry->is_dir = de->d_type == DT_DIR ? 1 : 0;
-#ifdef DTTOIF
-            entry->type_mode = DTTOIF(de->d_type);
-#endif
-        }
-#endif
-        count += 1;
-    }
-    closedir(dir);
     *count_out = count;
     *path_is_directory = 1;
     return 0;

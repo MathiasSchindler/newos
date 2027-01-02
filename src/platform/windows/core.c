@@ -1496,21 +1496,19 @@ int platform_collect_entries(
     return -1;
 }
 
-int platform_collect_light_entries(
-    const char *path,
-    int include_hidden,
-    PlatformLightDirEntry *entries_out,
-    size_t entry_capacity,
-    size_t *count_out,
-    int *path_is_directory
-) {
+PlatformDirectory *platform_directory_open(const char *path) {
     (void)path;
-    (void)include_hidden;
-    (void)entries_out;
-    (void)entry_capacity;
-    if (count_out != 0) *count_out = 0;
-    if (path_is_directory != 0) *path_is_directory = 0;
+    return 0;
+}
+
+int platform_directory_next(PlatformDirectory *directory, PlatformLightDirEntry *entry) {
+    (void)directory;
+    (void)entry;
     return -1;
+}
+
+void platform_directory_close(PlatformDirectory *directory) {
+    (void)directory;
 }
 
 void platform_free_entries(PlatformDirEntry *entries, size_t count) {

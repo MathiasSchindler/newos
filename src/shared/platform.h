@@ -677,7 +677,7 @@ int platform_trace_route(
     size_t *hop_count_out
 );
 
-/* Either directory collector can return PLATFORM_ENTRIES_FULL for a retry. */
+/* Bounded metadata listings return PLATFORM_ENTRIES_FULL on overflow. */
 #define PLATFORM_ENTRIES_FULL (-2)
 int platform_collect_entries(
     const char *path,
@@ -687,14 +687,11 @@ int platform_collect_entries(
     size_t *count_out,
     int *path_is_directory
 );
-int platform_collect_light_entries(
-    const char *path,
-    int include_hidden,
-    PlatformLightDirEntry *entries_out,
-    size_t entry_capacity,
-    size_t *count_out,
-    int *path_is_directory
-);
+typedef struct PlatformDirectory PlatformDirectory;
+PlatformDirectory *platform_directory_open(const char *path);
+/* Returns 1 for an entry, 0 at end, -1 on error. */
+int platform_directory_next(PlatformDirectory *directory, PlatformLightDirEntry *entry);
+void platform_directory_close(PlatformDirectory *directory);
 int platform_path_is_directory(const char *path, int *is_directory_out);
 
 int platform_stream_file_to_stdout(const char *path);

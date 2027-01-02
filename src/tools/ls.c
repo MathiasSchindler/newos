@@ -122,22 +122,13 @@ static void format_entry_time(long long epoch_seconds, const LsOptions *options,
     }
 }
 
-static void write_name_text(const char *text, int replace_nonprintable) {
-    size_t i = 0;
-
-    if (!replace_nonprintable) {
-        rt_write_cstr(1, text);
-        return;
-    }
-    while (text[i] != '\0') {
+static int write_name_text(ToolOutputBuffer *out, const char *text, int replace_nonprintable) {
+    if (!replace_nonprintable) return tool_output_buffer_write_cstr(out, text);
+    for (size_t i = 0; text[i]; ++i) {
         unsigned char ch = (unsigned char)text[i];
-        if (ch < 32U || ch == 127U) {
-            rt_write_char(1, '?');
-        } else {
-            rt_write_char(1, (char)ch);
-        }
-        i += 1U;
+        if (tool_output_buffer_write_char(out, ch < 32U || ch == 127U ? '?' : (char)ch)) return -1;
     }
+    return 0;
 }
 
 static unsigned long long ls_entry_blocks(const PlatformDirEntry *entry) {
@@ -240,12 +231,9 @@ static char classify_suffix(const PlatformDirEntry *entry, const LsOptions *opti
     return '\0';
 }
 
-static int entry_color_style(const PlatformDirEntry *entry, const LsOptions *options) {
+static int entry_color_style(const PlatformDirEntry *entry) {
     unsigned int file_type = entry->mode & LS_MODE_TYPE_MASK;
 
-    if (!ls_use_color(options)) {
-        return TOOL_STYLE_PLAIN;
-    }
     if (entry->is_dir || file_type == LS_MODE_DIRECTORY) {
         return TOOL_STYLE_BOLD_BLUE;
     }
@@ -264,54 +252,38 @@ static int entry_color_style(const PlatformDirEntry *entry, const LsOptions *opt
     return TOOL_STYLE_PLAIN;
 }
 
-static void print_numeric_prefix(unsigned long long value, size_t width) {
-    size_t digits = tool_count_decimal_digits(value);
-    if (digits < width) {
-        tool_write_padding(1, width - digits);
-    }
-    rt_write_uint(1, value);
-    rt_write_char(1, ' ');
+static int print_field(ToolOutputBuffer *out, const char *text, size_t width, int left) {
+    size_t n = rt_strlen(text);
+    size_t pad = width > n ? width - n : 0;
+    return (!left && tool_format_pad(out, ' ', pad)) || tool_output_buffer_write(out, text, n) ||
+           (left && tool_format_pad(out, ' ', pad)) || tool_output_buffer_write_char(out, ' ');
 }
 
-static void print_entry_prefix(const PlatformDirEntry *entry, const LsOptions *options, const LsLayout *layout) {
-    if (options->show_inode) {
-        print_numeric_prefix(entry->inode, layout->inode_width);
-    }
-    if (options->show_blocks) {
-        print_numeric_prefix(ls_entry_blocks(entry), layout->block_width);
-    }
+static int print_numeric_prefix(ToolOutputBuffer *out, unsigned long long value, size_t width) {
+    char digits[32];
+    size_t n = rt_unsigned_to_string(value, digits, sizeof(digits));
+    return (width > n && tool_format_pad(out, ' ', width - n)) ||
+           tool_output_buffer_write(out, digits, n) || tool_output_buffer_write_char(out, ' ');
 }
 
-static void print_entry_display_name(const PlatformDirEntry *entry, const char *full_path, const LsOptions *options, int show_link_target) {
+static int print_entry_display_name(ToolOutputBuffer *out, const PlatformDirEntry *entry,
+                                    const char *full_path, const LsOptions *options, int color) {
     char target[LS_PATH_CAPACITY];
     char suffix = classify_suffix(entry, options);
-    int style = entry_color_style(entry, options);
-    int use_color = style != TOOL_STYLE_PLAIN;
-    unsigned int file_type = entry->mode & LS_MODE_TYPE_MASK;
-
-    if (use_color) {
-        tool_style_begin(1, options->color_mode, style);
+    int style = color ? entry_color_style(entry) : TOOL_STYLE_PLAIN;
+    if ((style != TOOL_STYLE_PLAIN && tool_output_buffer_write_cstr(out, tool_style_sequence(style))) ||
+        write_name_text(out, entry->name, options->quote_nonprintable) ||
+        (style != TOOL_STYLE_PLAIN && tool_output_buffer_write_cstr(out, tool_style_sequence(TOOL_STYLE_PLAIN))) ||
+        (suffix && tool_output_buffer_write_char(out, suffix))) return -1;
+    if (full_path && platform_read_symlink(full_path, target, sizeof(target)) == 0) {
+        if (tool_output_buffer_write(out, " -> ", 4) || write_name_text(out, target, options->quote_nonprintable))
+            return -1;
     }
-    write_name_text(entry->name, options->quote_nonprintable);
-    if (use_color) {
-        tool_style_end(1, options->color_mode);
-    }
-    if (suffix != '\0') {
-        rt_write_char(1, suffix);
-    }
-    if (show_link_target && full_path != 0 && file_type == LS_MODE_SYMLINK && platform_read_symlink(full_path, target, sizeof(target)) == 0) {
-        rt_write_cstr(1, " -> ");
-        write_name_text(target, options->quote_nonprintable);
-    }
+    return tool_output_buffer_write_char(out, '\n');
 }
 
-static void print_short_entry(const PlatformDirEntry *entry, const char *full_path, const LsOptions *options, const LsLayout *layout) {
-    print_entry_prefix(entry, options, layout);
-    print_entry_display_name(entry, full_path, options, 0);
-    rt_write_char(1, '\n');
-}
-
-static void print_long_entry(const PlatformDirEntry *entry, const char *full_path, const LsOptions *options, const LsLayout *layout) {
+static int print_metadata(ToolOutputBuffer *out, const PlatformDirEntry *entry,
+                          const LsOptions *options, const LsLayout *layout) {
     char mode_buffer[11];
     char size_buffer[32];
     char time_buffer[32];
@@ -324,66 +296,44 @@ static void print_long_entry(const PlatformDirEntry *entry, const char *full_pat
     format_identity(entry->gid, entry->group, options->numeric_ids, group_buffer, sizeof(group_buffer));
     format_entry_time(entry->mtime, options, time_buffer, sizeof(time_buffer));
 
-    print_entry_prefix(entry, options, layout);
-    rt_write_cstr(1, mode_buffer);
-    rt_write_char(1, ' ');
-    if (tool_count_decimal_digits((unsigned long long)entry->nlink) < layout->link_width) {
-        tool_write_padding(1, layout->link_width - tool_count_decimal_digits((unsigned long long)entry->nlink));
-    }
-    rt_write_uint(1, (unsigned long long)entry->nlink);
-    rt_write_char(1, ' ');
-    rt_write_cstr(1, owner_buffer);
-    if (rt_strlen(owner_buffer) < layout->owner_width) {
-        tool_write_padding(1, layout->owner_width - rt_strlen(owner_buffer));
-    }
-    rt_write_char(1, ' ');
-    if (!options->omit_group) {
-        rt_write_cstr(1, group_buffer);
-        if (rt_strlen(group_buffer) < layout->group_width) {
-            tool_write_padding(1, layout->group_width - rt_strlen(group_buffer));
-        }
-        rt_write_char(1, ' ');
-    }
-    if (rt_strlen(size_buffer) < layout->size_width) {
-        tool_write_padding(1, layout->size_width - rt_strlen(size_buffer));
-    }
-    rt_write_cstr(1, size_buffer);
-    rt_write_char(1, ' ');
-    rt_write_cstr(1, time_buffer);
-    rt_write_char(1, ' ');
-    print_entry_display_name(entry, full_path, options, 1);
-    rt_write_char(1, '\n');
+    return print_field(out, mode_buffer, 0, 0) ||
+           print_numeric_prefix(out, entry->nlink, layout->link_width) ||
+           print_field(out, owner_buffer, layout->owner_width, 1) ||
+           (!options->omit_group && print_field(out, group_buffer, layout->group_width, 1)) ||
+           print_field(out, size_buffer, layout->size_width, 0) ||
+           print_field(out, time_buffer, 0, 0);
 }
 
-static void print_entries(PlatformDirEntry *entries, size_t count, const LsOptions *options, const char *base_path, int path_is_directory) {
+static int print_entries(PlatformDirEntry *entries, size_t count, const LsOptions *options, const char *base_path, int path_is_directory) {
+    static ToolOutputBuffer out;
     size_t i;
     LsLayout layout;
+    int color = ls_use_color(options);
 
+    tool_output_buffer_init(&out, 1);
     sort_entries(entries, count, options);
     build_layout(entries, count, options, &layout);
     for (i = 0; i < count; ++i) {
         char full_path[LS_PATH_CAPACITY];
         const char *entry_path = 0;
 
-        if (path_is_directory) {
-            if (tool_join_path(base_path, entries[i].name, full_path, sizeof(full_path)) == 0) {
-                entry_path = full_path;
-            }
-        } else {
-            entry_path = base_path;
+        if (options->long_format && (entries[i].mode & LS_MODE_TYPE_MASK) == LS_MODE_SYMLINK) {
+            if (!path_is_directory) entry_path = base_path;
+            else if (!tool_join_path(base_path, entries[i].name, full_path, sizeof(full_path))) entry_path = full_path;
         }
-
-        if (options->long_format) {
-            print_long_entry(&entries[i], entry_path, options, &layout);
-        } else {
-            print_short_entry(&entries[i], entry_path, options, &layout);
-        }
+        if ((options->show_inode && print_numeric_prefix(&out, entries[i].inode, layout.inode_width)) ||
+            (options->show_blocks && print_numeric_prefix(&out, ls_entry_blocks(&entries[i]), layout.block_width)) ||
+            (options->long_format && print_metadata(&out, &entries[i], options, &layout)) ||
+            print_entry_display_name(&out, &entries[i], entry_path, options, color)) goto failed;
     }
+    if (!tool_output_buffer_flush(&out)) return 0;
+failed:
+    tool_write_error("ls", "write error", 0);
+    return 1;
 }
 
 static int print_single_path(const char *path, const LsOptions *options) {
     PlatformDirEntry entry;
-    LsLayout layout;
 
     if (platform_get_path_info(path, &entry) != 0) {
         rt_write_cstr(2, "ls: cannot access ");
@@ -391,22 +341,7 @@ static int print_single_path(const char *path, const LsOptions *options) {
         return 1;
     }
 
-    rt_memset(&layout, 0, sizeof(layout));
-    if (options->show_inode) {
-        layout.inode_width = tool_count_decimal_digits(entry.inode);
-    }
-    if (options->show_blocks) {
-        layout.block_width = tool_count_decimal_digits(ls_entry_blocks(&entry));
-    }
-
-    if (options->long_format) {
-        build_layout(&entry, 1U, options, &layout);
-        print_long_entry(&entry, path, options, &layout);
-    } else {
-        print_short_entry(&entry, path, options, &layout);
-    }
-
-    return 0;
+    return print_entries(&entry, 1, options, path, 0);
 }
 
 static int compare_names(const void *a, const void *b) {
@@ -444,6 +379,40 @@ failed:
     return 1;
 }
 
+static int read_metadata(const char *path, const LsOptions *options, PlatformDirEntry **entries,
+                         size_t *count, int *is_directory) {
+    PlatformDirEntry current;
+    if (platform_get_path_info(path, &current)) return -1;
+    *is_directory = current.is_dir;
+    if (!current.is_dir) {
+        *entries = rt_malloc(sizeof(current));
+        if (!*entries) return -1;
+        **entries = current;
+        *count = 1;
+        return 0;
+    }
+    PlatformLightDirEntry *names;
+    if (tool_read_directory(path, options->show_all || options->almost_all, &names, count)) return -1;
+    *entries = *count ? rt_malloc_array(*count, sizeof(**entries)) : 0;
+    if (*count && !*entries) {
+        rt_free(names);
+        return -1;
+    }
+    for (size_t i = 0; i < *count; ++i) {
+        char child[LS_PATH_CAPACITY];
+        PlatformDirEntry *entry = *entries + i;
+        if (tool_join_path(path, names[i].name, child, sizeof(child)) || platform_get_path_info(child, entry)) {
+            rt_free(*entries);
+            rt_free(names);
+            return -1;
+        }
+        rt_copy_string(entry->name, sizeof(entry->name), names[i].name);
+        entry->is_hidden = names[i].is_hidden;
+    }
+    rt_free(names);
+    return 0;
+}
+
 static int list_path(const char *path, const LsOptions *options, int print_header) {
     PlatformDirEntry *entries;
     size_t count = 0;
@@ -460,27 +429,15 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
         return list_names(path, options, print_header);
     }
 
-    for (size_t capacity = 128U;; capacity *= 2U) {
-        entries = rt_malloc_array(capacity, sizeof(*entries));
-        if (!entries) {
-            tool_write_error("ls", "out of memory listing ", path);
-            return 1;
-        }
-        int rc = platform_collect_entries(path, options->show_all || options->almost_all,
-                                          entries, capacity, &count, &is_directory);
-        if (!rc) break;
-        rt_free(entries);
-        if (rc != PLATFORM_ENTRIES_FULL || capacity > (size_t)-1 / 2U) {
-            tool_write_error("ls", "cannot access ", path);
-            return 1;
-        }
+    if (read_metadata(path, options, &entries, &count, &is_directory)) {
+        tool_write_error("ls", "cannot access ", path);
+        return 1;
     }
 
     if (!is_directory) {
-        print_entries(entries, count, options, path, 0);
-        platform_free_entries(entries, count);
+        int result = print_entries(entries, count, options, path, 0);
         rt_free(entries);
-        return 0;
+        return result;
     }
 
     filter_entries(entries, &count, options);
@@ -501,7 +458,10 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
         rt_write_char(1, '\n');
     }
 
-    print_entries(entries, count, options, path, 1);
+    if (print_entries(entries, count, options, path, 1)) {
+        rt_free(entries);
+        return 1;
+    }
 
     if (options->recursive) {
         size_t i;
@@ -525,7 +485,6 @@ static int list_path(const char *path, const LsOptions *options, int print_heade
         }
     }
 
-    platform_free_entries(entries, count);
     rt_free(entries);
     return exit_code;
 }

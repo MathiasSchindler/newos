@@ -57,7 +57,7 @@ typedef size_t (*ToolLiteralEnd)(const void *, const char *, size_t, size_t);
    match, or skip to the next newline when a matching line spans reads.
    Return 1 for binary input, -1 for a read failure, 0 otherwise. */
 static int tool_count_literal_lines(int fd, char *input, size_t longest,
-                                    ToolLiteralEnd find_end, const void *context, int quiet,
+                                    ToolLiteralEnd find_end, const void *context, int quiet, int fold_ascii,
                                     unsigned long long *count) {
     size_t carry = 0, overlap = longest - 1U;
     int pending = 0;
@@ -65,6 +65,7 @@ static int tool_count_literal_lines(int fd, char *input, size_t longest,
         long got = platform_read(fd, input, TOOL_GREP_READ_SIZE);
         if (got < 0) return -1;
         if (!got) break;
+        if (fold_ascii) platform_grep_lower_ascii(input, (size_t)got);
         const char *chunk = input - carry;
         size_t length = carry + (size_t)got;
         size_t valid = rt_find_byte(chunk, length, 0);

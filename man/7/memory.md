@@ -121,14 +121,17 @@ portable implementation.
 - Forward vector copies save the last vector before writing, so the tail
   may overlap an earlier store even for a leftward `memmove`. Large
   vector copies align the destination. Overlapping rightward moves use
-  the descending loop.
+  the descending loop. For 1 KiB and above, AVX2 aligns the destination
+  end and loads each 128-byte group before writing any of it.
 - The string length loop aligns groups so loads cannot span pages.
   String comparison limits each bulk loop to the readable portion of
   **both** pages and the explicit count. After early SSE2 checks, AVX2
   can skip 128-byte groups in long strings and bounded byte spans. SSE2
-  locates the first difference or hit inside a candidate group.
+  locates the first difference or hit inside a candidate group. A bounded
+  comparison may overlap its last vector with already checked bytes, but
+  stays within both readable pages and the supplied limit.
 
-For comparisons, `NEWOS_DISABLE_AVX2` disables wide scans and
+For comparisons, `NEWOS_DISABLE_AVX2` disables wide scans and moves and
 `NEWOS_MEMORY_DISABLE_ERMS` disables bulk REP selection. The portable
 alternatives are `NEWOS_MEMORY_DISABLE_SSE2` for memory primitives and
 `NEWOS_STRING_DISABLE_SSE2` for strings. Use a fresh `BUILD_ROOT` for
@@ -163,7 +166,10 @@ address space reserved per run. The same allocator lock protects both the
 free list and the next unused slot when thread safety is enabled.
 
 The release defaults bound the large-allocation cache to 8 MiB and 128 mappings.
-Both limits apply. The byte limit includes headers and page rounding. The
+Both limits apply. The byte limit includes headers and page rounding,
+except that a single request of up to 8 MiB may occupy the cache alone
+with one additional page for its header. An explicit
+`RT_LARGE_CACHE_MAX_BYTES` override remains a strict mapping limit. The
 best-fit search stops on an exact mapping-size match; a nonexact request can
 still scan the whole cache. A contiguous table holds one pointer and mapping
 size per entry (2 KiB total at the default limit on 64-bit targets). This

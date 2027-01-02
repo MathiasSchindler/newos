@@ -13,8 +13,6 @@
 #define RT_SSE2_MEMORY 1
 #endif
 #if !defined(NEWOS_DISABLE_AVX2)
-#include "../../arch/x86_64/avx2.h"
-
 size_t x86_skip_long(uintptr_t p, size_t n, unsigned char byte) {
     return (x86_features() & X86_AVX2) ? x86_wide_skip(p, n, byte) : 0;
 }
@@ -56,6 +54,7 @@ size_t x86_compare_long(uintptr_t a, uintptr_t b, size_t n, int strings) {
 
 #ifndef RT_LARGE_CACHE_MAX_BYTES
 #define RT_LARGE_CACHE_MAX_BYTES 8388608U
+#define RT_LARGE_CACHE_ALLOW_HEADER 1
 #endif
 
 #ifndef RT_LARGE_CACHE_MAX_COUNT
@@ -213,8 +212,14 @@ static RtHeapBlock *rt_large_cache_take(size_t mapping_size) {
 static int rt_large_cache_put(RtHeapBlock *block) {
 #if RT_LARGE_CACHE_MAX_BYTES > 0U && RT_LARGE_CACHE_MAX_COUNT > 0U
     size_t size = block->mapping_size;
-    if (size > RT_LARGE_CACHE_MAX_BYTES) return 0;
-    while (rt_large_cache_bytes > RT_LARGE_CACHE_MAX_BYTES - size || rt_large_cache_count >= RT_LARGE_CACHE_MAX_COUNT) {
+    size_t limit = RT_LARGE_CACHE_MAX_BYTES;
+#ifdef RT_LARGE_CACHE_ALLOW_HEADER
+    /* A power-of-two payload at the default limit needs one more page.
+       Allow that mapping alone, without relaxing explicit cache budgets. */
+    if (size > limit && block->requested <= limit) limit = rt_page_align(limit + sizeof(*block));
+#endif
+    if (size > limit) return 0;
+    while (rt_large_cache_bytes > limit - size || rt_large_cache_count >= RT_LARGE_CACHE_MAX_COUNT) {
         size_t i = --rt_large_cache_count;
         rt_large_cache_bytes -= rt_large_cache[i].mapping_size;
         (void)platform_free_pages(rt_large_cache[i].block, rt_large_cache[i].mapping_size);
@@ -374,17 +379,11 @@ void *memmove(void *dst, const void *src, size_t count) {
     if (out == in || count == 0U) return dst;
     if ((uintptr_t)out - (uintptr_t)in >= count) return rt_copy_forward(dst, src, count);
 
+#if defined(RT_SSE2_MEMORY)
+    if (count >= 1024U) count = x86_move_backward_bulk(dst, src, count);
+#endif
     out += count;
     in += count;
-#if defined(RT_SSE2_MEMORY)
-    /* Avoid split stores in the backward loop without rereading overwritten bytes. */
-    if (count >= 1024U) {
-        while ((uintptr_t)out & (sizeof(RtCopyLane) - 1U)) {
-            *--out = *--in;
-            --count;
-        }
-    }
-#endif
     /* Descending order is essential even within a block for overlapping shifts. */
     while (count >= 4U * sizeof(RtCopyLane)) {
         out -= 4U * sizeof(RtCopyLane);
@@ -777,7 +776,7 @@ static int rt_compare_names(const void *a, const void *b) {
 
 void rt_sort_strings(char **names, size_t count) {
     if (!names || count < 2U || count > (size_t)-1 / sizeof(*names)) return;
-    if (count < 128U) {
+    if (count < 16U || (count < 128U && rt_strncmp(names[0], names[1], 16U))) {
         rt_sort(names, count, sizeof(*names), rt_compare_names);
         return;
     }
@@ -795,6 +794,12 @@ void rt_sort_strings(char **names, size_t count) {
             while (j < common && names[0][j] == names[i][j]) ++j;
             common = j;
         }
+    }
+    if (count < 128U) {
+        if (common) for (i = 0; i < count; ++i) names[i] += common;
+        rt_sort(names, count, sizeof(*names), rt_compare_names);
+        if (common) for (i = 0; i < count; ++i) names[i] -= common;
+        return;
     }
     char **scratch = rt_malloc_array(count, sizeof(*scratch));
     if (!scratch) {

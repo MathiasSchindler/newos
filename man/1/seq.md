@@ -24,8 +24,8 @@ descending ranges. All values may be decimal fractions.
   separators; larger values, fractional scales, `-w` and `-f` use the exact
   decimal implementation
 - plain integer arguments are checked before allocating the decimal
-  workspace; consecutive nonnegative values with a single-byte separator
-  update the decimal digits in place
+  workspace; nonnegative integers with steps from 1 through 9 and
+  separators up to 128 bytes update the decimal digits in place
 - custom separator string
 - equal-width zero-padded output
 - printf-style `f`, `e`, `E`, `g`, and `G` format strings with common flags,

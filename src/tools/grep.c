@@ -456,7 +456,7 @@ static int grep_stream(int fd, GrepStream *stream) {
             find_end = tool_literal_end;
         }
         int rc = tool_count_literal_lines(fd, chunk + 256, search->longest,
-                                          find_end, context, options->quiet, &stream->count);
+                                          find_end, context, options->quiet, 0, &stream->count);
         return rc < 0 ? GREP_READ : rc ? GREP_BINARY : 0;
     }
     ToolByteBuffer carry = {0};
@@ -537,45 +537,40 @@ static int grep_file(const char *path, const GrepOptions *options, GrepOutput *o
 }
 
 static int grep_path(const char *path, const GrepOptions *options, GrepOutput *output,
-                     int show_label, int *matched) {
+                     int show_label, int *matched, const PlatformLightDirEntry *hint) {
     int directory = 0;
-    if (rt_strcmp(path, "-") != 0 && platform_path_is_directory(path, &directory) == 0 && directory) {
-        PlatformLightDirEntry *entries;
-        size_t count = 0U, capacity = 64U;
+    if (hint && hint->has_type) directory = hint->is_dir;
+    else if (rt_strcmp(path, "-") != 0 && platform_path_is_directory(path, &directory)) directory = 0;
+    if (directory) {
+        PlatformLightDirEntry entry;
         int error = 0;
         if (!options->recursive) {
             tool_write_error("grep", "is a directory: ", path);
             return GREP_READ;
         }
-        for (;;) {
-            entries = rt_malloc_array(capacity, sizeof(*entries));
-            if (!entries) {
-                report_error(GREP_MEMORY, path);
-                return GREP_MEMORY;
-            }
-            int result = platform_collect_light_entries(path, 1, entries, capacity, &count, &directory);
-            if (result == 0 && directory) break;
-            rt_free(entries);
-            if (result != PLATFORM_ENTRIES_FULL || capacity > (size_t)-1 / 2U) {
-                tool_write_error("grep", "cannot list directory: ", path);
-                return GREP_READ;
-            }
-            capacity *= 2U;
+        ToolDirectory dir;
+        if (tool_directory_open(&dir, path)) {
+            tool_write_error("grep", "cannot list directory: ", path);
+            return GREP_READ;
         }
-        for (size_t i = 0; i < count; ++i) {
+        int rc;
+        while ((rc = tool_directory_next(&dir, &entry)) > 0) {
             char child[1024];
-            const char *name = entries[i].name;
-            if (rt_strcmp(name, ".") == 0 || rt_strcmp(name, "..") == 0) continue;
+            const char *name = entry.name;
             if (tool_join_path(path, name, child, sizeof(child)) != 0) {
                 tool_write_error("grep", "path too long under ", path);
                 error = GREP_READ;
                 continue;
             }
-            int result = grep_path(child, options, output, 1, matched);
+            int result = grep_path(child, options, output, 1, matched, &entry);
             if (result) error = result;
             if (result == GREP_WRITE || (options->quiet && *matched)) break;
         }
-        rt_free(entries);
+        tool_directory_close(&dir);
+        if (rc < 0) {
+            tool_write_error("grep", "cannot read directory: ", path);
+            return GREP_READ;
+        }
         return error;
     }
     unsigned long long count = 0ULL;
@@ -656,7 +651,7 @@ static int search(const GrepOptions *options, GrepOutput *output, int count, cha
     }
     for (int i = 0; i < count || i == 0; ++i) {
         const char *path = count ? paths[i] : "-";
-        int result = grep_path(path, options, output, count > 1 || (count && options->recursive), &matched);
+        int result = grep_path(path, options, output, count > 1 || (count && options->recursive), &matched, 0);
         if (options->quiet && matched) return 0;
         if (result) error = 1;
         if (result == GREP_WRITE) return GREP_WRITE;

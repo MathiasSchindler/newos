@@ -1,6 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/wc.h"
 
 #define HEAD_IO_BUFFER_SIZE 8192U
 
@@ -128,32 +129,25 @@ static int parse_options(int argc, char **argv, HeadOptions *options, int *arg_i
 static int print_head_lines(int fd, unsigned long long limit) {
     char buffer[HEAD_IO_BUFFER_SIZE];
     long bytes_read;
-    unsigned long long lines_seen = 0;
 
     if (limit == 0) {
         return 0;
     }
 
     while ((bytes_read = platform_read(fd, buffer, sizeof(buffer))) > 0) {
-        long i;
         size_t write_len = (size_t)bytes_read;
-
-        for (i = 0; i < bytes_read; ++i) {
-            if (buffer[i] == '\n') {
-                lines_seen += 1;
-                if (lines_seen >= limit) {
-                    write_len = (size_t)i + 1U;
-                    break;
-                }
+        size_t lines = platform_wc_newlines((const unsigned char *)buffer, write_len);
+        if (lines >= limit) {
+            size_t i = 0;
+            while (limit) {
+                if (buffer[i++] == '\n') --limit;
             }
-        }
-
-        if (write_len > 0U && rt_write_all(1, buffer, write_len) != 0) {
-            return -1;
-        }
-        if (lines_seen >= limit) {
+            if (rt_write_all(1, buffer, i)) return -1;
+            if (i < write_len) (void)platform_seek(fd, (long long)i - bytes_read, PLATFORM_SEEK_CUR);
             return 0;
         }
+        limit -= lines;
+        if (rt_write_all(1, buffer, write_len)) return -1;
     }
 
     return bytes_read < 0 ? -1 : 0;

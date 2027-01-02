@@ -20,10 +20,22 @@ assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/wide.out" "ls lost or mi
 "$TEST_BIN_DIR/ls" -ln "$WORK_DIR/wide" > "$WORK_DIR/metadata"
 awk 'NR>1 {print $NF}' "$WORK_DIR/metadata" > "$WORK_DIR/names"
 assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/names" "ls -ln truncated a wide directory"
+if "$TEST_BIN_DIR/ls" -ln "$WORK_DIR/wide" < "$WORK_DIR/names" 1<&0 2> "$WORK_DIR/write.err"; then
+    fail "ls -ln ignored an output failure"
+fi
+assert_file_contains "$WORK_DIR/write.err" 'write error' "ls did not diagnose failed metadata output"
 mkdir "$WORK_DIR/wide/nested"
 : > "$WORK_DIR/wide/nested/child"
 "$TEST_BIN_DIR/ls" -R "$WORK_DIR/wide" > "$WORK_DIR/recursive"
 assert_file_contains "$WORK_DIR/recursive" '^child$' "ls -R skipped children in a wide directory"
+
+"$TEST_BIN_DIR/find" "$WORK_DIR/wide" -type f | LC_ALL=C sort > "$WORK_DIR/wide.paths"
+"$TEST_BIN_DIR/rg" --files "$WORK_DIR/wide" > "$WORK_DIR/rg.paths"
+LC_ALL=C sort "$WORK_DIR/rg.paths" > "$WORK_DIR/rg.sorted"
+assert_files_equal "$WORK_DIR/wide.paths" "$WORK_DIR/rg.sorted" "rg --files missed entries in a wide directory"
+"$TEST_BIN_DIR/sh" -c 'printf "%s\n" "$1"/file-*' sh "$WORK_DIR/wide" > "$WORK_DIR/glob"
+sed 's|.*/||' "$WORK_DIR/glob" > "$WORK_DIR/glob.names"
+assert_files_equal "$WORK_DIR/wide.expected" "$WORK_DIR/glob.names" "shell glob lost names in a wide directory"
 
 mkdir -p "$WORK_DIR/sortdir" "$WORK_DIR/tree/subdir"
 printf '1\n' > "$WORK_DIR/sortdir/small"

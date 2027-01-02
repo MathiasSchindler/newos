@@ -2,7 +2,7 @@
 #include "runtime.h"
 #include "../../platform/common/sha512.h"
 
-static unsigned long long crypto_rotr64(unsigned long long value, unsigned int count) {
+static PLATFORM_SHA512_INLINE unsigned long long crypto_rotr64(unsigned long long value, unsigned int count) {
     return (value >> count) | (value << (64U - count));
 }
 
@@ -29,7 +29,7 @@ static const unsigned long long g_sha512_k[80] = {
     0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
 };
 
-static void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned char block[128]) {
+static PLATFORM_SHA512_INLINE void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned char block[128]) {
     unsigned long long w[80];
     unsigned long long a;
     unsigned long long b;
@@ -97,6 +97,28 @@ static void crypto_sha512_transform(CryptoSha512Context *ctx, const unsigned cha
     ctx->state[7] += h;
 }
 
+#ifdef PLATFORM_SHA512_FAST
+static PLATFORM_SHA512_FAST void crypto_sha512_fast_blocks(CryptoSha512Context *ctx, const unsigned char *data, size_t blocks) {
+    while (blocks--) {
+        crypto_sha512_transform(ctx, data);
+        data += CRYPTO_SHA512_BLOCK_SIZE;
+    }
+}
+#endif
+
+static void crypto_sha512_blocks(CryptoSha512Context *ctx, const unsigned char *data, size_t blocks) {
+#ifdef PLATFORM_SHA512_FAST
+    if (blocks > 1 && platform_sha512_fast()) {
+        crypto_sha512_fast_blocks(ctx, data, blocks);
+        return;
+    }
+#endif
+    while (blocks--) {
+        crypto_sha512_transform(ctx, data);
+        data += CRYPTO_SHA512_BLOCK_SIZE;
+    }
+}
+
 static void crypto_sha512_add_bits(CryptoSha512Context *ctx, unsigned long long bits) {
     unsigned long long old_low = ctx->bit_count_low;
 
@@ -153,8 +175,9 @@ void crypto_sha512_update(CryptoSha512Context *ctx, const unsigned char *data, s
 
     while (i < len) {
         if (!ctx->buffer_len && len - i >= CRYPTO_SHA512_BLOCK_SIZE) {
-            crypto_sha512_transform(ctx, data + i);
-            i += CRYPTO_SHA512_BLOCK_SIZE;
+            size_t blocks = (len - i) / CRYPTO_SHA512_BLOCK_SIZE;
+            crypto_sha512_blocks(ctx, data + i, blocks);
+            i += blocks * CRYPTO_SHA512_BLOCK_SIZE;
             continue;
         }
         size_t space = CRYPTO_SHA512_BLOCK_SIZE - ctx->buffer_len;
@@ -165,7 +188,7 @@ void crypto_sha512_update(CryptoSha512Context *ctx, const unsigned char *data, s
         i += chunk;
 
         if (ctx->buffer_len == CRYPTO_SHA512_BLOCK_SIZE) {
-            crypto_sha512_transform(ctx, ctx->buffer);
+            crypto_sha512_blocks(ctx, ctx->buffer, 1);
             ctx->buffer_len = 0U;
         }
     }

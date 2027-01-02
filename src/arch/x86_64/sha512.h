@@ -4,7 +4,7 @@
 typedef unsigned long long Sha512Pair __attribute__((__vector_size__(16), __aligned__(1), __may_alias__));
 
 /* W[t] depends on W[t-2], so two adjacent schedule words are independent. */
-static inline void x86_sha512_schedule(unsigned long long *w) {
+static inline __attribute__((always_inline)) void x86_sha512_schedule(unsigned long long *w) {
     Sha512Pair y = *(const Sha512Pair *)(w + 14);
     for (unsigned int j = 0; j < 8; j += 2) {
         Sha512Pair x = *(const Sha512Pair *)(w + j + 1);

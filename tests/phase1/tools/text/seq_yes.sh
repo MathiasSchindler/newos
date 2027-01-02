@@ -20,6 +20,8 @@ check_seq_integer() {
 
 check_seq_integer 5
 check_seq_integer -s ',' 8 10001
+check_seq_integer -s '::' 93 7 20100
+check_seq_integer -s '' 0 9 1100
 check_seq_integer 999999999999999998 1000000000000000001
 check_seq_integer -s '::' 3 -2
 check_seq_integer -s '' -3 2 3

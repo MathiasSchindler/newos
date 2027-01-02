@@ -85,6 +85,7 @@ extern char **__newos_environ;
 #define LINUX_F_GETFD 1
 #define LINUX_F_SETFD 2
 #define LINUX_FD_CLOEXEC 1
+#define LINUX_CLOSE_RANGE_CLOEXEC 4
 
 #define LINUX_WNOHANG 1
 #define LINUX_TCGETS 0x5401

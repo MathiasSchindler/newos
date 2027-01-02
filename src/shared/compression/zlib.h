@@ -34,8 +34,12 @@ void compression_deflate_reader_init(CompressionDeflateReader *reader, Compressi
 int compression_deflate_read_byte(CompressionDeflateReader *reader);
 int compression_deflate_inflate_member(CompressionDeflateReader *reader, CompressionStreamWrite write_output,
                                       void *context, size_t output_limit, size_t *output_size_out);
-/* Emit a byte-aligned chunk (at most 65535 input bytes); reserve input_size + 5 bytes. */
-int compression_deflate_encode_block(const unsigned char *input, size_t input_size, unsigned char *output,
+#define COMPRESSION_DEFLATE_WINDOW 32768U
+typedef struct CompressionDeflateEncoder CompressionDeflateEncoder;
+CompressionDeflateEncoder *compression_deflate_encoder_create(void);
+void compression_deflate_encoder_free(CompressionDeflateEncoder *encoder);
+/* The first history bytes precede the new chunk and are not emitted again. */
+int compression_deflate_encode_block(CompressionDeflateEncoder *encoder, const unsigned char *input, size_t history, size_t input_size, unsigned char *output,
                                     size_t capacity, size_t *size_out, int level, int final_block);
 int compression_deflate_inflate_raw_stream(CompressionStreamRead read_input, void *input_context,
                                            CompressionStreamWrite write_output, void *output_context,

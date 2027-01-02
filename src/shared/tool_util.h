@@ -28,7 +28,7 @@ int tool_validate_absolute_program_path(const char *tool_name, const char *path)
     X(CONTINUE, "continue") X(WAIT, "wait") X(READ, "read") X(TRAP, "trap") X(ULIMIT, "ulimit") \
     X(TRUE, "true") X(FALSE, "false") X(ECHO, "echo") X(PRINTF, "printf") X(TEST, "test") \
     X(BRACKET, "[") X(PWD, "pwd") X(DIRNAME, "dirname") X(BASENAME, "basename") X(CAT, "cat") \
-    X(CMP, "cmp") X(MKDIR, "mkdir") X(WC, "wc")
+    X(CMP, "cmp") X(MKDIR, "mkdir") X(WC, "wc") X(EXEC, "exec")
 
 #define TOOL_BUILTIN_ID(id, text) TOOL_BUILTIN_##id,
 typedef enum {
@@ -407,6 +407,17 @@ int tool_copy_path(const char *source_path, const char *dest_path, int recursive
 int tool_remove_path(const char *path, int recursive);
 /* Free successful results with rt_free. Returns 1 on directory errors, -1 on allocation failure. */
 int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count);
+
+typedef struct {
+    PlatformDirectory *cursor;
+    PlatformLightDirEntry *pending;
+    size_t index, count;
+} ToolDirectory;
+
+int tool_directory_open(ToolDirectory *dir, const char *path);
+/* Skips "." and ".." and releases the parent descriptor before recursion. */
+int tool_directory_next(ToolDirectory *dir, PlatformLightDirEntry *entry);
+void tool_directory_close(ToolDirectory *dir);
 
 typedef struct {
     int min_depth;

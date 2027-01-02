@@ -14,7 +14,8 @@ gzip [-c] [-d] [-f] [-k] [-1 ... -9] [file ...]
 
 `gzip` compresses one or more files using the project's built-in gzip/deflate
 support. The encoder processes up to 65,535 bytes at a time, using LZ77
-matches and Huffman codes or stored blocks for incompressible data.
+matches and Huffman codes or stored blocks for incompressible data. It
+retains the last 32 KiB of history across blocks, including stored blocks.
 `gzip -d` uses the same built-in streaming decoder as `gunzip`.
 
 ## CURRENT CAPABILITIES

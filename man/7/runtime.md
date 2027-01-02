@@ -30,7 +30,9 @@ hosted and freestanding builds.
   its depth limit. It does not guarantee stable order.
   `rt_sort_strings` orders pointers to NUL-terminated strings by unsigned
   byte value. Large unsorted arrays are grouped by the byte after their
-  common prefix. Small arrays and allocation failures use `rt_sort` directly.
+  common prefix. For 16 to 127 names with a long shared prefix, the
+  sorter verifies and skips that prefix during `rt_sort` and then restores
+  the original pointers.
 - `string.c` — string copying, comparison, parsing, and path joining helpers.
   `rt_unsigned_to_string` returns the number of digits written, excluding
   the terminator, so callers can append without scanning the result. It
@@ -72,6 +74,11 @@ hosted and freestanding builds.
 ### Shared utilities (`src/shared`)
 
 - `tool_util.*` — common CLI parsing, error reporting, path, regex, and copy/remove helpers
+- `tool_fs.c` — the directory walker streams flat directories through
+  `platform_directory_open`, `platform_directory_next` and
+  `platform_directory_close`. Before descending it saves unread siblings
+  and closes the parent. `tool_read_directory` collects a growable snapshot
+  in one pass for sorting, ignore-file processing and shell globbing.
 - `tool_regex.c` — prepared case-sensitive literals up to 16 bytes first
   probe a candidate directly. After a mismatch, patterns of three or more
   bytes use Two-Way search; longer patterns start with Two-Way immediately.
@@ -107,7 +114,10 @@ hosted and freestanding builds.
   moduli and falls back to the generic reducer otherwise. SHA-1 and SHA-256
   process complete blocks in batches. On x86-64 they check for SHA and
   SSSE3 before using SHA-NI. SHA-384 and SHA-512 compute pairs of message
-  schedule words with SSE2 when available. The optional ARM SHA-256 path
+  schedule words with SSE2 when available. For multiple complete blocks
+  they can dispatch to AVX-512F/VL and BMI2 on x86-64 when the OS saves
+  the required register state. `NEWOS_SHA512_DISABLE_AVX512` disables
+  that path without disabling SSE2. The optional ARM SHA-256 path
   remains controlled by `NEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA`. Use
   `NEWOS_DISABLE_SHA_NI`, `NEWOS_SHA512_DISABLE_SSE2` and
   `NEWOS_DISABLE_PCLMUL` to test the portable x86-64 fallbacks.

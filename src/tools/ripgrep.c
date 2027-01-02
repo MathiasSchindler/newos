@@ -4,7 +4,6 @@
 #include "tool_grep.h"
 #include "../platform/common/string_scan.h"
 
-#define RG_ENTRY_CAPACITY 1024
 #define RG_LINE_CAPACITY 8192
 #define RG_PATH_CAPACITY 1024
 #define RG_GLOB_CAPACITY 128
@@ -44,6 +43,7 @@ typedef struct {
     int use_ignore_files;
     int follow_symlinks;
     int files_mode;
+    ToolOutputBuffer *file_list;
     int type_list;
     int sort_path;
     int stats;
@@ -53,6 +53,7 @@ typedef struct {
     int color_mode;
     ToolRegexPattern literal;
     ToolLiteral count_literal;
+    char folded_literal[256];
     const char *patterns[RG_MAX_PATTERNS];
     int pattern_count;
     const char *globs[RG_MAX_GLOBS];
@@ -209,8 +210,8 @@ static int path_excluded_by_negative_glob(const RgOptions *options, const char *
 }
 
 static int compare_dir_entries_by_name(const void *left_ptr, const void *right_ptr) {
-    const PlatformDirEntry *left = (const PlatformDirEntry *)left_ptr;
-    const PlatformDirEntry *right = (const PlatformDirEntry *)right_ptr;
+    const PlatformLightDirEntry *left = left_ptr;
+    const PlatformLightDirEntry *right = right_ptr;
     return rt_strcmp(left->name, right->name);
 }
 
@@ -266,10 +267,17 @@ static int prepare_literal(RgOptions *options) {
         prepared.ignore_case = options->ignore_case;
         options->literal = prepared;
     }
-    if (options->count_only && !options->ignore_case && !options->stats &&
+    if (options->count_only && !options->stats &&
         !options->invert_match && !options->has_max_count &&
         !options->files_with_matches && !options->files_without_match &&
         length && rt_find_byte(pattern, length, '\n') == length) {
+        if (options->ignore_case) {
+            /* The runtime's simple fold never maps a non-ASCII scalar to ASCII. */
+            if (length > sizeof(options->folded_literal)) return 0;
+            memcpy(options->folded_literal, pattern, length);
+            platform_grep_lower_ascii(options->folded_literal, length);
+            pattern = options->folded_literal;
+        }
         tool_literal_init(&options->count_literal, pattern, length);
     }
     return 0;
@@ -405,7 +413,7 @@ static int load_ignore_file(RgOptions *options, const char *path, const char *ba
     return 0;
 }
 
-static int directory_entries_have_file(const PlatformDirEntry *entries, size_t count, const char *name) {
+static int directory_entries_have_file(const PlatformLightDirEntry *entries, size_t count, const char *name) {
     size_t i;
 
     for (i = 0U; i < count; ++i) {
@@ -414,7 +422,7 @@ static int directory_entries_have_file(const PlatformDirEntry *entries, size_t c
     return 0;
 }
 
-static int load_directory_ignore_files(RgOptions *options, const char *dir_path, const PlatformDirEntry *entries, size_t count) {
+static int load_directory_ignore_files(RgOptions *options, const char *dir_path, const PlatformLightDirEntry *entries, size_t count) {
     char path[RG_PATH_CAPACITY];
 
     if (directory_entries_have_file(entries, count, ".gitignore") && tool_join_path(dir_path, ".gitignore", path, sizeof(path)) == 0) {
@@ -739,7 +747,7 @@ static int rg_stream_file(int fd,
     if (options->count_literal.length) {
         static char count_chunk[TOOL_REGEX_MAX_PATTERN_BYTES + TOOL_GREP_READ_SIZE];
         int rc = tool_count_literal_lines(fd, count_chunk + TOOL_REGEX_MAX_PATTERN_BYTES, options->count_literal.length,
-                                          tool_literal_end, &options->count_literal, 0, &match_count);
+                                          tool_literal_end, &options->count_literal, 0, options->ignore_case, &match_count);
         if (rc < 0) return -1;
         if (rc) {
             if (matched_out) *matched_out = 0;
@@ -868,7 +876,11 @@ static int rg_search_file(const char *path,
         return 0;
     }
     if (options->files_mode) {
-        if (rt_write_line(1, path) != 0) {
+        if (!options->file_list) return -1;
+        if (tool_output_buffer_write_cstr(options->file_list, path) ||
+            tool_output_buffer_write_char(options->file_list, '\n')) {
+            tool_write_error("ripgrep", "write error", 0);
+            options->file_list = 0;
             *error_out = 1;
             return -1;
         }
@@ -915,10 +927,9 @@ static int rg_search_directory(const char *path,
                                int depth,
                                int *matched_out,
                                int *error_out) {
-    PlatformDirEntry entries[RG_ENTRY_CAPACITY];
+    PlatformLightDirEntry *entries;
     size_t count = 0U;
     size_t i;
-    int is_directory = 0;
     int any_match = 0;
 
     int ignore_mark = options->ignore_pattern_count;
@@ -931,7 +942,7 @@ static int rg_search_directory(const char *path,
         if (matched_out != 0) *matched_out = 0;
         return 0;
     }
-    if (platform_collect_entries(path, 1, entries, RG_ENTRY_CAPACITY, &count, &is_directory) != 0 || !is_directory) {
+    if (tool_read_directory(path, 1, &entries, &count)) {
         if (!options->no_messages) tool_write_error("ripgrep", "cannot read directory ", path);
         *error_out = 1;
         options->ignore_pattern_count = ignore_mark;
@@ -940,7 +951,7 @@ static int rg_search_directory(const char *path,
     if (load_directory_ignore_files(options, path, entries, count) != 0) {
         *error_out = 1;
         options->ignore_pattern_count = ignore_mark;
-        platform_free_entries(entries, count);
+        rt_free(entries);
         return -1;
     }
     if (options->sort_path) rt_sort(entries, count, sizeof(entries[0]), compare_dir_entries_by_name);
@@ -960,12 +971,17 @@ static int rg_search_directory(const char *path,
             *error_out = 1;
             continue;
         }
-        if (path_is_ignored(options, child_path, entries[i].is_dir)) {
+        int is_dir = entries[i].is_dir;
+        if ((!entries[i].has_type || options->follow_symlinks) &&
+            path_is_directory_for_options(options, child_path, &is_dir)) {
+            if (!options->no_messages) tool_write_error("ripgrep", "cannot inspect ", child_path);
+            *error_out = 1;
             continue;
         }
-        if (rg_search_path(child_path, options, 1, depth + 1, &child_matched, error_out) != 0) {
-            continue;
-        }
+        if (path_is_ignored(options, child_path, is_dir)) continue;
+        int result = is_dir ? rg_search_directory(child_path, options, depth + 1, &child_matched, error_out)
+                            : rg_search_file(child_path, options, !options->no_filename, &child_matched, error_out);
+        if (result) continue;
         if (child_matched) {
             any_match = 1;
             if (options->quiet) {
@@ -974,7 +990,7 @@ static int rg_search_directory(const char *path,
         }
     }
 
-    platform_free_entries(entries, count);
+    rt_free(entries);
     options->ignore_pattern_count = ignore_mark;
     if (matched_out != 0) {
         *matched_out = any_match;
@@ -1385,6 +1401,9 @@ int main(int argc, char **argv) {
         options.files_without_match = 0;
     }
     if (options.files_mode) {
+        static ToolOutputBuffer output;
+        tool_output_buffer_init(&output, 1);
+        options.file_list = &output;
         path_start = s.argi;
     } else {
         if (options.pattern_count == 0) {
@@ -1407,14 +1426,8 @@ int main(int argc, char **argv) {
     }
 
     path_count = argc - path_start;
-    if (path_count <= 0) {
+    if (path_count <= 0 && !options.files_mode) {
         int matched = 0;
-        if (options.files_mode) {
-            if (rg_search_path(".", &options, 1, 0, &matched, &had_error) != 0 && had_error) {
-                return 2;
-            }
-            return 0;
-        }
         if (!platform_isatty(0)) {
             if (rg_stream_file(0, "<stdin>", &options, 0, &matched) != 0) {
                 return 2;
@@ -1441,9 +1454,10 @@ int main(int argc, char **argv) {
         return matched ? 0 : 1;
     }
 
-    for (i = path_start; i < argc; ++i) {
+    for (i = 0; i < (path_count ? path_count : 1); ++i) {
         int matched = 0;
-        if (rg_search_path(argv[i], &options, path_count > 1, 0, &matched, &had_error) != 0 && options.quiet && matched) {
+        const char *path = path_count ? argv[path_start + i] : ".";
+        if (rg_search_path(path, &options, path_count > 1, 0, &matched, &had_error) != 0 && options.quiet && matched) {
             any_match = 1;
             break;
         }
@@ -1455,12 +1469,12 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (had_error) {
+    if (options.file_list && tool_output_buffer_flush(options.file_list)) {
+        tool_write_error("ripgrep", "write error", 0);
         return 2;
     }
-    if (options.files_mode) {
-        return 0;
-    }
+    if (had_error) return 2;
+    if (options.files_mode) return 0;
     if (options.stats) {
         rt_write_cstr(1, "files searched: "); rt_write_uint(1, options.stats_files_searched); rt_write_char(1, '\n');
         rt_write_cstr(1, "files with matches: "); rt_write_uint(1, options.stats_files_with_matches); rt_write_char(1, '\n');

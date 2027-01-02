@@ -1,3 +1,9 @@
+.section .text.linux_signal_return,"ax",@progbits
+.global linux_signal_return
+linux_signal_return:
+    mov $15, %eax
+    syscall
+
 .section .text.linux_syscall0,"ax",@progbits
 .global linux_syscall0
 linux_syscall0:

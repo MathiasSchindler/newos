@@ -7,6 +7,15 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 phase1_prepare_workdir "filesystem/du"
 note "phase1 filesystem du"
 
+mkdir -p "$WORK_DIR/links/a" "$WORK_DIR/links/b"
+printf 'shared' > "$WORK_DIR/links/a/file"
+ln "$WORK_DIR/links/a/file" "$WORK_DIR/links/b/other"
+"$TEST_BIN_DIR/du" -abc "$WORK_DIR/links/a/file" "$WORK_DIR/links/b/other" > "$WORK_DIR/once"
+printf '6\t%s\n6\ttotal\n' "$WORK_DIR/links/a/file" > "$WORK_DIR/once.expected"
+assert_files_equal "$WORK_DIR/once.expected" "$WORK_DIR/once" "du counted the same hard link twice"
+"$TEST_BIN_DIR/du" -bcl "$WORK_DIR/links/a/file" "$WORK_DIR/links/b/other" > "$WORK_DIR/twice"
+assert_file_contains "$WORK_DIR/twice" '^12[[:space:]]total$' "du -l did not count both hard links"
+
 if [ "$(uname -s)" = Linux ]; then
     dd if=/dev/zero of="$WORK_DIR/sparse" bs=1024 count=1 seek=8191 2>/dev/null
     blocks=$(stat -c %b "$WORK_DIR/sparse")

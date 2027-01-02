@@ -9,14 +9,16 @@
 #define ZLIB_MAX_DISTANCE_SYMBOLS 32U
 #define ZLIB_MAX_CODE_LENGTH_SYMBOLS 19U
 #define ZLIB_LZ77_HASH_SIZE 65536U
-#define ZLIB_LZ77_WINDOW_SIZE 32768U
+#define ZLIB_LZ77_WINDOW_SIZE COMPRESSION_DEFLATE_WINDOW
 #define ZLIB_LZ77_EMPTY 0xffffffffU
 #define ZLIB_MAX_TOKENS 1048576U
 
-typedef struct {
+struct CompressionDeflateEncoder {
     unsigned int head[ZLIB_LZ77_HASH_SIZE];
     unsigned int previous[ZLIB_LZ77_WINDOW_SIZE];
-} ZlibLz77Table;
+    unsigned int base, end;
+};
+typedef CompressionDeflateEncoder ZlibLz77Table;
 
 typedef struct {
     unsigned short value;
@@ -1023,6 +1025,17 @@ static unsigned int zlib_lz77_hash(const unsigned char *input) {
 static void zlib_lz77_table_init(ZlibLz77Table *table) {
     /* A chain link is only read after insertion initializes that slot. */
     rt_memset(table->head, 0xff, sizeof(table->head));
+    table->base = table->end = 0;
+}
+
+CompressionDeflateEncoder *compression_deflate_encoder_create(void) {
+    CompressionDeflateEncoder *encoder = rt_malloc(sizeof(*encoder));
+    if (encoder) zlib_lz77_table_init(encoder);
+    return encoder;
+}
+
+void compression_deflate_encoder_free(CompressionDeflateEncoder *encoder) {
+    rt_free(encoder);
 }
 
 static void zlib_lz77_insert(const unsigned char *input, size_t input_size, ZlibLz77Table *table, size_t offset) {
@@ -1030,8 +1043,9 @@ static void zlib_lz77_insert(const unsigned char *input, size_t input_size, Zlib
 
     if (offset + 2U >= input_size) return;
     hash = zlib_lz77_hash(input + offset);
-    table->previous[offset & (ZLIB_LZ77_WINDOW_SIZE - 1U)] = table->head[hash];
-    table->head[hash] = (unsigned int)offset;
+    unsigned int position = table->base + (unsigned int)offset;
+    table->previous[position & (ZLIB_LZ77_WINDOW_SIZE - 1U)] = table->head[hash];
+    table->head[hash] = position;
 }
 
 static ZlibMatch zlib_lz77_find_match(const unsigned char *input, size_t input_size, const ZlibLz77Table *table, size_t input_offset, unsigned int max_slots) {
@@ -1041,43 +1055,48 @@ static ZlibMatch zlib_lz77_find_match(const unsigned char *input, size_t input_s
     match.distance = 0U;
     if (input_offset + 2U < input_size) {
         unsigned int hash = zlib_lz77_hash(input + input_offset);
-        unsigned int candidate = table->head[hash];
+        unsigned int position = table->head[hash];
         unsigned int probes;
 
-        for (probes = 0U; probes < max_slots && candidate != ZLIB_LZ77_EMPTY; ++probes) {
+        for (probes = 0U; probes < max_slots && position != ZLIB_LZ77_EMPTY; ++probes) {
             unsigned int length = 0U;
+            unsigned int candidate = position - table->base;
             unsigned int max_length = input_size - input_offset > 258U ? 258U : (unsigned int)(input_size - input_offset);
-            unsigned int next_candidate;
-
             if ((size_t)candidate >= input_offset) break;
             if (input_offset - (size_t)candidate > ZLIB_LZ77_WINDOW_SIZE) break;
-            next_candidate = table->previous[candidate & (ZLIB_LZ77_WINDOW_SIZE - 1U)];
-            if (input[candidate + match.length] != input[input_offset + match.length]) {
-                candidate = next_candidate;
-                continue;
-            }
+            position = table->previous[position & (ZLIB_LZ77_WINDOW_SIZE - 1U)];
+            if (input[candidate + match.length] != input[input_offset + match.length]) continue;
             while (length < max_length && input[(size_t)candidate + (size_t)length] == input[input_offset + (size_t)length]) length += 1U;
             if (length > match.length && length >= 3U) {
                 match.length = length;
                 match.distance = (unsigned int)(input_offset - (size_t)candidate);
                 if (match.length == max_length) break;
             }
-            candidate = next_candidate;
         }
     }
     return match;
 }
 
-static int zlib_tokenize_lz77(const unsigned char *input, size_t input_size, ZlibToken *tokens, size_t token_capacity, size_t *token_count_out, int level) {
-    ZlibLz77Table *table;
-    size_t input_offset = 0U;
+static int zlib_tokenize_lz77(ZlibLz77Table *table, const unsigned char *input, size_t history, size_t input_size,
+                              ZlibToken *tokens, size_t token_capacity, size_t *token_count_out, int level) {
+    size_t input_offset = history > 2 ? history - 2 : 0;
     unsigned int max_slots = level <= 2 ? 2U : (level <= 5 ? 4U : (level <= 7 ? 8U : 16U));
     int lazy = level >= 5;
 
     if (input == 0 || tokens == 0 || token_count_out == 0) return -1;
-    table = (ZlibLz77Table *)rt_malloc(sizeof(*table));
-    if (table == 0) return -1;
-    zlib_lz77_table_init(table);
+    if (history > table->end) return -1;
+    /* Keep absolute positions until they would wrap. Only the two triples
+       crossing a chunk boundary were missing from the previous hash chains. */
+    if (input_size > ZLIB_LZ77_EMPTY - table->end) {
+        zlib_lz77_table_init(table);
+        table->end = (unsigned int)history;
+        input_offset = 0;
+    }
+    table->base = table->end - (unsigned int)history;
+    table->end += (unsigned int)input_size;
+    input_size += history;
+    for (; input_offset < history; ++input_offset)
+        zlib_lz77_insert(input, input_size, table, input_offset);
     *token_count_out = 0U;
     while (input_offset < input_size) {
         ZlibMatch match = zlib_lz77_find_match(input, input_size, table, input_offset, max_slots);
@@ -1087,7 +1106,7 @@ static int zlib_tokenize_lz77(const unsigned char *input, size_t input_size, Zli
             ZlibMatch next_match = zlib_lz77_find_match(input, input_size, table, input_offset + 1U, max_slots);
             if (next_match.length > match.length) match.length = 0U;
         }
-        if (*token_count_out >= token_capacity) { rt_free(table); return -1; }
+        if (*token_count_out >= token_capacity) return -1;
         if (match.length >= 3U) {
             unsigned int step;
             tokens[*token_count_out].value = (unsigned short)match.length;
@@ -1102,7 +1121,6 @@ static int zlib_tokenize_lz77(const unsigned char *input, size_t input_size, Zli
             input_offset += 1U;
         }
     }
-    rt_free(table);
     return 0;
 }
 
@@ -1140,7 +1158,8 @@ static int zlib_write_lengths(ZlibBitWriter *writer, const unsigned char *length
     return 0;
 }
 
-static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *tokens, size_t token_count, int final_block) {
+static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *tokens, size_t token_count,
+                                    int final_block, size_t stored_size) {
     unsigned int lit_freq[286];
     unsigned int dist_freq[30];
     unsigned char lit_lengths[286];
@@ -1152,6 +1171,7 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
     static const unsigned char code_order[ZLIB_MAX_CODE_LENGTH_SYMBOLS] = { 16U, 17U, 18U, 0U, 8U, 7U, 9U, 6U, 10U, 5U, 11U, 4U, 12U, 3U, 13U, 2U, 14U, 1U, 15U };
     unsigned int i;
     unsigned int hclen = 19U;
+    size_t extra_count = 0;
 
     rt_memset(lit_freq, 0, sizeof(lit_freq));
     rt_memset(dist_freq, 0, sizeof(dist_freq));
@@ -1164,12 +1184,15 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
             unsigned int extra_value;
             if (zlib_length_symbol(tokens[i].value, &symbol, &extra_bits, &extra_value) != 0) return -1;
             lit_freq[symbol] += 1U;
+            extra_count += extra_bits;
             if (zlib_distance_symbol(tokens[i].distance, &symbol, &extra_bits, &extra_value) != 0) return -1;
             dist_freq[symbol] += 1U;
+            extra_count += extra_bits;
         }
     }
     lit_freq[256] += 1U;
-    if (dist_freq[0] == 0U) dist_freq[0] = 1U;
+    int dummy_distance = !dist_freq[0];
+    if (dummy_distance) dist_freq[0] = 1U;
     if (zlib_build_code_lengths(lit_freq, 286U, 15U, lit_lengths) != 0) return -1;
     if (zlib_build_code_lengths(dist_freq, 30U, 15U, dist_lengths) != 0) return -1;
     zlib_build_codes(lit_lengths, 286U, lit_codes);
@@ -1188,6 +1211,14 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
     }
     if (zlib_write_lengths(writer, lit_lengths, 286, code_codes, code_lengths) ||
         zlib_write_lengths(writer, dist_lengths, 30, code_codes, code_lengths)) return -1;
+    /* Skip emitting incompressible data twice (dynamic, then fixed) just
+       to discover that a stored block is smaller. */
+    if (stored_size) {
+        size_t bits = writer->byte_offset * 8 + writer->bit_count + extra_count;
+        for (i = 0; i < 286; ++i) bits += lit_freq[i] * lit_lengths[i];
+        for (i = (unsigned int)dummy_distance; i < 30; ++i) bits += dist_freq[i] * dist_lengths[i];
+        if (bits >= stored_size * 8) return 1;
+    }
     for (i = 0U; i < token_count; ++i) {
         if (tokens[i].distance == 0U) {
             if (zlib_write_code(writer, lit_codes, lit_lengths, tokens[i].value) != 0) return -1;
@@ -1204,7 +1235,7 @@ static int zlib_emit_dynamic_tokens(ZlibBitWriter *writer, const ZlibToken *toke
     return zlib_write_code(writer, lit_codes, lit_lengths, 256U);
 }
 
-static int zlib_emit_level_block(ZlibBitWriter *writer, const unsigned char *input, size_t input_size, int level, int final_block) {
+static int zlib_emit_level_block(ZlibBitWriter *writer, ZlibLz77Table *encoder, const unsigned char *input, size_t history, size_t input_size, int level, int final_block) {
     ZlibToken *tokens = 0;
     size_t token_capacity;
     size_t token_count = 0U;
@@ -1216,9 +1247,16 @@ static int zlib_emit_level_block(ZlibBitWriter *writer, const unsigned char *inp
     if (token_capacity > ((size_t)-1) / sizeof(*tokens)) return -1;
     tokens = (ZlibToken *)rt_malloc((token_capacity == 0U ? 1U : token_capacity) * sizeof(*tokens));
     if (tokens == 0) return -1;
-    if (zlib_tokenize_lz77(input, input_size, tokens, token_capacity, &token_count, level) != 0) goto cleanup;
+    ZlibLz77Table *table = encoder ? encoder : compression_deflate_encoder_create();
+    if (!table) goto cleanup;
+    int failed = zlib_tokenize_lz77(table, input, history, input_size, tokens, token_capacity, &token_count, level);
+    if (!encoder) compression_deflate_encoder_free(table);
+    if (failed) goto cleanup;
     use_dynamic = level >= 6 && input_size >= 2048U;
-    if (use_dynamic) result = zlib_emit_dynamic_tokens(writer, tokens, token_count, final_block);
+    if (use_dynamic) {
+        result = zlib_emit_dynamic_tokens(writer, tokens, token_count, final_block, encoder ? input_size + 5 : 0);
+        if (result == 1) goto cleanup;
+    }
     if (!use_dynamic || result != 0) {
         /* A frequency tree can exceed DEFLATE's 15-bit code length limit. */
         zlib_bit_writer_init(writer, writer->data, writer->capacity);
@@ -1233,12 +1271,13 @@ cleanup:
     return result;
 }
 
-int compression_deflate_encode_block(const unsigned char *input, size_t input_size, unsigned char *output,
+int compression_deflate_encode_block(CompressionDeflateEncoder *encoder, const unsigned char *input, size_t history, size_t input_size, unsigned char *output,
                                     size_t capacity, size_t *size_out, int level, int final_block) {
     ZlibBitWriter writer;
-    if (!input || !output || !size_out || input_size > 65535U || capacity < input_size + 5U) return -1;
+    if (!encoder || !input || !output || !size_out || history > ZLIB_LZ77_WINDOW_SIZE ||
+        input_size > 65535U || capacity < input_size + 5U) return -1;
     zlib_bit_writer_init(&writer, output, capacity);
-    int result = zlib_emit_level_block(&writer, input, input_size, level, final_block);
+    int result = zlib_emit_level_block(&writer, encoder, input, history, input_size, level, final_block);
     if (result < 0) return -1;
     if (!result && (final_block || writer.byte_offset < input_size)) {
         /* An empty stored block aligns the next chunk without padding a Huffman block. */
@@ -1256,7 +1295,7 @@ int compression_deflate_encode_block(const unsigned char *input, size_t input_si
     output[2] = (unsigned char)(input_size >> 8);
     output[3] = (unsigned char)~output[1];
     output[4] = (unsigned char)~output[2];
-    memcpy(output + 5, input, input_size);
+    memcpy(output + 5, input + history, input_size);
     *size_out = input_size + 5;
     return 0;
 }
@@ -1284,7 +1323,7 @@ int compression_zlib_deflate_level(const unsigned char *input, size_t input_size
         int final_block;
         if (chunk_size > split_size) chunk_size = split_size;
         final_block = offset + chunk_size >= input_size;
-        if (zlib_emit_level_block(&writer, input + offset, chunk_size, level, final_block) != 0) {
+        if (zlib_emit_level_block(&writer, 0, input + offset, 0, chunk_size, level, final_block) != 0) {
             if (offset == 0U && input_size > ZLIB_MAX_TOKENS) return compression_zlib_fixed_lz77(input, input_size, output, output_capacity, output_size_out);
             goto cleanup;
         }

@@ -4,7 +4,29 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef char X86Wide __attribute__((__vector_size__(32)));
+typedef char X86Wide __attribute__((__vector_size__(32), __aligned__(1), __may_alias__));
+
+#if !defined(NEWOS_MEMORY_DISABLE_SSE2)
+/* Load the entire group before stores can overwrite any of its input. */
+static __attribute__((target("avx2"))) size_t x86_move_backward(unsigned char *dst, const unsigned char *src, size_t n) {
+    while ((uintptr_t)(dst + n) & 31U) {
+        --n;
+        dst[n] = src[n];
+    }
+    while (n >= 128U) {
+        n -= 128U;
+        const X86Wide *in = (const X86Wide *)(src + n);
+        volatile X86Wide *out = (volatile X86Wide *)(dst + n);
+        X86Wide a = in[0], b = in[1], c = in[2], d = in[3];
+        out[3] = d;
+        out[2] = c;
+        out[1] = b;
+        out[0] = a;
+    }
+    __builtin_ia32_vzeroupper();
+    return n;
+}
+#endif
 
 /* As with the SSE2 loads, string callers guarantee a readable page, not
    necessarily a C object extending beyond the first terminator. */

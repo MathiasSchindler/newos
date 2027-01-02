@@ -3,6 +3,11 @@
 #include "tool_util.h"
 
 #define DU_PATH_CAPACITY 1024
+#define DU_USAGE "Usage: du [-abchklms] [-L|-P] [--apparent-size] [-B SIZE] [-d N] [path ...]"
+
+typedef struct {
+    unsigned long long device, inode;
+} DuLink;
 
 typedef struct {
     int summarize;
@@ -11,6 +16,9 @@ typedef struct {
     int all_entries;
     int grand_total;
     int follow_symlinks;
+    int count_links;
+    DuLink *links;
+    size_t links_used, links_capacity;
     int max_depth_set;
     unsigned long long max_depth;
     unsigned long long block_size;
@@ -82,14 +90,43 @@ static int within_depth(const DuOptions *options, unsigned long long depth) {
     return depth <= options->max_depth;
 }
 
-static unsigned long long du_path(const char *path, const DuOptions *options, unsigned long long depth, int *ok_out) {
-    PlatformLightDirEntry *entries;
+static DuLink *link_slot(DuLink *links, size_t capacity, unsigned long long device, unsigned long long inode) {
+    size_t slot = (size_t)((inode ^ device) * 11400714819323198485ULL) & (capacity - 1);
+    while (links[slot].inode && (links[slot].inode != inode || links[slot].device != device))
+        slot = (slot + 1) & (capacity - 1);
+    return &links[slot];
+}
+
+static int seen_link(DuOptions *options, const PlatformDirEntry *entry) {
+    if (!entry->inode || options->count_links || (entry->nlink < 2 && !options->follow_symlinks)) return 0;
+    if (options->links_used >= options->links_capacity / 2) {
+        size_t capacity = options->links_capacity ? options->links_capacity * 2 : 32;
+        DuLink *links = rt_malloc_array(capacity, sizeof(*links));
+        if (!links) return -1;
+        rt_memset(links, 0, capacity * sizeof(*links));
+        for (size_t i = 0; i < options->links_capacity; ++i) {
+            DuLink old = options->links[i];
+            if (old.inode) *link_slot(links, capacity, old.device, old.inode) = old;
+        }
+        rt_free(options->links);
+        options->links = links;
+        options->links_capacity = capacity;
+    }
+    DuLink *slot = link_slot(options->links, options->links_capacity, entry->device, entry->inode);
+    if (slot->inode) return 1;
+    slot->device = entry->device;
+    slot->inode = entry->inode;
+    ++options->links_used;
+    return 0;
+}
+
+static unsigned long long du_path(const char *path, DuOptions *options, unsigned long long depth, int *ok_out) {
+    PlatformLightDirEntry entry;
     PlatformDirEntry current;
     char lookup_path[DU_PATH_CAPACITY];
     const char *scan_path = path;
-    size_t count = 0;
     unsigned long long total = 0ULL;
-    size_t i;
+    int rc;
 
     *ok_out = 0;
     if (options->follow_symlinks && tool_canonicalize_path(path, 1, 0, lookup_path, sizeof(lookup_path)) == 0) {
@@ -103,42 +140,43 @@ static unsigned long long du_path(const char *path, const DuOptions *options, un
 
     total = options->apparent_size ? current.size : current.blocks_512 * 512ULL;
     if (!current.is_dir) {
+        int seen = seen_link(options, &current);
+        if (seen < 0) {
+            tool_write_error("du", "out of memory tracking hard links", 0);
+            return 0;
+        }
         *ok_out = 1;
+        if (seen) return 0;
         if ((depth == 0ULL || options->all_entries) && within_depth(options, depth)) {
             print_total(total, path, options);
         }
         return total;
     }
 
-    if (tool_read_directory(scan_path, 1, &entries, &count)) {
-        return 0ULL;
-    }
-
-    for (i = 0; i < count; ++i) {
+    ToolDirectory dir;
+    if (tool_directory_open(&dir, scan_path)) return 0;
+    while ((rc = tool_directory_next(&dir, &entry)) > 0) {
         char child_path[DU_PATH_CAPACITY];
         int child_ok = 0;
 
-        if (rt_strcmp(entries[i].name, ".") == 0 || rt_strcmp(entries[i].name, "..") == 0) {
-            continue;
-        }
-
-        if (tool_join_path(scan_path, entries[i].name, child_path, sizeof(child_path)) != 0) {
-            rt_free(entries);
+        if (tool_join_path(scan_path, entry.name, child_path, sizeof(child_path)) != 0) {
+            tool_directory_close(&dir);
             return 0ULL;
         }
 
         total += du_path(child_path, options, depth + 1ULL, &child_ok);
         if (!child_ok) {
-            rt_free(entries);
+            tool_directory_close(&dir);
             return 0ULL;
         }
     }
 
+    tool_directory_close(&dir);
+    if (rc < 0) return 0;
     if (within_depth(options, depth)) {
         print_total(total, path, options);
     }
 
-    rt_free(entries);
     *ok_out = 1;
     return total;
 }
@@ -175,6 +213,11 @@ int main(int argc, char **argv) {
         }
 
         if (arg[1] == '-' && arg[2] != '\0') {
+            if (rt_strcmp(arg, "--count-links") == 0) {
+                options.count_links = 1;
+                argi += 1;
+                continue;
+            }
             if (rt_strcmp(arg, "--summarize") == 0) {
                 options.summarize = 1;
                 argi += 1;
@@ -218,7 +261,7 @@ int main(int argc, char **argv) {
             }
             if (rt_strcmp(arg, "--block-size") == 0 && argi + 1 < argc) {
                 if (parse_block_size_text(argv[argi + 1], &options.block_size) != 0) {
-                    rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+                    rt_write_line(2, DU_USAGE);
                     return 1;
                 }
                 argi += 2;
@@ -236,7 +279,7 @@ int main(int argc, char **argv) {
                 arg[11] == 'e' &&
                 arg[12] == '=') {
                 if (parse_block_size_text(arg + 13, &options.block_size) != 0) {
-                    rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+                    rt_write_line(2, DU_USAGE);
                     return 1;
                 }
                 argi += 1;
@@ -267,7 +310,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+            rt_write_line(2, DU_USAGE);
             return 1;
         }
 
@@ -295,6 +338,9 @@ int main(int argc, char **argv) {
             } else if (*flag == 'm') {
                 options.block_size = 1024ULL * 1024ULL;
                 flag += 1;
+            } else if (*flag == 'l') {
+                options.count_links = 1;
+                flag += 1;
             } else if (*flag == 'L') {
                 options.follow_symlinks = 1;
                 flag += 1;
@@ -309,7 +355,7 @@ int main(int argc, char **argv) {
                     flag += rt_strlen(flag);
                 } else {
                     if (argi + 1 >= argc || parse_block_size_text(argv[argi + 1], &options.block_size) != 0) {
-                        rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+                        rt_write_line(2, DU_USAGE);
                         return 1;
                     }
                     argi += 1;
@@ -323,14 +369,14 @@ int main(int argc, char **argv) {
                     flag += rt_strlen(flag);
                 } else {
                     if (argi + 1 >= argc || parse_depth_text(argv[argi + 1], &options) != 0) {
-                        rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+                        rt_write_line(2, DU_USAGE);
                         return 1;
                     }
                     argi += 1;
                     flag += 1;
                 }
             } else {
-                rt_write_line(2, "Usage: du [-a] [-b] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [path ...]");
+                rt_write_line(2, DU_USAGE);
                 return 1;
             }
         }
@@ -341,6 +387,7 @@ int main(int argc, char **argv) {
     if (argi >= argc) {
         int ok = 0;
         unsigned long long total = du_path(".", &options, 0ULL, &ok);
+        rt_free(options.links);
         if (!ok) {
             rt_write_line(2, "du: failed to inspect .");
             return 1;
@@ -367,5 +414,6 @@ int main(int argc, char **argv) {
         print_total(grand_total, "total", &options);
     }
 
+    rt_free(options.links);
     return exit_code;
 }

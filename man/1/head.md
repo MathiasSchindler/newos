@@ -14,6 +14,10 @@ head [-n [+|-]COUNT | -c [+|-]COUNT] [-qv] [file ...]
 
 The head tool prints the beginning of files by line count or byte count. It supports the common `+N` and `-N` variants for alternate ranges.
 
+For `-n N`, `head` returns any bytes read beyond the last requested line
+to a seekable input by repositioning its descriptor. A pipe cannot be
+rewound and may have been read ahead by part of one buffer.
+
 ## CURRENT CAPABILITIES
 
 - print the first 10 lines by default

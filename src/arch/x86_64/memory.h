@@ -3,6 +3,22 @@
 
 #include "cpu.h"
 #include "scan.h"
+#if !defined(NEWOS_DISABLE_AVX2)
+#include "avx2.h"
+#endif
+
+#if !defined(NEWOS_MEMORY_DISABLE_SSE2)
+static inline size_t x86_move_backward_bulk(unsigned char *dst, const unsigned char *src, size_t n) {
+#if !defined(NEWOS_DISABLE_AVX2)
+    if (x86_features() & X86_AVX2) return x86_move_backward(dst, src, n);
+#endif
+    while ((uintptr_t)(dst + n) & 15U) {
+        --n;
+        dst[n] = src[n];
+    }
+    return n;
+}
+#endif
 
 static inline __attribute__((always_inline)) int x86_large_rep(size_t n) {
 #if !defined(NEWOS_MEMORY_DISABLE_ERMS)

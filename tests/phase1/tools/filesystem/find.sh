@@ -7,6 +7,18 @@ ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/../../../.." && pwd)
 phase1_prepare_workdir "filesystem/find"
 note "phase1 filesystem find"
 
+deep="$WORK_DIR/deep"
+mkdir "$deep"
+i=0
+while [ "$i" -lt 40 ]; do
+    deep="$deep/d"
+    mkdir "$deep"
+    : > "$deep/file"
+    i=$((i + 1))
+done
+(ulimit -n 32; "$TEST_BIN_DIR/find" "$WORK_DIR/deep" -type f) > "$WORK_DIR/deep.out"
+assert_text_equals "$(wc -l < "$WORK_DIR/deep.out" | tr -d ' ')" 40 "find exhausted descriptors or lost siblings during descent"
+
 mkdir -p "$WORK_DIR/tree/keep" "$WORK_DIR/tree/skip/deeper"
 printf 'keep\n' > "$WORK_DIR/tree/keep/kept.txt"
 printf 'skip\n' > "$WORK_DIR/tree/skip/deeper/skipped.txt"

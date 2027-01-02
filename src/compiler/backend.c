@@ -70,24 +70,18 @@ int emit_instruction(BackendState *state, const char *text) {
 }
 
 int names_equal(const char *lhs, const char *rhs) {
-    return rt_strcmp(lhs, rhs) == 0;
+    if (*lhs != *rhs) return 0;
+    if (!*lhs || !lhs[1]) return !*lhs || !rhs[1];
+    return rt_strcmp(lhs + 1, rhs + 1) == 0;
 }
 
 int text_contains(const char *text, const char *needle) {
-    size_t i;
-    size_t needle_length = rt_strlen(needle);
-
-    if (needle_length == 0U) {
-        return 1;
-    }
-    for (i = 0; text[i] != '\0'; ++i) {
-        size_t j = 0;
-        while (needle[j] != '\0' && text[i + j] == needle[j]) {
-            j += 1U;
-        }
-        if (j == needle_length) {
-            return 1;
-        }
+    if (!*needle) return 1;
+    for (; *text; ++text) {
+        if (*text != *needle) continue;
+        size_t j = 1;
+        while (needle[j] && text[j] == needle[j]) ++j;
+        if (!needle[j]) return 1;
     }
     return 0;
 }

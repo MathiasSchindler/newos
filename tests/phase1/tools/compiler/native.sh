@@ -1907,6 +1907,17 @@ EOF
 
 compile_and_check_native "$WORK_DIR/casted_member_lvalue.c" "$WORK_DIR/casted_member_lvalue_bin" "0" "compiler failed on a casted pointer member assignment lvalue"
 
+cat > "$WORK_DIR/qualified_indirect.c" <<'EOF'
+static char *load(const void *slot) {
+    return *(char *const *)slot;
+}
+int main(void) {
+    char *name = "entry";
+    return load(&name) != name;
+}
+EOF
+compile_and_check_native "$WORK_DIR/qualified_indirect.c" "$WORK_DIR/qualified_indirect_bin" "0" "compiler lost pointer depth in a qualified cast"
+
 cat > "$WORK_DIR/struct_array_member_decay.c" <<'EOF'
 typedef struct {
     unsigned char bytes[8];

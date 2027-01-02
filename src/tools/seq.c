@@ -638,25 +638,35 @@ static int should_continue(const Bignum *current, const Bignum *last, const Bign
     return step->is_negative ? comparison >= 0 : comparison <= 0;
 }
 
-/* For consecutive nonnegative integers, only the suffix after the last carry changes. */
-static int write_consecutive(ToolOutputBuffer *out, unsigned long long first,
-                             unsigned long long remaining, char separator) {
-    char digits[21];
-    size_t n = rt_unsigned_to_string(first, digits, sizeof(digits));
+/* Keep the separator adjacent to the digits as the number grows leftwards. */
+static int write_small_steps(ToolOutputBuffer *out, unsigned long long first, unsigned int step,
+                             unsigned long long remaining, const char *separator, size_t length) {
+    char storage[21 + SEQ_LITERAL_CAPACITY];
+    char *end = storage + 21;
+    size_t n = tool_count_decimal_digits(first);
+    char *digits = end - n;
+    rt_unsigned_to_string(first, digits, n + 1);
+    memcpy(end, separator, length);
     for (;;) {
-        if (sizeof(out->buffer) - out->length <= n && tool_output_buffer_flush(out)) return -1;
-        char *dest = out->buffer + out->length;
-        for (size_t j = 0; j < n; ++j) dest[j] = digits[j];
-        dest[n] = remaining ? separator : '\n';
-        out->length += n + 1;
-        if (!remaining) return 0;
-        --remaining;
-        size_t i = n;
-        while (i && digits[i - 1] == '9') digits[--i] = '0';
-        if (i) ++digits[i - 1];
-        else {
-            digits[0] = '1';
-            digits[n++] = '0';
+        size_t size = n + (remaining >= step ? length : 1);
+        if (sizeof(out->buffer) - out->length < size && tool_output_buffer_flush(out)) return -1;
+        if (remaining < step) *end = '\n';
+        if (size < 16) {
+            for (size_t j = 0; j < size; ++j) out->buffer[out->length + j] = digits[j];
+        } else memcpy(out->buffer + out->length, digits, size);
+        out->length += size;
+        if (remaining < step) return 0;
+        remaining -= step;
+        char *p = end - 1;
+        *p += (char)step;
+        if (*p > '9') {
+            *p -= 10;
+            while (p > digits && p[-1] == '9') *--p = '0';
+            if (p > digits) ++p[-1];
+            else {
+                *--digits = '1';
+                ++n;
+            }
         }
     }
 }
@@ -667,8 +677,8 @@ static int write_integer_range(ToolOutputBuffer *out, long long value, long long
     /* Unsigned distances cover the full signed range, including a step of LLONG_MIN. */
     unsigned long long remaining = step > 0 ? (unsigned long long)last - value : (unsigned long long)value - last;
     unsigned long long stride = step > 0 ? (unsigned long long)step : 0ULL - (unsigned long long)step;
-    if (value >= 0 && step == 1 && separator_length == 1)
-        return write_consecutive(out, (unsigned long long)value, remaining, *separator);
+    if (value >= 0 && step > 0 && step < 10 && separator_length <= SEQ_LITERAL_CAPACITY)
+        return write_small_steps(out, (unsigned long long)value, (unsigned int)step, remaining, separator, separator_length);
     for (;;) {
         if (sizeof(out->buffer) - out->length < 21 && tool_output_buffer_flush(out)) return -1;
         unsigned long long magnitude = (unsigned long long)value;

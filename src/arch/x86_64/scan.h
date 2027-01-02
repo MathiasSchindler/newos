@@ -16,6 +16,16 @@ static inline unsigned x86_mask(X86Bytes lanes) {
     return (unsigned)__builtin_ia32_pmovmskb128(lanes);
 }
 
+static inline size_t x86_lower_ascii(char *p, size_t length) {
+    size_t i = 0;
+    for (; length - i >= 16; i += 16) {
+        X86Bytes v = *(const X86Bytes *)(p + i);
+        X86Bytes upper = (X86Bytes)((v >= 'A') & (v <= 'Z'));
+        *(X86Bytes *)(p + i) = v | (upper & 0x20);
+    }
+    return i;
+}
+
 /* A set sign bit already marks a non-ASCII byte. CR may start a CRLF cluster. */
 static inline size_t x86_ascii_record_span(const char *p, size_t n, char delimiter) {
     size_t i = 0;
@@ -138,6 +148,15 @@ static inline int x86_string_compare(const char *a, const char *b, size_t limit)
                     i += x86_compare_long((uintptr_t)a + i, (uintptr_t)b + i, room - i, 1);
 #endif
             }
+        }
+        /* Finish a bounded comparison in the same readable page. Overlap
+           the checked bytes instead of falling back to a scalar tail. */
+        if (room == limit && i < room) {
+            i = room - 16U;
+            unsigned hits = x86_mask((X86Bytes)(x86_common_bytes(a, b, i) == 0));
+            if (!hits) return 0;
+            i += __builtin_ctz(hits);
+            return (unsigned char)a[i] - (unsigned char)b[i];
         }
         a += i;
         b += i;

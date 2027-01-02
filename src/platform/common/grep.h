@@ -41,6 +41,16 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
     return i;
 }
 
+static inline void platform_grep_lower_ascii(char *data, size_t length) {
+    size_t i = 0;
+#if defined(NEWOS_GREP_SSE2)
+    i = x86_lower_ascii(data, length);
+#endif
+    for (; i < length; ++i) {
+        if (data[i] >= 'A' && data[i] <= 'Z') data[i] += 'a' - 'A';
+    }
+}
+
 static inline size_t platform_grep_candidate(const char *data, size_t starts, const char *needle, size_t length) {
 #if defined(NEWOS_GREP_SSE2)
     if (length > 1) return x86_literal_candidate(data, starts, needle, length - 1);

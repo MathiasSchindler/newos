@@ -101,8 +101,6 @@ static unsigned int linux_permission_bits_from_mode(unsigned int mode, unsigned 
     return permissions;
 }
 
-static unsigned long long next_temp_path_id = 1;
-
 static unsigned long long linux_make_device(unsigned int major, unsigned int minor) {
     unsigned long long major_value = (unsigned long long)major;
     unsigned long long minor_value = (unsigned long long)minor;
@@ -178,7 +176,6 @@ int platform_create_temp_file(char *path_buffer, size_t buffer_size, const char 
             (long)mode
         );
         if (fd >= 0) {
-            next_temp_path_id += (unsigned long long)attempt + 1ULL;
             return (int)fd;
         }
     }
@@ -622,79 +619,50 @@ int platform_collect_entries(
     return 0;
 }
 
-int platform_collect_light_entries(
-    const char *path,
-    int include_hidden,
-    PlatformLightDirEntry *entries_out,
-    size_t entry_capacity,
-    size_t *count_out,
-    int *path_is_directory
-) {
-    struct linux_stat st;
-    size_t count = 0;
-    long stat_result;
+struct PlatformDirectory {
     long fd;
-    char buffer[4096];
+    size_t offset, used;
+    char buffer[32768];
+};
 
-    if (path == 0 || entries_out == 0 || count_out == 0 || path_is_directory == 0) {
-        return -1;
+PlatformDirectory *platform_directory_open(const char *path) {
+    long fd = linux_syscall4(LINUX_SYS_OPENAT, LINUX_AT_FDCWD, (long)path,
+                             LINUX_O_RDONLY | LINUX_O_DIRECTORY | LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    PlatformDirectory *dir = rt_malloc(sizeof(*dir));
+    if (!dir) {
+        linux_syscall1(LINUX_SYS_CLOSE, fd);
+        return 0;
     }
+    dir->fd = fd;
+    dir->offset = dir->used = 0;
+    return dir;
+}
 
-    *count_out = 0;
-    *path_is_directory = 0;
-    stat_result = linux_syscall4(
-        LINUX_SYS_NEWFSTATAT,
-        LINUX_AT_FDCWD,
-        (long)path,
-        (long)&st,
-        LINUX_AT_SYMLINK_NOFOLLOW
-    );
-    if (stat_result < 0 || (st.st_mode & LINUX_S_IFMT) != LINUX_S_IFDIR) {
-        return -1;
+int platform_directory_next(PlatformDirectory *dir, PlatformLightDirEntry *entry) {
+    if (dir->offset == dir->used) {
+        long n;
+        do {
+            n = linux_syscall3(LINUX_SYS_GETDENTS64, dir->fd, (long)dir->buffer, sizeof(dir->buffer));
+        } while (n == -LINUX_EINTR);
+        if (n <= 0) return n < 0 ? -1 : 0;
+        dir->offset = 0;
+        dir->used = (size_t)n;
     }
+    const struct linux_dirent64 *de = (const struct linux_dirent64 *)(dir->buffer + dir->offset);
+    dir->offset += de->d_reclen;
+    copy_string(entry->name, sizeof(entry->name), de->d_name);
+    entry->is_hidden = de->d_name[0] == '.';
+    entry->has_type = de->d_type != LINUX_DT_UNKNOWN;
+    entry->is_dir = de->d_type == LINUX_DT_DIR;
+    /* Linux d_type is the file type nibble of st_mode, or zero. */
+    entry->type_mode = (unsigned int)de->d_type << 12;
+    return 1;
+}
 
-    fd = linux_syscall4(LINUX_SYS_OPENAT, LINUX_AT_FDCWD, (long)path, LINUX_O_RDONLY | LINUX_O_DIRECTORY, 0);
-    if (fd < 0) {
-        return -1;
-    }
-    for (;;) {
-        long bytes = linux_syscall3(LINUX_SYS_GETDENTS64, fd, (long)buffer, sizeof(buffer));
-        unsigned long offset = 0;
-
-        if (bytes == 0) {
-            break;
-        }
-        if (bytes < 0) {
-            linux_syscall1(LINUX_SYS_CLOSE, fd);
-            return -1;
-        }
-        while (offset < (unsigned long)bytes) {
-            struct linux_dirent64 *dirent = (struct linux_dirent64 *)(buffer + offset);
-            const char *name = dirent->d_name;
-
-            if (include_hidden || name[0] != '.') {
-                PlatformLightDirEntry *entry;
-
-                if (count >= entry_capacity) {
-                    linux_syscall1(LINUX_SYS_CLOSE, fd);
-                    return PLATFORM_ENTRIES_FULL;
-                }
-                entry = &entries_out[count];
-                copy_string(entry->name, sizeof(entry->name), name);
-                entry->is_hidden = name[0] == '.';
-                entry->has_type = dirent->d_type != LINUX_DT_UNKNOWN;
-                entry->is_dir = dirent->d_type == LINUX_DT_DIR;
-                /* Linux d_type is the file type nibble of st_mode, or zero. */
-                entry->type_mode = (unsigned int)dirent->d_type << 12;
-                count += 1;
-            }
-            offset += dirent->d_reclen;
-        }
-    }
-    linux_syscall1(LINUX_SYS_CLOSE, fd);
-    *count_out = count;
-    *path_is_directory = 1;
-    return 0;
+void platform_directory_close(PlatformDirectory *dir) {
+    linux_syscall1(LINUX_SYS_CLOSE, dir->fd);
+    rt_free(dir);
 }
 
 int platform_stream_file_to_stdout(const char *path) {

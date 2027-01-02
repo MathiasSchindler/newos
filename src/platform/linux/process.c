@@ -7,7 +7,7 @@ _Static_assert(sizeof(struct linux_termios) <= PLATFORM_TERMINAL_STATE_CAPACITY,
 static char **linux_env_entries;
 static size_t linux_env_capacity;
 static size_t linux_env_count;
-static int linux_random_fd = -2;
+static unsigned int linux_random_fd_plus_one;
 static const char linux_exec_prefixes[][10] = { "./", "/bin/", "/usr/bin/" };
 
 typedef struct {
@@ -450,20 +450,20 @@ int platform_random_bytes(unsigned char *buffer, size_t count) {
         return 0;
     }
 
-    fd = (long)linux_random_fd;
+    fd = (long)linux_random_fd_plus_one - 1;
     if (fd < 0) {
         fd = linux_syscall4(LINUX_SYS_OPENAT, LINUX_AT_FDCWD, (long)"/dev/urandom", LINUX_O_RDONLY | LINUX_O_CLOEXEC, 0);
         if (fd < 0) {
             return -1;
         }
-        linux_random_fd = (int)fd;
+        linux_random_fd_plus_one = (unsigned int)fd + 1U;
     }
 
     while (offset < count) {
         long bytes = linux_syscall3(LINUX_SYS_READ, fd, (long)(buffer + offset), (long)(count - offset));
         if (bytes <= 0) {
             linux_syscall1(LINUX_SYS_CLOSE, fd);
-            linux_random_fd = -2;
+            linux_random_fd_plus_one = 0;
             return -1;
         }
         offset += (size_t)bytes;
@@ -1345,7 +1345,10 @@ int platform_fork_process(void) {
 }
 void platform_exit_child(int status) { linux_child_exit(status); }
 int platform_exec_process(char *const argv[]) {
-    linux_close_child_fds();
+    /* An unsuccessful shell exec must leave its saved redirections intact. */
+    if (linux_syscall3(LINUX_SYS_CLOSE_RANGE, 3, ~0UL, LINUX_CLOSE_RANGE_CLOEXEC) < 0) {
+        for (int fd = 3; fd < 1024; ++fd) (void)linux_mark_fd_cloexec(fd);
+    }
     linux_try_exec(argv[0], argv);
     return -1;
 }

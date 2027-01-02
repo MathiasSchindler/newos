@@ -696,62 +696,56 @@ static int git_untracked_load_nested_ignore(GitUntrackedWalk *walk, const char *
 }
 
 static int git_untracked_dir_has_visible_entry(const char *dir_path, int *visible_out, int *has_nested_ignore_out) {
-    enum { GIT_UNTRACKED_ENTRY_CAPACITY = 1024 };
-    PlatformLightDirEntry entries[GIT_UNTRACKED_ENTRY_CAPACITY];
-    size_t count = 0U;
-    size_t i;
-    int is_directory = 0;
+    ToolDirectory dir;
+    PlatformLightDirEntry entry;
+    int rc;
 
     *visible_out = 0;
     *has_nested_ignore_out = 0;
-    if (platform_collect_light_entries(dir_path, 1, entries, GIT_UNTRACKED_ENTRY_CAPACITY, &count, &is_directory) != 0 || !is_directory) {
-        return -1;
-    }
-    for (i = 0U; i < count; ++i) {
+    if (tool_directory_open(&dir, dir_path)) return -1;
+    while ((rc = tool_directory_next(&dir, &entry)) > 0) {
         char child_path[GIT_PATH_CAPACITY];
         PlatformDirEntry info;
-        int entry_is_dir = entries[i].is_dir;
+        int entry_is_dir = entry.is_dir;
 
-        if (rt_strcmp(entries[i].name, ".") == 0 || rt_strcmp(entries[i].name, "..") == 0 || rt_strcmp(entries[i].name, ".git") == 0) {
+        if (!rt_strcmp(entry.name, ".git")) {
             continue;
         }
-        if (rt_strcmp(entries[i].name, ".gitignore") == 0) {
+        if (!rt_strcmp(entry.name, ".gitignore")) {
             *has_nested_ignore_out = 1;
-            return 0;
+            break;
         }
-        if (!entries[i].has_type) {
-            if (git_join(child_path, sizeof(child_path), dir_path, entries[i].name) != 0 ||
+        if (!entry.has_type) {
+            if (git_join(child_path, sizeof(child_path), dir_path, entry.name) != 0 ||
                 platform_get_path_info_quick(child_path, &info) != 0) {
-                return -1;
+                rc = -1;
+                break;
             }
             entry_is_dir = info.is_dir;
         }
         if (!entry_is_dir) {
             *visible_out = 1;
-            return 0;
+            break;
         }
-        if (git_join(child_path, sizeof(child_path), dir_path, entries[i].name) != 0 ||
+        if (git_join(child_path, sizeof(child_path), dir_path, entry.name) != 0 ||
             git_untracked_dir_has_visible_entry(child_path, visible_out, has_nested_ignore_out) != 0) {
-            return -1;
+            rc = -1;
+            break;
         }
-        if (*visible_out || *has_nested_ignore_out) {
-            return 0;
-        }
+        if (*visible_out || *has_nested_ignore_out) break;
     }
-    return 0;
+    tool_directory_close(&dir);
+    return rc < 0 ? -1 : 0;
 }
 
 static int git_untracked_walk_dir(GitUntrackedWalk *walk, const char *dir_path, const char *relative_dir) {
-    enum { GIT_UNTRACKED_ENTRY_CAPACITY = 1024 };
-    PlatformLightDirEntry entries[GIT_UNTRACKED_ENTRY_CAPACITY];
+    PlatformLightDirEntry *entries;
     size_t count = 0U;
     size_t i;
-    int is_directory = 0;
     int result = -1;
 
     if (git_untracked_load_nested_ignore(walk, dir_path, relative_dir) != 0 ||
-        platform_collect_light_entries(dir_path, 1, entries, GIT_UNTRACKED_ENTRY_CAPACITY, &count, &is_directory) != 0 ||
-        !is_directory) {
+        tool_read_directory(dir_path, 1, &entries, &count) != 0) {
         return -1;
     }
 
@@ -893,6 +887,7 @@ static int git_untracked_walk_dir(GitUntrackedWalk *walk, const char *dir_path, 
     }
     result = 0;
 done:
+    rt_free(entries);
     return result;
 }
 

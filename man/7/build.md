@@ -54,6 +54,10 @@ The Linux freestanding build is the primary Linux target without libc.
 
 - built with `make freestanding`
 - writes binaries to `build/freestanding-linux-$(TARGET_ARCH)/`
+- The Linux x86-64 project-link build checks the `rg`/`ripgrep` and
+  `ping6`/`ping` pairs after linking. It shares byte-identical executables
+  via hard links when supported. Replace a single name by rename rather
+  than writing through a shared inode.
 - uses `src/platform/linux/` plus `src/arch/$(TARGET_ARCH)/linux/`
 - links with the minimal `crt0.S` entry path and direct syscalls
 - borrows the kernel's initial `envp` directly. No procfs read or fixed-size

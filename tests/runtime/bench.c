@@ -248,7 +248,7 @@ static int memory_checks(void) {
     for (size_t j = 0; j < COUNT(moves); ++j) {
         size_t n = moves[j];
         for (size_t i = 0; i < n; ++i) a[i] = b[i] = (unsigned char)(i ^ (i >> 8));
-        for (size_t shift = 1; shift <= 16; ++shift) {
+        for (size_t shift = 1; shift <= 32; ++shift) {
             CHECK(memmove(a + shift, a, n) == a + shift);
             CHECK(!memcmp(a, b, shift) && !memcmp(a + shift, b, n));
             CHECK(memmove(a, a + shift, n) == a && !memcmp(a, b, n));

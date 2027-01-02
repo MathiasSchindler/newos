@@ -30,9 +30,10 @@ Hidden files and directories are skipped by default. Use `--hidden` when dotfile
 - optional column-number output with `--column`
 - file-name prefixes when searching more than one path or recursively
 - heading output with `--heading`
-- count-only output with `-c` or `--count`; simple case-sensitive literal
-  counts scan blocks without buffering whole lines, including an
-  unterminated final line
+- count-only output with `-c` or `--count`; simple literal counts scan
+  blocks without buffering whole lines, including an unterminated final
+  line. This also applies to case-insensitive ASCII literals up to 256
+  bytes. Non-ASCII patterns retain the Unicode matching path.
 - only-matching output with `-o` or `--only-matching`
 - quiet exit-code-only mode with `-q` or `--quiet`
 - list files with matches using `-l` or `--files-with-matches`
@@ -109,7 +110,8 @@ An unknown TYPE is treated as a literal file extension, so `-t py` matches `.py`
 - Patterns are limited to 64 KiB, nesting is limited to 64 groups, and each record search has a bounded matcher work budget.
 - `--follow` uses the available platform follow-aware path information, but full symlink-loop detection is not implemented.
 - Binary files are skipped when a NUL byte is encountered.
-- Directory traversal uses fixed-size in-process entry buffers, so extremely large directories may need future streaming iteration support.
+- Directory listings grow as needed for ignore rules and optional sorting.
+  Memory use depends on the number of entries in the active directories.
 
 ## EXAMPLES
 

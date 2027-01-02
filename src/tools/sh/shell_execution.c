@@ -320,18 +320,28 @@ static int arguments(ShNode *node, ShCommand *args, ShCommand *env) {
     return 0;
 }
 
-static int external(ShCommand *cmd) {
+static int external(char **argv) {
     char path[SH_MAX_LINE];
+    char *name = argv[0];
+    if (sh_resolve_shell_command_path(name, path, sizeof(path))) {
+        tool_write_error("sh", "failed to execute ", name);
+        return 127;
+    }
     if (sh_apply_environment()) {
         rt_write_line(2, "sh: cannot export environment");
         return 126;
     }
-    if (sh_resolve_shell_command_path(cmd->argv[0], path, sizeof(path))) {
-        tool_write_error("sh", "failed to execute ", cmd->argv[0]);
-        return 127;
+    if (sh_interactive) {
+        platform_set_signal_handler(2, 0);
+        platform_set_signal_handler(3, 0);
     }
-    cmd->argv[0] = path;
-    platform_exec_process(cmd->argv);
+    argv[0] = path;
+    platform_exec_process(argv);
+    argv[0] = name;
+    if (sh_interactive) {
+        platform_ignore_signal(2);
+        platform_ignore_signal(3);
+    }
     tool_write_error("sh", "failed to execute ", path);
     return 126;
 }
@@ -345,6 +355,7 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, ToolBuiltin i
         rt_memset(restore, 0, (size_t)env->argc * sizeof(*restore));
     }
     int status = 0, output_fd = 1;
+    int keep_redirects = 0;
     int direct = !child && !env->argc && cmd->argc &&
                  (id == TOOL_BUILTIN_PRINTF || id == TOOL_BUILTIN_ECHO ||
                   id == TOOL_BUILTIN_CAT || id == TOOL_BUILTIN_WC) &&
@@ -360,8 +371,19 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, ToolBuiltin i
     else {
         ShNode *body = sh_lookup_shell_function(cmd->argv[0]);
         if (body) status = sh_call(body, cmd);
-        else if (id != TOOL_BUILTIN_NONE) status = sh_builtin(cmd, id, output_fd);
-        else status = external(cmd);
+        else if (id == TOOL_BUILTIN_EXEC) {
+            char **args = cmd->argv + 1;
+            if (*args && !rt_strcmp(*args, "--")) ++args;
+            if (!*args) keep_redirects = 1;
+            else {
+                status = external(args);
+                if (!sh_interactive) {
+                    shell_should_exit = 1;
+                    shell_exit_status = status;
+                }
+            }
+        } else if (id != TOOL_BUILTIN_NONE) status = sh_builtin(cmd, id, output_fd);
+        else status = external(cmd->argv);
     }
     if (output_fd >= 0 && output_fd != 1 && platform_close(output_fd)) {
         rt_write_line(2, "sh: cannot close redirected output");
@@ -381,7 +403,7 @@ static int run_stage(ShNode *node, ShCommand *cmd, ShCommand *env, ToolBuiltin i
     }
     for (int i = 0; i < 3; ++i) {
         if (saved[i] < 0) continue;
-        if (platform_replace_fd(saved[i], i) < 0) {
+        if (!keep_redirects && platform_replace_fd(saved[i], i) < 0) {
             rt_write_line(2, "sh: cannot restore descriptor");
             status = 1;
         }

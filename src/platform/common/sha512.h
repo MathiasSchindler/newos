@@ -18,6 +18,25 @@ static inline unsigned long long platform_sha512_load(const unsigned char *bytes
     !defined(NEWOS_SHA512_DISABLE_SSE2)
 #include "../../arch/x86_64/sha512.h"
 #define PLATFORM_SHA512_SCHEDULE x86_sha512_schedule
+#if !defined(NEWOS_DISABLE_AVX2) && !defined(NEWOS_SHA512_DISABLE_AVX512) && \
+    (defined(__clang__) || __GNUC__ >= 12)
+#include "../../arch/x86_64/cpu.h"
+#define PLATFORM_SHA512_INLINE inline __attribute__((always_inline))
+#ifdef __clang__
+#define PLATFORM_SHA512_FAST __attribute__((target("avx512f,avx512vl,bmi2")))
+#else
+/* At -Oz GCC moves the scalar round state into vectors instead of using RORX. */
+#define PLATFORM_SHA512_FAST __attribute__((target("avx512f,avx512vl,bmi2"), optimize("O3","no-tree-slp-vectorize")))
+#endif
+static inline int platform_sha512_fast(void) {
+    static unsigned char cached;
+    return (x86_features_for(&cached, X86_AVX512VL_BMI2) & X86_AVX512VL_BMI2) != 0;
+}
+#endif
+#endif
+
+#ifndef PLATFORM_SHA512_INLINE
+#define PLATFORM_SHA512_INLINE
 #endif
 
 #endif

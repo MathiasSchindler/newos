@@ -45,6 +45,12 @@ assert_file_contains "$WORK_DIR/hidden.out" '\.hidden/secret\.c:1:platform hidde
 "${TEST_BIN_DIR}/rg" --files -g '*.c' "$WORK_DIR/tree" > "$WORK_DIR/files.out"
 assert_file_contains "$WORK_DIR/files.out" 'src/main\.c$' "rg --files -g missed main.c"
 assert_file_contains "$WORK_DIR/files.out" 'src/helper\.c$' "rg --files -g missed helper.c"
+(cd "$WORK_DIR/tree" && "$TEST_BIN_DIR/rg" --files -g '*.c') > "$WORK_DIR/default-files"
+assert_file_contains "$WORK_DIR/default-files" 'src/helper\.c$' "rg --files did not flush a default-root listing"
+if "$TEST_BIN_DIR/rg" --files "$WORK_DIR/tree" < "$WORK_DIR/files.out" 1<&0 2> "$WORK_DIR/write.err"; then
+    fail "rg --files ignored a failed final write"
+fi
+assert_file_contains "$WORK_DIR/write.err" 'write error' "rg --files did not diagnose its output failure"
 if grep -q 'secret\.c\|notes\.md\|blob\.bin' "$WORK_DIR/files.out"; then
     fail "rg --files -g should respect hidden-file skipping and glob filtering"
 fi
@@ -71,6 +77,18 @@ printf '%65500s%s\n' '' "$long_pattern" > "$WORK_DIR/long-prefix"
 assert_line_equals "$WORK_DIR/long-count" 1 "rg -Fc missed a 256-byte pattern across the read boundary"
 printf 'Fa.b\nfaXb\nFA.B\n' | "$TEST_BIN_DIR/rg" -Fi -c 'fa.b' > "$WORK_DIR/folded-count"
 assert_line_equals "$WORK_DIR/folded-count" 2 "rg -Fi treated a metacharacter as a regex"
+printf '%065534dmAtCh MATCH\nmatch\n[MATCH]\nlast MaTch' 0 > "$WORK_DIR/folded-blocks"
+"$TEST_BIN_DIR/rg" -iFc MATCH < "$WORK_DIR/folded-blocks" > "$WORK_DIR/folded-total"
+assert_line_equals "$WORK_DIR/folded-total" 4 "rg -iFc lost a split or unterminated match"
+printf '[a]\n{A}\n[A]\n' | "$TEST_BIN_DIR/rg" -iFc '[A]' > "$WORK_DIR/punctuation"
+assert_line_equals "$WORK_DIR/punctuation" 2 "rg -iFc folded punctuation as letters"
+printf 'Öl\nöl\nOL\n' | "$TEST_BIN_DIR/rg" -iFc 'ÖL' > "$WORK_DIR/unicode-fold"
+assert_line_equals "$WORK_DIR/unicode-fold" 2 "rg -iFc lost Unicode folding"
+printf '\0' >> "$WORK_DIR/folded-blocks"
+rc=0
+"$TEST_BIN_DIR/rg" -iFc match < "$WORK_DIR/folded-blocks" > "$WORK_DIR/binary-fold" || rc=$?
+assert_text_equals "$rc" 1 "rg -iFc missed a late NUL"
+[ ! -s "$WORK_DIR/binary-fold" ] || fail "rg -iFc printed a partial count for binary input"
 printf 'Fa.b\nfaXb\nFA.B\n' | "$TEST_BIN_DIR/rg" -i -c 'fa.b' > "$WORK_DIR/regex-count"
 assert_line_equals "$WORK_DIR/regex-count" 3 "rg -i treated a regex as a literal"
 printf '\000' >> "$WORK_DIR/count-blocks"

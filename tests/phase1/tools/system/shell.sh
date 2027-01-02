@@ -6,6 +6,20 @@ phase1_setup shell
 shell="$TEST_BIN_DIR/sh"
 cd "$WORK_DIR"
 
+"$shell" -c 'trap "echo wrong" EXIT; x=passed exec "$1" x > replaced; echo unreachable' sh "$TEST_BIN_DIR/printenv" > actual
+assert_line_equals replaced passed "exec did not preserve assignments and redirections"
+[ ! -s actual ] || fail "successful exec returned or ran an EXIT trap"
+"$shell" -c 'exec >persistent; echo first; echo second'
+printf 'first\nsecond\n' > expected
+assert_files_equal expected persistent "exec without a command did not keep redirections"
+rc=0
+"$shell" -c 'exec ./missing-command; echo wrong' >actual 2>error || rc=$?
+assert_exit_code "$rc" 127 "exec failure did not propagate the missing command status"
+[ ! -s actual ] || fail "noninteractive shell continued after failed exec"
+"$shell" -c 'exec "$1" hello | cat; echo after' sh "$TEST_BIN_DIR/echo" > actual
+printf 'hello\nafter\n' > expected
+assert_files_equal expected actual "exec in a pipeline replaced the parent"
+
 cat > helpers.inc <<'EOF'
 select_files() {
     for path in "$@"; do

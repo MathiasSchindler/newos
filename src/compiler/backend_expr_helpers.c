@@ -340,7 +340,7 @@ void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_si
     char first_identifier[64];
     int saw_unsigned = 0;
     int saw_signed = 0;
-    int saw_pointer = 0;
+    size_t pointer_depth = 0;
     int saw_tag_keyword = 0;
 
     if (buffer_size == 0) {
@@ -355,7 +355,7 @@ void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_si
     while (parser->current.kind != EXPR_TOKEN_EOF &&
            !(parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, ")"))) {
         if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "*")) {
-            saw_pointer = 1;
+            ++pointer_depth;
             expr_next(parser);
             continue;
         }
@@ -425,9 +425,12 @@ void expr_copy_cast_type_text(ExprParser *parser, char *buffer, size_t buffer_si
     if (!saw_tag_keyword && buffer[0] == '\0') {
         rt_copy_string(buffer, buffer_size, saw_unsigned ? "unsigned int" : "int");
     }
-    if (saw_pointer) {
-        append_pointer_type(buffer, buffer_size);
+    size_t length = rt_strlen(buffer);
+    while (pointer_depth && length + 1 < buffer_size) {
+        buffer[length++] = '*';
+        --pointer_depth;
     }
+    buffer[length] = '\0';
 }
 
 static void skip_inferred_parenthesized(ExprParser *parser) {

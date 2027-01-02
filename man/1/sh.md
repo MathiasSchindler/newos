@@ -35,7 +35,7 @@ script path it runs the file non-interactively.
 - defaults and alternatives (`${x:-word}`, `${x:+word}`, `${x:=word}`),
   byte lengths (`${#x}`), prefix/suffix removal (`#`, `##`, `%`, `%%`),
   integer arithmetic `$((...))`, and command substitution `$(...)`
-- builtins `:`, `true`, `false`, `echo`, `printf`, `test`, `[`, `cd`, `exit`,
+- builtins `:`, `true`, `false`, `echo`, `printf`, `test`, `[`, `cd`, `exit`, `exec`,
   `pwd`, `dirname`, `basename`, `read`, plain `cat`, `cmp -s`, `mkdir`, `wc`,
   `history`, `set`, `shift`, `alias` and `command -v`
 - background jobs with `&`, `$!`, `jobs`, `fg`, `bg`, `wait [PID ...]`,
@@ -81,6 +81,13 @@ use the external executable. Explicit paths always run the specified
 executable. For repeated commands, a script or loop in one shell avoids
 launching a new shell for each operation. Pipeline stages and background
 jobs still run in child processes.
+
+`exec [--] PROGRAM [ARG ...]` replaces the current shell with an external
+program. A successful replacement does not run the shell's `EXIT` trap.
+In a pipeline or background job only the child is replaced. A failed
+program lookup exits a noninteractive shell with status 127; a failed
+execution after lookup returns 126. With no program, `exec` keeps the
+redirections for subsequent commands, for example `exec >log`.
 
 Signal actions run between commands, not inside the signal handler. `trap - SIGNAL`
 restores the default disposition. `ulimit -s` prints the soft stack limit

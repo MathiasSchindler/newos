@@ -845,3 +845,17 @@ if (( success != $(wc -w <<<"$TOOLS") )); then
   echo "Incomplete build: only $success tools were produced" >&2
   exit 1
 fi
+
+# Only share payloads after both independent links succeed and agree.
+# A new build starts with a fresh tree; replace aliases by rename, not truncation.
+for pair in ripgrep:rg ping:ping6; do
+  original="$WORK/${pair%:*}"
+  alias_path="$WORK/${pair#*:}"
+  if [[ -f "$original" && -f "$alias_path" ]] && cmp -s "$original" "$alias_path"; then
+    if ln "$original" "$alias_path.tmp"; then
+      mv -f "$alias_path.tmp" "$alias_path" || exit 1
+    else
+      echo "Keeping separate executable for $alias_path (hard link unavailable)" >&2
+    fi
+  fi
+done

@@ -7,7 +7,7 @@ du - estimate file space usage
 ## SYNOPSIS
 
 ```
-du [-a] [-b] [--apparent-size] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [-s] [path ...]
+du [-a] [-b] [--apparent-size] [-c] [-h] [-k] [-l] [-L|-P] [-B SIZE] [-d N] [-s] [path ...]
 ```
 
 ## DESCRIPTION
@@ -15,7 +15,9 @@ du [-a] [-b] [--apparent-size] [-c] [-h] [-k] [-L|-P] [-B SIZE] [-d N] [-s] [pat
 `du` reports the disk space used by each PATH (default: `.`). By default
 it reports allocated space in bytes for each directory in the tree. On
 Linux this uses the filesystem's 512-byte block counts, so a sparse file
-can occupy less space than its apparent length.
+can occupy less space than its apparent length. Files with multiple hard
+links are counted once per device and inode across all arguments. The
+first name encountered receives the charge.
 
 ## CURRENT CAPABILITIES
 
@@ -35,6 +37,7 @@ can occupy less space than its apparent length.
 - `-c`, `--total` — append a grand total line
 - `-h`, `--human-readable` — print sizes in human-readable form (K, M, G)
 - `-k` — use 1024-byte blocks
+- `-l`, `--count-links` — count each hard link separately
 - `-L`, `--dereference` — follow all symlinks
 - `-P`, `--no-dereference` — do not follow symlinks (default)
 - `-B SIZE`, `--block-size=SIZE` — use SIZE-byte blocks
@@ -45,8 +48,6 @@ can occupy less space than its apparent length.
 
 - No `--exclude` or `--exclude-from` patterns.
 - No `-x` (one file system only).
-- Hard-link accounting is simpler than GNU/BSD `du`; repeated links may not be
-  de-duplicated in every traversal shape.
 - Inode-count, threshold, and time-filter modes are not
   implemented.
 - Block allocation and sparse-file reporting depend on what the platform

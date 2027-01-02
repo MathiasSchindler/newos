@@ -174,20 +174,67 @@ int tool_remove_path(const char *path, int recursive) {
     return platform_remove_directory(path) == 0 ? 0 : -1;
 }
 
-int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count) {
-    size_t capacity = 128U;
-    int directory;
-    for (;;) {
-        *entries = rt_malloc_array(capacity, sizeof(**entries));
-        if (!*entries) return -1;
-        int rc = platform_collect_light_entries(dir, hidden, *entries, capacity, count, &directory);
-        if (!rc && directory) return 0;
-        rt_free(*entries);
-        *entries = 0;
-        if (rc != PLATFORM_ENTRIES_FULL) return 1;
-        if (capacity > (size_t)-1 / 2U) return -1;
-        capacity *= 2U;
+static int collect_directory(PlatformDirectory *cursor, int hidden, PlatformLightDirEntry **entries, size_t *count) {
+    PlatformLightDirEntry entry;
+    ToolArray list;
+    int rc;
+    *entries = 0;
+    *count = 0;
+    if (!cursor) return 1;
+    tool_array_init(&list, sizeof(entry));
+    while ((rc = platform_directory_next(cursor, &entry)) > 0) {
+        if (!hidden && entry.is_hidden) continue;
+        if (tool_array_reserve(&list, list.count + 1)) {
+            platform_directory_close(cursor);
+            tool_array_free(&list);
+            return -1;
+        }
+        ((PlatformLightDirEntry *)list.data)[list.count++] = entry;
     }
+    platform_directory_close(cursor);
+    if (rc < 0) {
+        tool_array_free(&list);
+        return 1;
+    }
+    *entries = (PlatformLightDirEntry *)list.data;
+    *count = list.count;
+    return 0;
+}
+
+int tool_read_directory(const char *dir, int hidden, PlatformLightDirEntry **entries, size_t *count) {
+    return collect_directory(platform_directory_open(dir), hidden, entries, count);
+}
+
+int tool_directory_open(ToolDirectory *dir, const char *path) {
+    *dir = (ToolDirectory){0};
+    dir->cursor = platform_directory_open(path);
+    return dir->cursor ? 0 : -1;
+}
+
+int tool_directory_next(ToolDirectory *dir, PlatformLightDirEntry *entry) {
+    for (;;) {
+        if (dir->cursor) {
+            int rc = platform_directory_next(dir->cursor, entry);
+            if (rc <= 0) return rc;
+        } else {
+            if (dir->index == dir->count) return 0;
+            *entry = dir->pending[dir->index++];
+        }
+        if (entry->name[0] != '.' || (rt_strcmp(entry->name, ".") && rt_strcmp(entry->name, ".."))) break;
+    }
+    /* Stream flat directories without allocating a name array. On descent,
+       keep only unread siblings, not an open descriptor per ancestor. */
+    if (dir->cursor && (!entry->has_type || entry->is_dir || entry->type_mode == 0120000U)) {
+        int rc = collect_directory(dir->cursor, 1, &dir->pending, &dir->count);
+        dir->cursor = 0;
+        if (rc) return -1;
+    }
+    return 1;
+}
+
+void tool_directory_close(ToolDirectory *dir) {
+    if (dir->cursor) platform_directory_close(dir->cursor);
+    rt_free(dir->pending);
 }
 
 static int tool_walk_path_impl(const char *path,
@@ -199,9 +246,7 @@ static int tool_walk_path_impl(const char *path,
     enum { TOOL_WALK_PATH_CAPACITY = 2048 };
     PlatformDirEntry current;
     ToolWalkControl control;
-    PlatformLightDirEntry *entries;
-    size_t count = 0U;
-    size_t i;
+    PlatformLightDirEntry entry;
 
     if (options->type_only && type_mode) {
         current.mode = type_mode;
@@ -219,25 +264,19 @@ static int tool_walk_path_impl(const char *path,
         return 0;
     }
 
-    if (tool_read_directory(path, 1, &entries, &count)) {
-        return -1;
-    }
-
-    for (i = 0U; i < count; ++i) {
+    ToolDirectory dir;
+    if (tool_directory_open(&dir, path)) return -1;
+    int rc;
+    while ((rc = tool_directory_next(&dir, &entry)) > 0) {
         char child_path[TOOL_WALK_PATH_CAPACITY];
-
-        if (rt_strcmp(entries[i].name, ".") == 0 || rt_strcmp(entries[i].name, "..") == 0) {
-            continue;
-        }
-        if (tool_join_path(path, entries[i].name, child_path, sizeof(child_path)) != 0 ||
-            tool_walk_path_impl(child_path, entries[i].type_mode, options, callback, user_data, depth + 1) != 0) {
-            rt_free(entries);
-            return -1;
+        if (tool_join_path(path, entry.name, child_path, sizeof(child_path)) != 0 ||
+            tool_walk_path_impl(child_path, entry.type_mode, options, callback, user_data, depth + 1) != 0) {
+            rc = -1;
+            break;
         }
     }
-
-    rt_free(entries);
-    return 0;
+    tool_directory_close(&dir);
+    return rc;
 }
 
 int tool_walk_path(const char *path, const ToolWalkOptions *options, ToolWalkCallback callback, void *user_data) {

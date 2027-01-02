@@ -24,6 +24,17 @@ awk 'BEGIN { for (i=0;i<10000;i++) printf "%08d\tkey-%04d\tcommon text in each r
 [ "$(wc -c < "$WORK_DIR/table.gz")" -lt 150000 ] || fail "gzip did not compress repeated records"
 "$TEST_BIN_DIR/gzip" -dc "$WORK_DIR/table.gz" > "$WORK_DIR/table.out"
 assert_files_equal "$WORK_DIR/table" "$WORK_DIR/table.out" "gzip -dc did not decode multiple DEFLATE blocks"
+
+# Only the second block can profit from matching the previous 32 KiB.
+LC_ALL=C awk 'BEGIN {srand(71); for(i=0;i<32768;i++) printf "%c",33+int(rand()*90)}' > "$WORK_DIR/dictionary"
+{ printf '%032767d' 0; cat "$WORK_DIR/dictionary"; } > "$WORK_DIR/first-block"
+cat "$WORK_DIR/first-block" "$WORK_DIR/dictionary" > "$WORK_DIR/cross-block"
+"$TEST_BIN_DIR/gzip" -c "$WORK_DIR/first-block" > "$WORK_DIR/first.gz"
+"$TEST_BIN_DIR/gzip" -c "$WORK_DIR/cross-block" > "$WORK_DIR/cross.gz"
+[ "$(wc -c < "$WORK_DIR/cross.gz")" -lt "$(($(wc -c < "$WORK_DIR/first.gz") + 2048))" ] ||
+    fail "gzip forgot its dictionary at a block boundary"
+"$TEST_BIN_DIR/gunzip" -c "$WORK_DIR/cross.gz" > "$WORK_DIR/cross.out"
+assert_files_equal "$WORK_DIR/cross-block" "$WORK_DIR/cross.out" "gzip dictionary round trip changed data"
 cat "$WORK_DIR/sample.txt.gz" "$WORK_DIR/table.gz" | "$TEST_BIN_DIR/gunzip" -c > "$WORK_DIR/members"
 cat "$WORK_DIR/sample.txt" "$WORK_DIR/table" > "$WORK_DIR/members.expected"
 assert_files_equal "$WORK_DIR/members.expected" "$WORK_DIR/members" "gunzip lost a concatenated gzip member"

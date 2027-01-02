@@ -284,22 +284,15 @@ static int wildcard_match_casefold(const char *pattern, const char *text) {
 
 static int matches_empty_filter(const char *path, const PlatformDirEntry *entry) {
     if (entry->is_dir) {
-        PlatformLightDirEntry entries[2];
-        size_t count = 0U;
-        int is_directory = 0;
-        size_t i;
-
-        /* More than "." and ".." is enough to disprove emptiness. */
-        if (platform_collect_light_entries(path, 1, entries, 2, &count, &is_directory) != 0 || !is_directory) {
-            return 0;
+        PlatformDirectory *dir = platform_directory_open(path);
+        PlatformLightDirEntry child;
+        int rc;
+        if (!dir) return 0;
+        while ((rc = platform_directory_next(dir, &child)) > 0) {
+            if (rt_strcmp(child.name, ".") && rt_strcmp(child.name, "..")) break;
         }
-
-        for (i = 0U; i < count; ++i) {
-            if (rt_strcmp(entries[i].name, ".") != 0 && rt_strcmp(entries[i].name, "..") != 0) {
-                return 0;
-            }
-        }
-        return 1;
+        platform_directory_close(dir);
+        return rc == 0;
     }
 
     return entry->size == 0ULL;
