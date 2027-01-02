@@ -363,6 +363,27 @@ const char *compiler_token_kind_name(CompilerTokenKind kind) {
     return "unknown";
 }
 
+int compiler_token_write(int fd, const CompilerToken *token) {
+    if (rt_write_uint(fd, token->line) != 0 ||
+        rt_write_char(fd, ':') != 0 ||
+        rt_write_uint(fd, token->column) != 0 ||
+        rt_write_char(fd, ' ') != 0 ||
+        rt_write_cstr(fd, compiler_token_kind_name(token->kind)) != 0) {
+        return -1;
+    }
+    if (token->kind == COMPILER_TOKEN_EOF) {
+        return rt_write_line(fd, " <eof>");
+    }
+    if (rt_write_char(fd, ' ') != 0) return -1;
+    for (size_t i = 0; i < token->length; ++i) {
+        char ch = token->start[i];
+        const char *escape = ch == '\n' ? "\\n" : ch == '\r' ? "\\r" :
+                             ch == '\t' ? "\\t" : ch == '\\' ? "\\\\" : 0;
+        if (escape ? rt_write_cstr(fd, escape) : rt_write_char(fd, ch)) return -1;
+    }
+    return rt_write_char(fd, '\n');
+}
+
 const char *compiler_lexer_error_message(const CompilerLexer *lexer) {
     return lexer->error_message;
 }

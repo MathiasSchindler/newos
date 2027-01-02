@@ -33,6 +33,7 @@ typedef struct {
 void compiler_lexer_init(CompilerLexer *lexer, const CompilerSource *source);
 int compiler_lexer_next(CompilerLexer *lexer, CompilerToken *token_out);
 const char *compiler_token_kind_name(CompilerTokenKind kind);
+int compiler_token_write(int fd, const CompilerToken *token);
 const char *compiler_lexer_error_message(const CompilerLexer *lexer);
 
 #endif

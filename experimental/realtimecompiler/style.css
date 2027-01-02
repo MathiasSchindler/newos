@@ -1,0 +1,113 @@
+:root {
+  --canvas: #0d1016;
+  --surface: #131820;
+  --bar: #191f29;
+  --border: #2b3441;
+  --muted: #a1adbf;
+  --accent: #61e3bc;
+  --mono: "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
+  font: 14px system-ui, sans-serif;
+  color: #e6edf6;
+  background: var(--canvas);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 340px; height: 100vh; height: 100dvh; display: grid; grid-template-rows: auto 1fr auto; }
+header, h1, h2, .toolbar, .actions, .picker, button, .auto, footer, .local, #status {
+  display: flex;
+  align-items: center;
+}
+header { padding: 18px 22px; gap: 18px; }
+h1, h2 { margin: 0; white-space: nowrap; }
+h1 { font-size: 23px; letter-spacing: -1px; gap: 5px; line-height: 1; }
+h1 span { color: var(--accent); font-weight: 500; }
+svg { width: 17px; height: 17px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.brand { width: 31px; height: 31px; color: var(--accent); margin-right: 5px; }
+.subtitle { color: var(--muted); font-size: 13px; padding-left: 18px; border-left: 1px solid var(--border); }
+.actions { margin-left: auto; gap: 22px; }
+.auto { font-size: 13px; gap: 9px; color: #c7d0dc; cursor: pointer; }
+.auto input { appearance: none; background: #414c60; width: 30px; height: 17px; margin: 0; border-radius: 10px; cursor: pointer; }
+.auto input::before { content: ""; display: block; margin: 3px; height: 11px; width: 11px; border-radius: 50%; background: white; }
+.auto input:checked { background: var(--accent); }
+.auto input:checked::before { transform: translateX(13px); background: #10281f; }
+button, select { font: inherit; cursor: pointer; color: inherit; border: none; background: none; }
+button { border-radius: 7px; justify-content: center; }
+button:focus-visible, input:focus-visible, .picker:focus-within, #assembly:focus-visible { outline: 2px solid #84befe; outline-offset: 2px; }
+#compile { height: 36px; padding: 0 11px; gap: 7px; background: var(--accent); color: #07271f; font-size: 13px; font-weight: 650; }
+#compile:hover { background: #8bf4d3; }
+#compile svg { width: 14px; }
+kbd { margin-left: 5px; padding: 3px 5px; border-radius: 4px; background: #103d3220; font: 12px var(--mono); }
+main { min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0 18px; }
+section { min-width: 0; min-height: 0; overflow: hidden; display: grid; grid-template-rows: auto 1fr; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+.toolbar { height: 54px; background: var(--bar); padding: 0 14px 0 18px; gap: 8px; border-bottom: 1px solid var(--border); }
+h2 { margin-right: auto; font-size: 14px; font-weight: 600; gap: 10px; }
+.c-icon { font: bold 19px var(--mono); color: #89baff; }
+.terminal { color: var(--accent); stroke-width: 2; }
+.picker { position: relative; border: 1px solid #364151; background: var(--surface); height: 31px; border-radius: 6px; color: #d7dfeb; }
+.picker:hover, #copy:hover:not(:disabled) { background: #25303e; }
+.picker svg { position: absolute; left: 9px; color: var(--muted); pointer-events: none; width: 15px; }
+.picker svg:last-child { left: auto; right: 6px; }
+select { appearance: none; padding: 0 25px 0 31px; height: 100%; font-size: 12px; outline: none; }
+option { background: var(--surface); }
+#copy { color: var(--muted); width: 31px; height: 31px; }
+#copy:disabled { opacity: .4; cursor: default; }
+.pane { min-height: 0; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.editor { position: relative; min-width: 0; }
+pre, textarea {
+  border: 0; margin: 0; padding: 18px 16px;
+  font: 14px/1.7 var(--mono); font-variant-ligatures: none; tab-size: 4;
+  white-space: pre; overflow: auto; color: #d5dfef; scrollbar-color: #364051 transparent;
+}
+.numbers { text-align: right; padding: 18px 12px 42px; min-width: 50px; color: #758397; overflow: hidden; user-select: none; border-right: 1px solid #252e3a; }
+#highlight, textarea { position: absolute; inset: 0; width: 100%; height: 100%; }
+#highlight { pointer-events: none; overflow: hidden; }
+textarea { outline: none; resize: none; background: transparent; color: transparent; caret-color: white; }
+.editor:focus-within { box-shadow: inset 0 2px var(--accent); }
+textarea::selection { color: transparent; background: #4380bd66; }
+#assembly:focus-visible { outline-offset: -2px; }
+#assembly.stale { opacity: .48; }
+.syntax-keyword, .opcode { color: #c7a5ff; }
+.syntax-preprocessor, .directive { color: #8fa6c1; }
+.syntax-comment { color: #8495aa; }
+.syntax-number, .immediate { color: #ffbc83; }
+.syntax-string, .label { color: #75e1be; }
+.register { color: #82caff; }
+footer { padding: 12px 22px; font-size: 12px; color: var(--muted); gap: 18px; }
+#status { margin-right: auto; gap: 9px; overflow-wrap: anywhere; }
+#status::before { content: ""; flex: none; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+#status[data-state=ok] { color: var(--accent); }
+#status[data-state=error] { color: #ffa199; }
+#cursor { font: 12px var(--mono); white-space: nowrap; }
+.local { gap: 6px; white-space: nowrap; padding-left: 16px; border-left: 1px solid var(--border); }
+.local svg { width: 14px; }
+@media (max-width: 800px) {
+  header { padding: 12px; gap: 10px; }
+  .subtitle, kbd { display: none; }
+  main { margin: 0 9px; gap: 9px; }
+  .actions { gap: 12px; }
+  .toolbar { height: 44px; padding: 0 9px 0 12px; gap: 4px; }
+  pre, textarea { font-size: 13px; padding: 10px; }
+  .numbers { min-width: 34px; padding: 10px 7px 34px; }
+  footer { padding: 9px 13px; }
+  #cursor { display: none; }
+}
+@media (max-width: 680px), (max-width: 800px) and (orientation: portrait) {
+  body { min-height: 540px; }
+  main { grid-template-columns: 100%; grid-template-rows: 1fr 1fr; }
+}
+@media (max-width: 480px) {
+  .local, .picker svg:first-child { display: none; }
+  select { padding-left: 8px; }
+  .auto { font-size: 12px; gap: 6px; }
+  #compile { height: 32px; padding: 0 7px; }
+}
+@media (max-width: 355px) {
+  h1 { font-size: 19px; }
+  .brand { width: 22px; margin: 0; }
+  .actions { gap: 7px; }
+  #compile svg { display: none; }
+}
+@media (forced-colors: active) {
+  #highlight { display: none; }
+  textarea { color: CanvasText; caret-color: CanvasText; }
+  .auto input { appearance: auto; }
+}

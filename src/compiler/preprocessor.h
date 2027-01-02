@@ -36,6 +36,13 @@ int compiler_preprocessor_add_include_dir(CompilerPreprocessor *preprocessor, co
 int compiler_preprocessor_define(CompilerPreprocessor *preprocessor, const char *name, const char *value);
 int compiler_preprocessor_undefine(CompilerPreprocessor *preprocessor, const char *name);
 int compiler_preprocess_file(CompilerPreprocessor *preprocessor, const char *path, CompilerSource *source_out);
+/* One entry per output line plus EOF. Included lines point to the root #include. */
+typedef struct {
+    unsigned int lines[COMPILER_MAX_SOURCE_SIZE + 1U];
+    size_t count;
+} CompilerLineMap;
+int compiler_preprocess_file_mapped(CompilerPreprocessor *preprocessor, const char *path,
+                                    CompilerSource *source_out, CompilerLineMap *map);
 const char *compiler_preprocessor_error_message(const CompilerPreprocessor *preprocessor);
 const char *compiler_preprocessor_error_path(const CompilerPreprocessor *preprocessor);
 unsigned long long compiler_preprocessor_error_line(const CompilerPreprocessor *preprocessor);

@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ncc Live · C compiler explorer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>
+      <svg class="brand" viewBox="0 0 36 36" aria-hidden="true">
+        <path d="M3 9v18l9-5V4zm12 3v10l9 5V17zm12-3v23l6-4V5z" fill="currentColor" stroke="none"/>
+      </svg>
+      ncc <span>Live</span>
+    </h1>
+    <span class="subtitle">C compiler explorer</span>
+    <div class="actions">
+      <label class="auto"><input id="auto" type="checkbox" role="switch" checked>Auto-compile</label>
+      <button id="compile" title="Compile (Ctrl or Command + Enter)">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5v13L16 10Z" fill="currentColor"/></svg>
+        Compile <kbd id="shortcut">Ctrl ↵</kbd>
+      </button>
+    </div>
+  </header>
+  <main>
+    <section aria-labelledby="source-name">
+      <div class="toolbar">
+        <h2 id="source-name"><span class="c-icon">C</span>main.c</h2>
+        <label class="picker">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 5Q6 2 2 4v12q4-2 8 1 4-3 8-1V4q-4-2-8 1v12"/></svg>
+          <select id="example" aria-label="Source example">
+            <option value="dot">Dot product</option>
+            <option value="bits">Bit mixing</option>
+            <option value="scan">Byte search</option>
+            <option value="layout">Data layout</option>
+            <option value="blank">Blank file</option>
+          </select>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+        </label>
+      </div>
+      <div class="pane">
+        <pre class="numbers" id="source-lines" aria-hidden="true"></pre>
+        <div class="editor">
+          <pre id="highlight" aria-hidden="true"></pre>
+          <textarea id="source" spellcheck="false" autocapitalize="off" autocomplete="off"
+            autocorrect="off" wrap="off" aria-label="C source" aria-describedby="status"></textarea>
+        </div>
+      </div>
+    </section>
+    <section aria-labelledby="output-name">
+      <div class="toolbar">
+        <h2 id="output-name">
+          <svg class="terminal" viewBox="0 0 20 20" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg>
+          Assembly
+        </h2>
+        <label class="picker">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/><path d="M8 2v2m4-2v2M8 16v2m4-2v2M2 8h2m-2 4h2m12-4h2m-2 4h2M8 8h4v4H8z"/></svg>
+          <select id="target" aria-label="Assembly target">
+            <option value="macos-aarch64">AArch64 · macOS</option>
+            <option value="linux-aarch64">AArch64 · Linux</option>
+            <option value="linux-x86_64">x86-64 · Linux</option>
+          </select>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+        </label>
+        <button id="copy" aria-label="Copy assembly" title="Copy assembly" disabled>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M5 13H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v1"/></svg>
+        </button>
+      </div>
+      <div class="pane">
+        <pre class="numbers" id="assembly-lines" aria-hidden="true"></pre>
+        <pre id="assembly" aria-label="Generated assembly" tabindex="0"></pre>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div id="status" role="status">Loading compiler…</div>
+    <span id="cursor"></span>
+    <span class="local">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="8" width="12" height="9" rx="2"/><path d="M7 8V6a3 3 0 0 1 6 0v2m-3 4v1"/></svg>
+      Local WebAssembly
+    </span>
+  </footer>
+</body>
+</html>

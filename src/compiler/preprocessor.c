@@ -944,7 +944,8 @@ static int preprocess_file_internal(
     const char *path,
     CompilerSource *source_out,
     size_t *offset,
-    int depth
+    int depth,
+    CompilerLineMap *map
 );
 
 static int handle_directive(
@@ -1155,7 +1156,7 @@ static int handle_directive(
         }
 
         if (resolve_include_path(preprocessor, include_name, current_dir, terminator == '"', resolved_path, sizeof(resolved_path)) == 0) {
-            if (preprocess_file_internal(preprocessor, resolved_path, source_out, offset, depth + 1) != 0) {
+            if (preprocess_file_internal(preprocessor, resolved_path, source_out, offset, depth + 1, 0) != 0) {
                 return -1;
             }
         } else if (terminator == '"') {
@@ -1177,7 +1178,8 @@ static int preprocess_file_internal(
     const char *path,
     CompilerSource *source_out,
     size_t *offset,
-    int depth
+    int depth,
+    CompilerLineMap *map
 ) {
     CompilerSource *loaded = 0;
     CompilerCachedSource *cached;
@@ -1255,6 +1257,7 @@ static int preprocess_file_internal(
                 break;
             }
             pos += plain->length;
+            if (map) map->lines[map->count++] = (unsigned int)line_no;
             line_no += 1U;
             continue;
         }
@@ -1284,9 +1287,15 @@ static int preprocess_file_internal(
 
         trimmed = skip_spaces(line);
         if (trimmed[0] == '#') {
+            size_t before = *offset;
             if (handle_directive(preprocessor, trimmed, path, current_dir, line_no, frames, &frame_count, &active, source_out, offset, depth) != 0) {
                 result = -1;
                 break;
+            }
+            if (map) {
+                for (size_t i = before; i < *offset; ++i) {
+                    if (source_out->data[i] == '\n') map->lines[map->count++] = (unsigned int)line_no;
+                }
             }
         } else if (active) {
             struct CompilerPlainLine summary;
@@ -1307,9 +1316,11 @@ static int preprocess_file_internal(
             break;
         }
 
+        if (map && trimmed[0] != '#') map->lines[map->count++] = (unsigned int)line_no;
         line_no += consumed_lines;
     }
 
+    if (map) map->lines[map->count++] = (unsigned int)line_no;
     if (loaded != 0) {
         rt_free(loaded);
     }
@@ -1317,13 +1328,19 @@ static int preprocess_file_internal(
 }
 
 int compiler_preprocess_file(CompilerPreprocessor *preprocessor, const char *path, CompilerSource *source_out) {
+    return compiler_preprocess_file_mapped(preprocessor, path, source_out, 0);
+}
+
+int compiler_preprocess_file_mapped(CompilerPreprocessor *preprocessor, const char *path,
+                                    CompilerSource *source_out, CompilerLineMap *map) {
     size_t offset = 0;
 
+    if (map) map->count = 0;
     source_out->size = 0;
     source_out->data[0] = '\0';
     rt_copy_string(source_out->path, sizeof(source_out->path), path);
 
-    if (preprocess_file_internal(preprocessor, path, source_out, &offset, 0) != 0) {
+    if (preprocess_file_internal(preprocessor, path, source_out, &offset, 0, map) != 0) {
         return -1;
     }
 

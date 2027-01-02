@@ -1908,62 +1908,6 @@ static NEWOS_NOINLINE int emit_preprocessed_output(const CompilerOptions *option
     return 0;
 }
 
-static int write_escaped_span(int fd, const char *text, size_t length) {
-    size_t i;
-
-    for (i = 0; i < length; ++i) {
-        char ch = text[i];
-
-        if (ch == '\n') {
-            if (rt_write_cstr(fd, "\\n") != 0) {
-                return -1;
-            }
-        } else if (ch == '\r') {
-            if (rt_write_cstr(fd, "\\r") != 0) {
-                return -1;
-            }
-        } else if (ch == '\t') {
-            if (rt_write_cstr(fd, "\\t") != 0) {
-                return -1;
-            }
-        } else if (ch == '\\') {
-            if (rt_write_cstr(fd, "\\\\") != 0) {
-                return -1;
-            }
-        } else {
-            if (rt_write_char(fd, ch) != 0) {
-                return -1;
-            }
-        }
-    }
-
-    return 0;
-}
-
-static int write_token(int fd, const CompilerToken *token) {
-    if (rt_write_uint(fd, token->line) != 0 ||
-        rt_write_char(fd, ':') != 0 ||
-        rt_write_uint(fd, token->column) != 0 ||
-        rt_write_char(fd, ' ') != 0 ||
-        rt_write_cstr(fd, compiler_token_kind_name(token->kind)) != 0) {
-        return -1;
-    }
-
-    if (token->kind == COMPILER_TOKEN_EOF) {
-        return rt_write_line(fd, " <eof>");
-    }
-
-    if (rt_write_char(fd, ' ') != 0) {
-        return -1;
-    }
-
-    if (write_escaped_span(fd, token->start, token->length) != 0) {
-        return -1;
-    }
-
-    return rt_write_char(fd, '\n');
-}
-
 static NEWOS_NOINLINE int dump_tokens(const CompilerOptions *options) {
     CompilerPreprocessor preprocessor;
     static CompilerSource source;
@@ -2015,7 +1959,7 @@ static NEWOS_NOINLINE int dump_tokens(const CompilerOptions *options) {
             return 1;
         }
 
-        if (write_token(out_fd, &token) != 0) {
+        if (compiler_token_write(out_fd, &token) != 0) {
             if (should_close) {
                 (void)platform_close(out_fd);
             }

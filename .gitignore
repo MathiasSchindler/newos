@@ -4,6 +4,8 @@ plans/
 tests/tmp/
 temporary-please-ignore-for-now/
 experimental/*
+!experimental/realtimecompiler/
+experimental/realtimecompiler/build/
 !experimental/expack/
 experimental/lang/
 !experimental/git/
