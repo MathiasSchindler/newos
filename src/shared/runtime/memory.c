@@ -3,8 +3,8 @@
 
 #include <stdint.h>
 
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(__AARCH64EB__) && \
-    (defined(__GNUC__) || defined(__clang__)) && !defined(NEWOS_MEMORY_DISABLE_NEON)
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && !defined(NEWOS_MEMORY_DISABLE_NEON) && \
+    (defined(__NCC_NEON__) || (defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))))
 #include "../../arch/aarch64/memory.h"
 #define RT_VECTOR_MEMORY 1
 #elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))

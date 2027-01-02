@@ -1809,6 +1809,10 @@ static int configure_preprocessor(CompilerPreprocessor *preprocessor, const Comp
         return -1;
     }
 
+    if (compiler_target_get_info(options->target)->is_aarch64 &&
+        !(options->disabled_optimizations & COMPILER_DISABLE_VECTORIZE) &&
+        compiler_preprocessor_define(preprocessor, "__NCC_NEON__", "1")) return -1;
+
     for (i = 0; i < options->include_dir_count; ++i) {
         if (compiler_preprocessor_add_include_dir(preprocessor, options->include_dirs[i]) != 0) {
             return -1;

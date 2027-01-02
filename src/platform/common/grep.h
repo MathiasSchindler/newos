@@ -3,7 +3,7 @@
 
 #include "runtime.h"
 
-#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_GREP_DISABLE_NEON)
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_GREP_DISABLE_NEON)
 #include "../../arch/aarch64/grep.h"
 #define NEWOS_GREP_NEON 1
 #else
@@ -43,7 +43,9 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
 
 static inline void platform_grep_lower_ascii(char *data, size_t length) {
     size_t i = 0;
-#if defined(NEWOS_GREP_SSE2)
+#if defined(NEWOS_GREP_NEON)
+    i = aarch64_lower_ascii((unsigned char *)data, length);
+#elif defined(NEWOS_GREP_SSE2)
     i = x86_lower_ascii(data, length);
 #endif
     for (; i < length; ++i) {
@@ -52,7 +54,11 @@ static inline void platform_grep_lower_ascii(char *data, size_t length) {
 }
 
 static inline size_t platform_grep_candidate(const char *data, size_t starts, const char *needle, size_t length) {
-#if defined(NEWOS_GREP_SSE2)
+#if defined(NEWOS_GREP_NEON)
+    if (length > 1) return aarch64_grep_candidate((const unsigned char *)data, starts,
+                                                  (const unsigned char *)needle, length - 1);
+    return rt_find_byte(data, starts, (unsigned char)*needle);
+#elif defined(NEWOS_GREP_SSE2)
     if (length > 1) return x86_literal_candidate(data, starts, needle, length - 1);
     return rt_find_byte(data, starts, (unsigned char)*needle);
 #else

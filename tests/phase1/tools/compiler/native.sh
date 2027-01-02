@@ -396,6 +396,13 @@ EOF
         "$WORK_DIR/check_memory.o" "$WORK_DIR/memory.o" -o "$WORK_DIR/check_memory"
     assert_command_succeeds "$WORK_DIR/check_memory"
 
+    "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -S "$ROOT_DIR/src/tools/base64.c" -o "$WORK_DIR/base64.s"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -c "$ROOT_DIR/src/tools/base64.c" -o "$WORK_DIR/base64.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -c "$WORK_DIR/base64.s" -o "$WORK_DIR/base64-asm.o"
+    assert_files_equal "$WORK_DIR/base64.o" "$WORK_DIR/base64-asm.o" "NEON tuple assembly mismatch"
+    assert_file_contains "$WORK_DIR/base64.s" 'ld3 {' "missing interleaved NEON load"
+    assert_file_contains "$WORK_DIR/base64.s" 'tbx v' "missing NEON table extension"
+
     kernels="$ROOT_DIR/tests/compiler/arm64_loops.c"
     cc -O2 -DCHECK_KERNELS -c "$kernels" -o "$WORK_DIR/check_kernels.o"
     for mode in neon scalar; do
@@ -409,14 +416,18 @@ EOF
         assert_command_succeeds "$WORK_DIR/check_$mode"
     done
     assert_file_contains "$WORK_DIR/neon.s" 'uadalp v' "expected a widening NEON byte reduction"
-    assert_file_contains "$WORK_DIR/neon.s" 'str q' "expected a guarded vector store"
+    assert_file_contains "$WORK_DIR/neon.s" 'stp q.*\], #32' "expected a guarded updating vector store"
+    assert_file_contains "$WORK_DIR/neon.s" 'uadalp v[0-9]*\.2d' "missing full-width independent vector accumulators"
+    assert_file_contains "$WORK_DIR/neon.s" 'rbit x' "missing vector delimiter scan"
+    assert_file_contains "$WORK_DIR/scalar.s" 'add x.*, lsl #16' "missing shifted constant multiplication"
     assert_file_contains "$WORK_DIR/scalar.s" 'umull x' "missing reciprocal division"
     assert_file_contains "$WORK_DIR/scalar.s" 'ldrb w[0-9]*, \[x[0-9]*\], #1' "missing post-indexed byte load"
     assert_file_contains "$WORK_DIR/scalar.s" 'strb w[0-9]*, \[x[0-9]*\], #1' "missing post-indexed byte store"
     assert_file_contains "$WORK_DIR/scalar.s" 'ldrsh x[0-9]*, \[x[0-9]*, #-2\]!' "missing pre-indexed signed load"
     assert_file_contains "$WORK_DIR/scalar.s" 'str w[0-9]*, \[x[0-9]*, x[0-9]*, lsl #2\]' "missing scaled store"
-    if grep -Eq 'ldr q|str q|[su]div |sp,' "$WORK_DIR/scalar.s"; then
-        fail "scalar integer kernels should not require vectors, division instructions or stack spills"
+    assert_file_contains "$WORK_DIR/scalar.s" 'smulh x' "missing signed reciprocal division"
+    if grep -Eq '(ld|st)[pr] q|sp,' "$WORK_DIR/scalar.s" || [ "$(grep -Ec '[su]div ' "$WORK_DIR/scalar.s")" -gt 2 ]; then
+        fail "scalar kernels should only use hardware division for the two large 64-bit remainders"
     fi
 fi
 

@@ -44,7 +44,9 @@ The AArch64 checks cover stack-free integer loops, scaled and updating
 loads and stores, duplicate loads, unnecessary extensions and dead stores.
 They distinguish repeated volatile reads from reusable loads and check that
 a volatile member does not force a same-named local onto the stack. Direct
-and reassembled objects must agree for atomic stores and loop kernels. On
+and reassembled objects must agree for atomic stores, loop kernels and
+the Base64 interleaved loads, stores and table lookups. Out-of-range byte
+shifts must fail with an intrinsic diagnostic. On
 macOS arm64 the native suite links `ncc` and system-compiled objects in
 both directions to exercise mixed binary64/integer calls, stack arguments,
 small structures and indirect results.
@@ -52,11 +54,14 @@ The macOS groups also check the object-size bound for a large zero
 initializer, agreement between direct and assembled bulk operations,
 cross-object callback reachability, missing symbols in dead versus live
 code, and literal pooling without aliasing writable arrays. The differential
-suite exercises odd aggregate tails and partial integer and byte templates.
+suite exercises odd aggregate tails, repeated designators overriding
+nonzero values with `{0}`, and partial integer and byte templates.
 The native group runs [arm64_loops.c](arm64_loops.c) with default optimizations and
 `-fno-vectorize`. The host-compiled checks compare full-width arithmetic
-results, vector tails, overlapping pointer copies, backward signed loads,
-independent loops, narrow conversions, zero trips and early returns.
+results (including large divisors), wide sums, overlapping byte transforms,
+backward signed loads, nonzero starting indexes, zero trips and early returns.
+Delimiter scans, classification and byte stores also run against inputs
+ending at a protected page boundary.
 The independent [memory oracle](arm64_memory.c) checks the ncc-built runtime
 with unaligned offsets, partial words, overlapping moves, sentinel bytes,
 byte-search results and comparison order.

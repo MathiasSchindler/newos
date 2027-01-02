@@ -1348,6 +1348,8 @@ static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
         const char *miss = header[2].name;
         IrRange step = {header[5].operands, 0};
         if (names_equal(miss, header[4].name)) {
+            if (!(ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE) &&
+                arm_scan_loop(state, i + 2, j, test) < 0) return -1;
             if (arm_branch(state, A64_ALWAYS, test) || emit_label(state, miss)) return -1;
             int handled = arm_try_scalar(state, step, 0, 0, ARM_DISCARD);
             if (handled < 0 || (!handled && emit_expression_range(state, step)) || emit_label(state, test) ||
@@ -1356,8 +1358,9 @@ static int arm_begin_loop(BackendState *state, size_t i, ArmLoop *loop) {
             return 1;
         }
     }
-    if (!(ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE) &&
-        arm_vector_loop(state, i + 2, j, test) < 0) return -1;
+    int complete = arm_vector_loop(state, i + 2, j, test);
+    if (complete < 0) return -1;
+    if (complete) return (int)(j - i);
     loop->latch = j;
     loop->test = test;
     rt_copy_string(loop->body, sizeof(loop->body), "body_");
@@ -1470,6 +1473,16 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
                 return -1;
             }
             continue;
+        }
+
+        if (backend_is_aarch64(&state) && (op->op == IR_STORE || op->op == IR_EVAL) &&
+            op->calls && text_contains(op->expression, "__builtin_neon_")) {
+            int handled = arm_neon_statement(&state, op);
+            if (handled < 0) {
+                backend_set_error_with_line(backend, "invalid AArch64 vector expression", line);
+                return -1;
+            }
+            if (handled) continue;
         }
 
         if (op->op == IR_STORE) {
@@ -1762,7 +1775,7 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             if (backend_is_aarch64(&state)) {
                 int rotated = arm_begin_loop(&state, i, &loop);
                 if (rotated < 0) return -1;
-                if (rotated) { ++i; continue; }
+                if (rotated) { i += (size_t)rotated; continue; }
             }
             if (emit_label(&state, line + 6) != 0) {
                 backend_set_error(backend, "failed to emit branch label");

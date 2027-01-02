@@ -297,17 +297,27 @@ static int vector_reg(const char *text, char prefix, const char *shape) {
     return number < 32 && eq(text, shape) ? number : -1;
 }
 
+static int vector_operand(const char *text, const char *shape) {
+    return *shape == '.' ? vector_reg(text, 'v', shape) : vector_reg(text, *shape, "");
+}
+
+static int vector_range(const char *text, int length) {
+    char range[32];
+    size_t len = rt_strlen(text);
+    if (len < 2 || len >= sizeof(range) || text[0] != '{' || text[len-1] != '}') return -1;
+    rt_copy_string(range, sizeof(range), text);
+    range[len-1] = 0;
+    size_t split = rt_find_byte(range, len, '-');
+    if (split >= len) return -1;
+    range[split] = 0;
+    int first = vector_reg(range+1, 'v', ".16b");
+    int last = vector_reg(range+split+1, 'v', ".16b");
+    return first >= 0 && last == first + length - 1 ? first : -1;
+}
+
 static int neon(ObjectAssembler *a, char **v, int count) {
     const char *op = v[0];
     int d, n, m;
-    if (eq(op, "umull") || eq(op, "umull2")) {
-        int high = eq(op, "umull2");
-        d = vector_reg(v[1], 'v', ".2d");
-        n = vector_reg(v[2], 'v', high ? ".4s" : ".2s");
-        m = vector_reg(v[3], 'v', high ? ".4s" : ".2s");
-        if (count != 4 || d < 0 || n < 0 || m < 0) return -1;
-        return word(a, arm_encode_vector(high ? V_UMULL2 : V_UMULL, d, n, m));
-    }
     if (eq(op, "ldr") || eq(op, "str")) {
         uint64_t offset = 0;
         d = vector_reg(v[1], 'q', "");
@@ -317,49 +327,42 @@ static int neon(ObjectAssembler *a, char **v, int count) {
             offset % 16 || offset / 16 > 4095) return -1;
         return word(a, arm_encode_vector(eq(op, "ldr") ? V_LDR : V_STR, d, n, (unsigned)offset));
     }
-    if (eq(op, "fmov")) {
-        d = reg(v[1]);
-        n = vector_reg(v[2], 's', "");
-        if (count != 3 || d < 0 || v[1][0] != 'w' || n < 0) return -1;
-        return word(a, arm_encode_vector(V_FMOV, d, n, 0));
+    for (int k = 0; k < V_COUNT; ++k) {
+        const ArmVectorForm *form = &arm_vector_forms[k];
+        if (!eq(form->name, op)) continue;
+        int multi = k >= V_LD3 && k <= V_ST4;
+        int table = k >= V_TBL2 && k <= V_TBX4;
+        d = multi ? vector_range(v[1], k == V_LD3 || k == V_ST3 ? 3 : 4) : vector_operand(v[1], form->dst);
+        if (d < 0) continue;
+        if (k == V_MOVI) {
+            if (count == 3 && eq(v[2], "#0")) return word(a, arm_encode_vector(V_MOVI, d, 0, 0));
+            return -1;
+        }
+        n = table ? vector_range(v[2], k == V_TBL2 ? 2 : 4) : vector_operand(v[2], form->src);
+        if (n < 0) continue;
+        unsigned arg = 0;
+        if (k <= V_MLS || (k >= V_AND && k <= V_ADD_D) || table || k == V_EXT) {
+            m = vector_operand(v[3], form->src);
+            if (count != (k == V_EXT ? 5 : 4) || m < 0) return -1;
+            arg = (unsigned)m;
+            if (k == V_EXT) {
+                uint64_t lane;
+                if (number(v[4], &lane) || lane >= 16) return -1;
+                arg |= (unsigned)lane << 5;
+            }
+        } else if (k == V_LDUR || k == V_STUR) {
+            uint64_t offset;
+            if (count != 4 || number(v[3], &offset) || offset + 256 > 511) return -1;
+            arg = (unsigned)offset;
+        } else if (k == V_USHR || k == V_USHR_B || k == V_SHRN || k == V_SLI || k == V_LANE) {
+            uint64_t imm;
+            if (count != 4 || number(v[3], &imm)) return -1;
+            if ((k == V_SHRN && imm != 4) || (k == V_SLI && imm >= 8) || (k == V_LANE && imm >= 16) ||
+                (k == V_USHR && (!imm || imm > 32)) || (k == V_USHR_B && (!imm || imm > 8))) return -1;
+            arg = (unsigned)imm;
+        } else if (count != 3) return -1;
+        return word(a, arm_encode_vector(k, d, n, arg));
     }
-    if (eq(op, "addv")) {
-        d = vector_reg(v[1], 's', "");
-        n = vector_reg(v[2], 'v', ".4s");
-        if (count != 3 || d < 0 || n < 0) return -1;
-        return word(a, arm_encode_vector(V_ADDV, d, n, 0));
-    }
-    int bytes = vector_reg(v[1], 'v', ".16b") >= 0;
-    const char *shape = bytes ? ".16b" : ".4s";
-    d = vector_reg(v[1], 'v', eq(op, "uaddlp") ? ".8h" : shape);
-    if (d < 0) return -1;
-    if (eq(op, "movi") && !bytes && count == 3 && eq(v[2], "#0"))
-        return word(a, arm_encode_vector(V_MOVI, d, 0, 0));
-    if (eq(op, "dup")) {
-        n = reg(v[2]);
-        if (count != 3 || n < 0 || v[2][0] != 'w') return -1;
-        return word(a, arm_encode_vector(bytes ? V_DUP_B : V_DUP, d, n, 0));
-    }
-    n = vector_reg(v[2], 'v', eq(op, "uaddlp") ? ".16b" : eq(op, "uadalp") ? ".8h" : shape);
-    if (n < 0) return -1;
-    if (eq(op, "uaddlp") && count == 3) return word(a, arm_encode_vector(V_UADDLP, d, n, 0));
-    if (eq(op, "uadalp") && !bytes && count == 3) return word(a, arm_encode_vector(V_UADALP, d, n, 0));
-    if (count != 4) return -1;
-    if (eq(op, "ushr") && bytes && eq(v[3], "#7")) return word(a, arm_encode_vector(V_USHR_B, d, n, 7));
-    if (eq(op, "ushr") && !bytes) {
-        uint64_t shift;
-        if (number(v[3], &shift) || !shift || shift > 32) return -1;
-        return word(a, arm_encode_vector(V_USHR, d, n, (unsigned)shift));
-    }
-    m = vector_reg(v[3], 'v', shape);
-    if (m < 0) return -1;
-    if (eq(op, "cmeq")) return word(a, arm_encode_vector(bytes ? V_CMEQ_B : V_CMEQ, d, n, m));
-    if (eq(op, "cmhi")) return word(a, arm_encode_vector(bytes ? V_CMHI_B : V_CMHI, d, n, m));
-    if (eq(op, "eor") && bytes) return word(a, arm_encode_vector(V_EOR, d, n, m));
-    if (eq(op, "add") && !bytes) return word(a, arm_encode_vector(V_ADD, d, n, m));
-    if (eq(op, "sub") && !bytes) return word(a, arm_encode_vector(V_SUB, d, n, m));
-    if (eq(op, "uzp2") && !bytes) return word(a, arm_encode_vector(V_UZP2, d, n, m));
-    if (eq(op, "mls") && !bytes) return word(a, arm_encode_vector(V_MLS, d, n, m));
     return -1;
 }
 
@@ -375,7 +378,9 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         ArmAddressMode mode = pre ? A64_PRE_INDEX : post ? A64_POST_INDEX : A64_OFFSET;
         return word(a, arm_encode_pair(op[0] == 's', first, second, base, (int)imm, mode, 1));
     }
-    if ((count >= 3 && (v[1][0] == 'v' || v[1][0] == 'q')) || eq(op, "addv") ||
+    if ((count >= 3 && (v[1][0] == 'v' || v[1][0] == 'q' || v[1][0] == '{')) ||
+        eq(op, "addv") || eq(op, "addp") || eq(op, "umaxv") || eq(op, "uaddlv") ||
+        eq(op, "umov") || eq(op, "clz") || eq(op, "rbit") ||
         (eq(op, "fmov") && v[2][0] == 's'))
         return pre || post ? -1 : neon(a, v, count);
     if (eq(op, "svc") && count == 2 && !number(v[1], &imm) && imm < 65536)
@@ -491,9 +496,10 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
         return code ? word(a, code) : -1;
     }
     unsigned int regs = dn | (unsigned int)rm << 16;
-    if (eq(op, "umull")) {
-        if (!wide || v[2][0] != 'w' || v[3][0] != 'w') return -1;
-        return word(a, arm_encode_regs(A64_UMULL, wide, d, n, rm, 0));
+    if (eq(op, "umull") || eq(op, "smull") || eq(op, "smulh")) {
+        int high = eq(op, "smulh");
+        if (!wide || count != 4 || v[2][0] != (high ? 'x' : 'w') || v[3][0] != v[2][0]) return -1;
+        return word(a, arm_encode_regs(high ? A64_SMULH : op[0] == 's' ? A64_SMULL : A64_UMULL, wide, d, n, rm, 0));
     }
     if (eq(op, "add") || eq(op, "sub")) {
         unsigned int ext = (eq(v[1], "sp") || eq(v[2], "sp")) ? 0x206000U : 0;

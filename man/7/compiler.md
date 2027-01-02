@@ -120,9 +120,13 @@ local of the same name.
 `backend_arm64.c` plans bounded integer expression trees before emitting
 instructions, reusing scratch registers as subtrees finish. It can read
 frame operands, fold scaled or constant offsets into loads and stores,
-and issue independent reduction loads before their updates. For small
-positive constant divisors it uses shifts or reciprocal multiplication,
-preserving signed truncation toward zero. Unsupported expressions, including
+and issue independent reduction loads before their updates. Positive
+32-bit constant divisors can use shifts, signed or unsigned reciprocal
+multiplication, or a comparison for large unsigned word divisors. Signed
+quotients truncate toward zero. Large non-power-of-two 64-bit remainders
+retain hardware division when materializing a reciprocal and divisor would
+be expensive. Products by powers of two and their immediate successors
+can use shifts and shifted adds. Unsupported expressions, including
 calls and side effects, retain the general lowering path.
 
 Cached pointers can supply member and subscript addresses directly. Simple
@@ -134,13 +138,25 @@ access, reuse identical side-effect-free indexed loads and omit dead simple
 assignments. Potentially aliasing stores invalidate frame knowledge; calls
 and control-flow boundaries discard local value facts.
 
-Short counted loops can test at the backedge, or fall through from the
-increment to the test for early-return scans. Selected unit-stride unsigned
-loops use two NEON vectors per batch: byte and word reductions, comparisons,
-adjacent-word XOR sums, selected constant remainders and word copy or
-arithmetic stores. The original scalar loop handles short inputs and tails.
-Stores check the source/destination distance before vector execution, and
-volatile operands are excluded. `-fno-vectorize` disables NEON lowering.
+Short counted loops can test at the backedge. Selected first-match scans
+compare one or two unsigned bytes against full 16-byte groups within a
+4 KiB subpage. The scalar test handles the first hit, page edges and tails.
+Selected unit-stride loops use paired updating loads and stores for byte
+and word transformations, comparisons, adjacent-word XOR sums and constant
+remainders. Pure sums use four independent accumulators, a tree reduction
+and a post-indexed scalar countdown that preserves the final index.
+Widening reductions preserve 64-bit totals. Stores check the source/destination
+distance before vector execution, and volatile operands are excluded.
+
+The AArch64 target defines `__NCC_NEON__` for the project's
+[integer intrinsic subset](../../src/arch/aarch64/ncc/arm_neon.h), not
+the full Arm ACLE. It supports local byte and halfword vectors, interleaved
+loads and stores, table lookups, masks, shifts, lane extraction and reductions
+used by the memory, string, grep, wc, tr and Base64 modules. Vector arguments
+and results across a public function ABI are not supported. The emitter
+uses caller-saved vector temporaries and rejects unsupported expressions
+and invalid shift or lane immediates. `-fno-vectorize` disables automatic
+vectorization and the project feature macro, not explicit intrinsics.
 
 AArch64 clears nonvolatile local aggregates with paired stores and copies
 structures without introducing an external `memcpy` call. Large transfers

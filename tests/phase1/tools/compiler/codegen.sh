@@ -399,9 +399,22 @@ unsigned changing_bound(unsigned *words, unsigned n) {
 }
 EOF
 "$TEST_BIN_DIR/ncc" -S --target macos-aarch64 "$WORK_DIR/ordered_loops.c" -o "$WORK_DIR/ordered_loops.s"
-if grep -q 'ldr q' "$WORK_DIR/ordered_loops.s"; then
+if grep -Eq 'ld[pr] q' "$WORK_DIR/ordered_loops.s"; then
     fail "volatile reads and loop-carried bounds must not be vectorized"
 fi
+
+cat > "$WORK_DIR/neon_invalid.c" <<'EOF'
+#include <arm_neon.h>
+void invalid(unsigned char *p) {
+    uint8x16_t x = vld1q_u8(p);
+    vst1q_u8(p, vshrq_n_u8(x, 9));
+}
+EOF
+if "$TEST_BIN_DIR/ncc" --target macos-aarch64 --strict-integrated -c "$WORK_DIR/neon_invalid.c" \
+    -o "$WORK_DIR/neon_invalid.o" 2> "$WORK_DIR/neon_invalid.err"; then
+    fail "out-of-range byte shift accepted"
+fi
+assert_file_contains "$WORK_DIR/neon_invalid.err" 'invalid AArch64 vector expression' "missing NEON diagnostic"
 
 cat > "$WORK_DIR/pointer_scale.c" <<'EOF'
 long left_index(long *p) {

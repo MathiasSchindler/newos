@@ -9,7 +9,8 @@ typedef enum {
     A64_LSL, A64_LSR, A64_ASR, A64_UMULH, A64_UMULL, A64_MADD, A64_MSUB,
     A64_CMP, A64_MOV, A64_NEG, A64_MVN, A64_SXTB, A64_SXTH, A64_SXTW,
     A64_UXTB, A64_UXTH, A64_UXTW, A64_CSET, A64_CINC,
-    A64_ADDS, A64_ADC, A64_SUBS, A64_SBC, A64_SBCS, A64_NEGS, A64_NGC, A64_ROR
+    A64_ADDS, A64_ADC, A64_SUBS, A64_SBC, A64_SBCS, A64_NEGS, A64_NGC, A64_ROR,
+    A64_SMULL, A64_SMULH
 } ArmOp;
 
 typedef enum {
@@ -29,9 +30,20 @@ typedef enum { A64_OFFSET, A64_PRE_INDEX, A64_POST_INDEX } ArmAddressMode;
 typedef enum {
     V_ADD, V_SUB, V_EOR, V_CMEQ, V_CMEQ_B, V_CMHI, V_CMHI_B, V_UMULL, V_UMULL2,
     V_UZP2, V_MLS, V_USHR, V_USHR_B, V_UADDLP, V_UADALP, V_ADDV, V_FMOV,
-    V_MOVI, V_DUP, V_DUP_B, V_LDR, V_STR
+    V_MOVI, V_DUP, V_DUP_B, V_LDR, V_STR,
+    V_AND, V_ORR, V_BIC, V_CMHS, V_TEST, V_SHL, V_ADD_B, V_SUB_B, V_ADD_D,
+    V_NOT, V_DUP_H, V_PADAL, V_PADAL_D, V_SUM_H, V_MAX, V_ADDP_D, V_SHRN,
+    V_SLI, V_EXT, V_LANE, V_LD3, V_LD4, V_ST3, V_ST4, V_TBL2, V_TBL4, V_TBX4,
+    V_RBIT, V_CLZ, V_UADDLP_S, V_LDUR, V_STUR, V_COUNT
 } ArmVectorOp;
 
+typedef struct { char name[7], dst[5], src[5]; unsigned bits; } ArmVectorForm;
+extern const ArmVectorForm arm_vector_forms[];
+int arm_vector(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand);
+int arm_neon_statement(BackendState *s, const IrInstruction *op);
+int arm_neon_scalar(ExprParser *p);
+int arm_first_hit(BackendState *s, unsigned reg);
+int arm_scan_loop(BackendState *s, size_t first, size_t latch, const char *test);
 int arm_register(const char *name);
 void arm_forget_values(BackendState *s);
 int arm_local_access(BackendState *s, int store, int access, int reg, const BackendLocal *local);

@@ -6,11 +6,15 @@
 
 /* NUL-terminated strings have no known allocation size. Issue a native
    load only within one 4 KiB subpage, and never past a supplied limit. */
+#if defined(__NCC_NEON__)
+#define aarch64_string_load(p) vld1q_u8(p)
+#else
 static inline uint8x16_t aarch64_string_load(const char *p) {
     uint8x16_t bytes;
     __asm__ volatile("ldr %q0, [%1]" : "=w"(bytes) : "r"(p) : "memory");
     return bytes;
 }
+#endif
 
 static inline size_t aarch64_string_span(const char *p, size_t limit, unsigned char stop) {
     size_t i = 0;

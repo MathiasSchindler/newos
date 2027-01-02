@@ -39,6 +39,33 @@ unsigned search(const unsigned char *p, unsigned n) {
     return n;
 }
 
+unsigned long delimiter(const unsigned char *p, unsigned long n, unsigned char stop) {
+    for (unsigned long i = 0; i < n; ++i) if (p[i] == stop || p[i] == '\n') return i;
+    return n;
+}
+
+unsigned long classify(const unsigned char *p, unsigned long n) {
+    unsigned long result = 4294967295UL;
+    for (unsigned long i = 0; i < n; ++i) result += p[i] >= 128;
+    return result;
+}
+
+unsigned long wide_sum(const unsigned *p, unsigned n) {
+    unsigned long result = 0;
+    for (unsigned i = 0; i < n; ++i) result += p[i];
+    return result;
+}
+
+unsigned long sum_from(const unsigned char *p, unsigned long i, unsigned long n) {
+    unsigned long s = 2;
+    for (; i < n; ++i) s += p[i];
+    return s + i;
+}
+
+void transform(unsigned char *dst, const unsigned char *src, unsigned long n) {
+    for (unsigned long i = 0; i < n; ++i) dst[i] = src[i] ^ 165;
+}
+
 unsigned accumulators(const unsigned *p, unsigned n) {
     unsigned a=0, b=0, c=0, d=0;
     for (unsigned i=0; i<n; i+=4) {
@@ -101,10 +128,19 @@ void arithmetic(unsigned x, unsigned long y, int a, long b, unsigned long *out) 
     out[7] = b % 10L;
     out[8] = (x * (x + 3U) + (x ^ 2U) * (x + 4U)) >> 2;
     out[9] = (x & 1U) + (y % 256UL);
+    out[10] = y / 1000000000UL;
+    out[11] = y % 4294967291UL;
+    out[12] = x / 2147483649U;
+    out[13] = b % 1000003L;
+    out[14] = a / 65537;
+    out[15] = y * 65537UL;
+    out[16] = x * 256U;
 }
 #else
 #include <limits.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 extern unsigned sum(const unsigned *, unsigned);
 extern unsigned above(const unsigned *, unsigned);
@@ -113,6 +149,11 @@ extern unsigned difference(const unsigned *, unsigned);
 extern unsigned residues(const unsigned *, unsigned);
 extern void offset(const unsigned *, unsigned, unsigned *);
 extern unsigned search(const unsigned char *, unsigned);
+extern unsigned long delimiter(const unsigned char *, unsigned long, unsigned char);
+extern unsigned long classify(const unsigned char *, unsigned long);
+extern unsigned long wide_sum(const unsigned *, unsigned);
+extern unsigned long sum_from(const unsigned char *, unsigned long, unsigned long);
+extern void transform(unsigned char *, const unsigned char *, unsigned long);
 extern unsigned accumulators(const unsigned *, unsigned);
 extern unsigned reuse(unsigned, unsigned);
 extern void transfer(unsigned char *, const unsigned char *, unsigned long);
@@ -129,9 +170,11 @@ int main(void) {
         unsigned x = (unsigned)y;
         int a = k == 0 ? INT_MIN : (int)x;
         long b = k == 0 ? LONG_MIN : (long)y;
-        unsigned long out[10], expected[] = {
+        unsigned long out[17], expected[] = {
             x / 7U, x % 10U, y / 7UL, y % 31UL, a / 3, a % 8, b / 7L, b % 10L,
-            (x * (x + 3U) + (x ^ 2U) * (x + 4U)) >> 2, (x & 1U) + (y % 256UL)
+            (x * (x + 3U) + (x ^ 2U) * (x + 4U)) >> 2, (x & 1U) + (y % 256UL),
+            y / 1000000000UL, y % 4294967291UL, x / 2147483649U,
+            b % 1000003L, a / 65537, y * 65537UL, x * 256U
         };
         arithmetic(x, y, a, b, out);
         if (memcmp(out, expected, sizeof(out))) return 1;
@@ -163,9 +206,12 @@ int main(void) {
             if (memcmp(copy, oracle, sizeof(copy))) return 9;
         }
         unsigned s=0, high=0, diff=0, mod=0, count=0;
+        unsigned long full=0, nonascii=4294967295UL;
         const unsigned *p = words + 1;
         for (unsigned i = 0; i < n; ++i) {
             s += p[i];
+            full += p[i];
+            nonascii += ((const unsigned char *)words)[i] >= 128;
             high += p[i] > 1000;
             mod += p[i] % 10;
             if (i) diff += p[i] ^ p[i-1];
@@ -174,6 +220,24 @@ int main(void) {
         if (sum(p,n) != s+17 || above(p,n) != high || hits(bytes+1,n) != count ||
             difference(p,n) != diff || residues(p,n) != mod) return 3;
         if (n % 4 == 0 && accumulators(p,n) != s) return 4;
+        if (wide_sum(p,n) != full || classify((const unsigned char *)words,n) != nonascii) return 10;
+        unsigned long partial = 2 + (n < 3 ? 3 : n);
+        for (unsigned i=3; i<n; ++i) partial += bytes[i];
+        if (sum_from(bytes,3,n) != partial) return 13;
+        for (int delta = -1; delta <= 33; ++delta) {
+            unsigned char dst[144], ref[144];
+            memcpy(dst, words, sizeof(dst));
+            memcpy(ref, words, sizeof(ref));
+            for (unsigned i = 0; i < n; ++i) ref[2+delta+i] = ref[2+i] ^ 165;
+            transform(dst+2+delta, dst+2, n);
+            if (memcmp(dst, ref, sizeof(dst))) return 11;
+        }
+        unsigned char scan[128] = {0};
+        for (unsigned pos=0; pos<=n; ++pos) {
+            scan[pos+1] = pos % 2 ? 255 : '\n';
+            if (delimiter(scan+1,n,255) != pos) return 12;
+            scan[pos+1] = 0;
+        }
         for (int delta = -8; delta <= 9; ++delta) {
             memcpy(actual, words, sizeof(words));
             memcpy(expected, words, sizeof(words));
@@ -185,6 +249,17 @@ int main(void) {
     bytes[27] = 255;
     bytes[13] = 254;
     if (search(bytes,0) != 0 || search(bytes,27) != 27 || search(bytes,100) != 27) return 6;
+    long page = sysconf(_SC_PAGESIZE);
+    if (page < 128) return 14;
+    unsigned char *region = mmap(0, 2*page, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
+    if (region == MAP_FAILED || mprotect(region+page,page,PROT_NONE)) return 15;
+    for (unsigned n=0; n<=97; ++n) {
+        unsigned char *end = region+page-n;
+        if (delimiter(end,n,42) != n || classify(end,n) != 4294967295UL) return 16;
+        transform(bytes,end,n);
+        if (n && bytes[n-1] != 165) return 17;
+    }
+    if (munmap(region, 2*page)) return 18;
     return 0;
 }
 #endif

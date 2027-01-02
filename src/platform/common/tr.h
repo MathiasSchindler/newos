@@ -3,7 +3,7 @@
 
 #include <stddef.h>
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_TR_DISABLE_NEON)
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_TR_DISABLE_NEON)
 #include "../../arch/aarch64/tr.h"
 #define NEWOS_TR_NEON 1
 #endif

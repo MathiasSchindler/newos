@@ -361,6 +361,12 @@ PROGRAMS = {
     "static_array": 'static const char *p[]={"abc","def"}; int main(void){return p[1][0];}',
     "static_bits": "static unsigned v[2]={1U<<5,1+2}; int main(void){return v[0]+v[1];}",
     "static_designated": "struct S{int a,b;}; static struct S s={.b=7,.a=3}; int main(void){return s.a+10*s.b;}",
+    "override_zero_designator": """
+        int main(void){
+            struct S {int x,y;} a[3] = {{1,2},[1]={7,9},[2]={3,4},[1]={0}};
+            return a[0].y + a[1].x + a[1].y + a[2].x;
+        }
+    """,
     "static_fp": "static double x=1.5; int main(void){return x==1.5;}",
     "static_index": "static unsigned char x[8]={[5]=42,[2]=7}; int main(void){return x[5]+x[2]+x[3];}",
     "static_partial": "static int a[4]={1,2}; int main(void){return a[0]+a[1]+a[2]+a[3];}",

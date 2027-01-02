@@ -11,7 +11,7 @@ typedef struct {
     int in_word;
 } WcTextCounts;
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(NEWOS_WC_DISABLE_NEON)
+#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_WC_DISABLE_NEON)
 #include "../../arch/aarch64/wc.h"
 #define NEWOS_WC_NEON 1
 #elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \

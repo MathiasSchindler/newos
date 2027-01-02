@@ -9,7 +9,7 @@
 #endif
 #endif
 
-#if defined(__aarch64__) && !defined(__AARCH64EB__) && defined(__ARM_NEON) && \
+#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__NCC_NEON__)) && \
     !defined(__ARM_FEATURE_MEMORY_TAGGING) && !defined(__SANITIZE_ADDRESS__) && \
     !defined(NEWOS_CHECKED_STRINGS) && !defined(NEWOS_STRING_DISABLE_NEON)
 #include "../../arch/aarch64/string_scan.h"

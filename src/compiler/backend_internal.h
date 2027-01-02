@@ -332,6 +332,8 @@ int expr_skip_group(ExprParser *parser);
 void expr_next(ExprParser *parser);
 int expr_match_punct(ExprParser *parser, const char *text);
 int expr_expect_punct(ExprParser *parser, const char *text);
+int expr_parse_assignment(ExprParser *parser);
+int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized);
 int expr_is_assignment_operator_text(const char *text);
 int expr_is_assignment_stop_text(const char *text);
 const char *expr_binary_op_for_assignment(const char *op);

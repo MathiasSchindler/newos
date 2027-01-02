@@ -6,10 +6,8 @@
 static int expr_parse_postfix_suffixes(ExprParser *parser, int word_index, int current_is_address, int load_final_address, const char *base_type);
 static int emit_binary_op(BackendState *state, const char *op);
 static int expr_parse_expression(ExprParser *parser);
-static int expr_parse_assignment(ExprParser *parser);
 static int u128_parse_assignment(ExprParser *parser);
 static int u128_parse_comparison(ExprParser *parser, int uns);
-static int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized);
 static int emit_offset_address(BackendState *state, const char *name, int offset_bytes);
 static int emit_initializer_value_at_offset(ExprParser *parser, BackendState *state, const char *name,
                                             int offset_bytes, const char *type_text);
@@ -1515,6 +1513,9 @@ static int expr_parse_primary(ExprParser *parser) {
     if (parser->current.kind == EXPR_TOKEN_IDENTIFIER) {
         char name[COMPILER_IR_NAME_CAPACITY];
         int saw_structish_suffix = 0;
+
+        if (backend_is_aarch64(parser->state) && starts_with(parser->current.text, "__builtin_neon_"))
+            return arm_neon_scalar(parser);
 
         rt_copy_string(name, sizeof(name), parser->current.text);
         expr_next(parser);
@@ -3088,7 +3089,7 @@ static int expr_assignment_operator(ExprParser snapshot, char *op, size_t op_siz
     return 0;
 }
 
-static int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized) {
+int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized) {
     *byte_sized = 0;
 
     if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "(") &&
@@ -3289,7 +3290,7 @@ static int assignment_value(ExprParser *parser, const char *op, const char *targ
     return names_equal(target, "_Bool") ? convert_scalar(state, "int", target) : 0;
 }
 
-static int expr_parse_assignment(ExprParser *parser) {
+int expr_parse_assignment(ExprParser *parser) {
     char op[4];
     ExprParser snapshot = *parser;
     ExprParser lhs_type_snapshot = *parser;
@@ -4135,10 +4136,10 @@ static int emit_offset_address(BackendState *state, const char *name, int offset
     return emit_member_offset(state, offset_bytes);
 }
 
-static int zero_initializer(BackendState *state, const char *name, int bytes) {
+static int zero_at_offset(BackendState *state, const char *name, int offset, int bytes) {
     if (bytes > 0 && (backend_is_aarch64(state) || bytes > 8) &&
         !compiler_ir_mentions_volatile(state->ir, name)) {
-        if (emit_address_of_name(state, name)) return -1;
+        if (emit_offset_address(state, name, offset)) return -1;
         if (backend_is_aarch64(state)) return arm_bulk(state, bytes, 0, ARM_NO_REG);
         if (emit_instruction(state, "movq %rax, %rdi") ||
             emit_load_immediate_register(state, "%rcx", bytes) ||
@@ -4149,11 +4150,15 @@ static int zero_initializer(BackendState *state, const char *name, int bytes) {
     for (int i = 0; i < bytes;) {
         int left = bytes - i;
         int width = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
-        if (emit_offset_address(state, name, i) || emit_push_value(state) ||
+        if (emit_offset_address(state, name, offset + i) || emit_push_value(state) ||
             emit_load_immediate(state, 0) || emit_pop_address_and_store(state, width)) return -1;
         i += width;
     }
     return 0;
+}
+
+static int zero_initializer(BackendState *state, const char *name, int bytes) {
+    return zero_at_offset(state, name, 0, bytes);
 }
 
 static int consume_zero_initializer(ExprParser *parser) {
@@ -4174,9 +4179,15 @@ static int emit_initializer_value_at_offset(ExprParser *parser,
                                             const char *type_text) {
     const char *type = skip_spaces(type_text != 0 ? type_text : "");
 
-    /* The enclosing object is already clear. In particular, {0} for an
-       array of structs does not copy a struct from the expression 0. */
-    if (consume_zero_initializer(parser)) return 0;
+    /* A repeated designator can override a previous nonzero initializer. */
+    if (consume_zero_initializer(parser)) {
+        int bytes = (int)backend_type_storage_bytes(state, type);
+        if (bytes <= 0) {
+            backend_set_error(state->backend, "unknown zero initializer size");
+            return -1;
+        }
+        return zero_at_offset(state, name, offset_bytes, bytes);
+    }
     if (!text_contains(type, "[") && !text_contains(type, "*") &&
         (starts_with(type, "struct:") || starts_with(type, "union:"))) {
         if (!expr_match_punct(parser, "{")) {
@@ -4487,7 +4498,8 @@ int emit_array_initializer_store(BackendState *state, const char *name, const ch
         storage_bytes = BACKEND_ARRAY_STACK_BYTES;
     }
     int bulk = backend_is_aarch64(state) && !compiler_ir_mentions_volatile(state->ir, name);
-    if (bulk && consume_zero_initializer(&parser) && parser.current.kind == EXPR_TOKEN_EOF)
+    if (!compiler_ir_mentions_volatile(state->ir, name) &&
+        consume_zero_initializer(&parser) && parser.current.kind == EXPR_TOKEN_EOF)
         return zero_initializer(state, name, storage_bytes);
     if (element_scale > 8 || starts_with(target_type, "struct:") || starts_with(target_type, "union:") ||
         text_contains(target_type, "][") || text_contains(expr, "] =") ||

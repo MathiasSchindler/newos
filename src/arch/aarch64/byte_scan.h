@@ -4,6 +4,10 @@
 #include <arm_neon.h>
 
 /* Adjacent hit lanes become two nibbles in one byte on little endian. */
+#if defined(__NCC_NEON__)
+#define aarch64_first_hit __builtin_neon_first
+#define aarch64_byte_hits(p, a, b) __builtin_neon_pair(vld1q_u8(p), vdupq_n_u8(a), vdupq_n_u8(b))
+#else
 static inline size_t aarch64_first_hit(uint8x16_t hit) {
     uint8x8_t pairs = vshrn_n_u16(vreinterpretq_u16_u8(hit), 4);
     unsigned long long bits = vget_lane_u64(vreinterpret_u64_u8(pairs), 0);
@@ -14,6 +18,7 @@ static inline uint8x16_t aarch64_byte_hits(const unsigned char *p, unsigned char
     uint8x16_t v = vld1q_u8(p);
     return vorrq_u8(vceqq_u8(v, vdupq_n_u8(a)), vceqq_u8(v, vdupq_n_u8(b)));
 }
+#endif
 
 /* At least one complete vector is available. */
 static inline size_t aarch64_skip_pair(const unsigned char *p, size_t n, unsigned char a, unsigned char b) {

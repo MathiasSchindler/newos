@@ -19,7 +19,8 @@ static const struct { char name[6]; unsigned bits; } reg_ops[] = {
     {"cset", 0x1a9f07e0U}, {"cinc", 0x1a800400U},
     {"adds", 0x2b000000U}, {"adc", 0x1a000000U}, {"subs", 0x6b000000U},
     {"sbc", 0x5a000000U}, {"sbcs", 0x7a000000U}, {"negs", 0x6b0003e0U},
-    {"ngc", 0x5a0003e0U}, {"ror", 0x13800000U}
+    {"ngc", 0x5a0003e0U}, {"ror", 0x13800000U},
+    {"smull", 0x9b207c00U}, {"smulh", 0x9b407c00U}
 };
 
 int arm_binary_opcode(const char *name) {
@@ -252,7 +253,7 @@ unsigned arm_encode_regs(ArmOp op, int wide, unsigned d, unsigned n, unsigned m,
     unsigned sf = wide ? 0x80000000U : 0;
     unsigned dn = d | n << 5;
     unsigned bits = sf | reg_ops[op].bits;
-    if (op <= A64_MSUB) {
+    if (op <= A64_MSUB || op == A64_SMULL || op == A64_SMULH) {
         unsigned ext = (op == A64_ADD || op == A64_SUB) && (d == ARM_SP || n == ARM_SP) ? 0x206000U : 0;
         return bits | ext | m << 16 | extra << 10 | dn;
     }
@@ -297,10 +298,11 @@ int arm_regs(BackendState *s, ArmOp op, int wide, int d, int n, int m, unsigned 
     if (op == A64_SBCS && d == 31) append(line, "xzr");
     else append_reg(line, d, wide);
     append(line, ", ");
-    if (op != A64_CSET) append_reg(line, n, wide && op != A64_UMULL && (op < A64_SXTB || op > A64_UXTW));
-    if (op <= A64_MSUB || (op >= A64_ADDS && op <= A64_SBCS)) {
+    int long_mul = op == A64_UMULL || op == A64_SMULL;
+    if (op != A64_CSET) append_reg(line, n, wide && !long_mul && (op < A64_SXTB || op > A64_UXTW));
+    if (op <= A64_MSUB || (op >= A64_ADDS && op <= A64_SBCS) || op == A64_SMULL || op == A64_SMULH) {
         append(line, ", ");
-        append_reg(line, m, wide && op != A64_UMULL);
+        append_reg(line, m, wide && !long_mul);
         if (op == A64_MADD || op == A64_MSUB) {
             append(line, ", ");
             append_reg(line, extra, wide);
@@ -467,7 +469,6 @@ unsigned arm_encode_pair(int store, unsigned first, unsigned second, unsigned ba
            second << 10 | base << 5 | first;
 }
 
-static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand);
 static void vector_reg_name(char *line, const char *shape, unsigned reg);
 
 static int pair_transfer(BackendState *s, int store, int first, int second, int base,
@@ -505,7 +506,7 @@ int arm_bulk(BackendState *s, int bytes, int dst, int src) {
     int lo = copy ? 10 : ARM_ZR, hi = copy ? 11 : ARM_ZR;
     int offset = 0;
     if (bytes >= 256 && !(s->ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE)) {
-        if ((!copy && vector_op(s, V_MOVI, 16, 0, 0)) ||
+        if ((!copy && arm_vector(s, V_MOVI, 16, 0, 0)) ||
             arm_constant(s, 9, (unsigned)bytes / 64) || emit_line(s, "4:")) return -1;
         if (copy && (pair_transfer(s, 0, 18, 19, src, 32, A64_OFFSET, 1) ||
                      pair_transfer(s, 0, 16, 17, src, 64, A64_POST_INDEX, 1))) return -1;
@@ -1091,7 +1092,13 @@ static int immediate_rhs(const ArmValue *v) {
     if (v->rhs->op[0] != '#') return 0;
     int prec = precedence(v->op);
     if (prec == 6) return v->rhs->literal < (v->type >= IR_LONG ? 64U : 32U);
-    if (v->op[0] == '/' || v->op[0] == '%') return v->rhs->literal != 0 && v->rhs->literal < 65536;
+    if (v->op[0] == '/' || v->op[0] == '%') {
+        unsigned d = v->rhs->literal;
+        /* A large 64-bit remainder otherwise materializes both a four-part
+           reciprocal and the original divisor before MSUB. */
+        if (v->op[0] == '%' && v->type >= IR_LONG && d >= 65536 && (d & (d - 1))) return 0;
+        return d != 0;
+    }
     return v->rhs->literal < 4096 && (prec == 4 || prec == 5 || prec == 7);
 }
 
@@ -1179,12 +1186,12 @@ static int shifted_product(BackendState *s, const ArmValue *v, const ArmValue *x
    and fold the implicit high bit into an overflow-free average. */
 static unsigned long long reciprocal(unsigned d, unsigned k, int wide, int *extra) {
     unsigned long long magic;
-    unsigned residue;
+    unsigned long long residue;
     if (wide) {
         /* Non-powers of two never divide 2^64 exactly. Extend the
            quotient k bits without depending on host 128-bit arithmetic. */
         magic = ~0ULL / d;
-        residue = (unsigned)(~0ULL % d) + 1;
+        residue = ~0ULL % d + 1;
         for (unsigned bit = 0; bit < k; ++bit) {
             residue *= 2;
             magic = magic * 2 + (residue >= d);
@@ -1195,12 +1202,34 @@ static unsigned long long reciprocal(unsigned d, unsigned k, int wide, int *extr
         magic = scale / d;
         residue = (unsigned)(scale % d);
     }
+    if (!extra) return wide ? magic + 1 : (unsigned)(magic + 1);
     *extra = d - residue > (1U << k);
-    if (*extra) magic = magic * 2 + (2U * residue >= d);
+    if (*extra) magic = magic * 2 + (2ULL * residue >= d);
     return wide ? magic + 1 : (unsigned)(magic + 1);
 }
 
-static int quotient(BackendState *s, int src, unsigned d, unsigned k, int wide) {
+static int quotient(BackendState *s, int src, unsigned d, unsigned k, int wide, int uns) {
+    if (!uns) {
+        /* Signed inputs need one less bit of precision. Halve an even
+           multiplier, or add back x for the signed high bit. The rounded
+           reciprocal rounds negative exact multiples down as well. */
+        unsigned long long magic = reciprocal(d, k, wide, 0);
+        int high = (magic & 1) != 0;
+        if (!high) {
+            magic >>= 1;
+            --k;
+        }
+        if (arm_constant(s, 9, magic) ||
+            arm_regs(s, wide ? A64_SMULH : A64_SMULL, 1, 9, src, 9, 0) ||
+            (high && arm_regs(s, A64_ADD, 1, 9, 9, src, wide ? 0 : 32)) ||
+            ((!wide || k) && arm_immediate(s, A64_ASR, 1, 9, 9, wide ? k : 32 + k)) ||
+            arm_immediate(s, A64_LSR, wide, 10, src, wide ? 63 : 31)) return -1;
+        return arm_regs(s, A64_ADD, wide, 9, 9, 10, 0);
+    }
+    if (!wide && k == 31) {
+        if (arm_constant(s, 9, d) || arm_regs(s, A64_CMP, 0, src, 9, 0, 0)) return -1;
+        return arm_regs(s, A64_CSET, 0, 9, 0, 0, A64_HS);
+    }
     int extra;
     unsigned long long magic = reciprocal(d, k, wide, &extra);
     if (arm_constant(s, 9, magic)) return -1;
@@ -1245,12 +1274,7 @@ static int divide(BackendState *s, const ArmValue *v) {
                 arm_regs(s, A64_ADD, wide, 9, x, 9, 0) ||
                 arm_immediate(s, A64_ASR, wide, 9, 9, k)) return -1;
         } else {
-            if (!uns && (arm_immediate(s, A64_ASR, wide, 11, x, wide ? 63 : 31) ||
-                         arm_regs(s, A64_EOR, wide, 10, x, 11, 0) ||
-                         arm_regs(s, A64_SUB, wide, 10, 10, 11, 0))) return -1;
-            if (quotient(s, uns ? x : 10, d, k, wide)) return -1;
-            if (!uns && (arm_regs(s, A64_EOR, wide, 9, 9, 11, 0) ||
-                         arm_regs(s, A64_SUB, wide, 9, 9, 11, 0))) return -1;
+            if (quotient(s, x, d, k, wide, uns)) return -1;
         }
         if (remainder && arm_constant(s, 10, d)) return -1;
         divisor = 10;
@@ -1304,6 +1328,21 @@ static int lower(BackendState *s, const ArmValue *v, const char *branch, ArmUse 
     if (v->load) {
         if (v->rhs->reg != ARM_NO_REG && lower(s, v->rhs, 0, ARM_VALUE)) return -1;
         return indexed(s, v->load, 0, v->reg, v->base, v->rhs);
+    }
+    if (v->op[0] == '*' && (v->rhs->op[0] == '#' || v->lhs->op[0] == '#')) {
+        const ArmValue *x = v->rhs->op[0] == '#' ? v->lhs : v->rhs;
+        unsigned factor = x == v->lhs ? v->rhs->literal : v->lhs->literal;
+        int wide = v->type >= IR_LONG;
+        unsigned shift = 0;
+        while ((factor >> shift) > 1) ++shift;
+        if (factor <= 1 || factor == (1U << shift) || factor == (1U << shift) + 1U) {
+            if (lower(s, x, 0, ARM_VALUE)) return -1;
+            if (!factor) return arm_constant(s, v->reg, 0);
+            if (factor == (1U << shift)) {
+                if (arm_immediate(s, A64_LSL, wide, v->reg, x->reg, shift)) return -1;
+            } else if (arm_regs(s, A64_ADD, wide, v->reg, x->reg, x->reg, shift)) return -1;
+            return finish_integer(s, v);
+        }
     }
     if (v->op[0] == '+' && !v->lhs->rhs && comparison(v->rhs)) {
         const ArmValue *test = v->rhs;
@@ -1545,6 +1584,9 @@ typedef struct {
     int base;
     int bytes;
     int store;
+    int wide_sum;
+    int invert;
+    int reverse;
     char op;
     unsigned constant;
     unsigned magic;
@@ -1558,14 +1600,11 @@ static const BackendLocal *incremented(ExprParser *p) {
     return p->current.kind == EXPR_TOKEN_EOF ? local : 0;
 }
 
-/* Recognize a single unit-stride operation. The original scalar loop is
-   retained for short inputs, residual elements and unsafe overlap. */
-static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *loop) {
+static int unit_stride(BackendState *s, size_t first, size_t latch, VectorLoop *loop) {
     const CompilerIr *ir = s->ir;
     if (latch < first + 2 || !starts_with(ir->lines[latch-1], "eval ")) return 0;
-    ArmPlan plan;
-    plan.count = 0;
-    ExprParser *p = &plan.parser;
+    ExprParser parser;
+    ExprParser *p = &parser;
     IrRange range = {ir->instructions[first-1].operands, 0};
     expr_begin_range(p, s, range);
     loop->index = take_local(p);
@@ -1577,7 +1616,86 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *
          !names_equal(loop->index->type_text, "unsigned long"))) return 0;
     range.first = ir->instructions[latch-1].operands;
     expr_begin_range(p, s, range);
-    if (incremented(p) != loop->index) return 0;
+    return incremented(p) == loop->index;
+}
+
+static int scan_test(ExprParser *p, const BackendLocal *index, int *base, int *value) {
+    const BackendLocal *src = take_local(p);
+    if (!src || !names_equal(src->type_text, "unsigned char*") ||
+        !expr_match_punct(p, "[") || take_local(p) != index || !expr_match_punct(p, "]") ||
+        !expr_match_punct(p, "==")) return 0;
+    *base = cached_number(p->state, src->cached_register);
+    if ((p->current.kind == EXPR_TOKEN_NUMBER || p->current.kind == EXPR_TOKEN_CHAR) &&
+        !p->current.number_is_floating && (unsigned long long)p->current.number_value <= 255U) {
+        *value = -(int)p->current.number_value - 1;
+        expr_next(p);
+        return 1;
+    }
+    const BackendLocal *byte = take_local(p);
+    if (!byte || !names_equal(byte->type_text, "unsigned char")) return 0;
+    *value = cached_number(p->state, byte->cached_register);
+    return 1;
+}
+
+static int loop_label(BackendState *s, const char *label) {
+    char scoped[128];
+    write_label_name(s, scoped, sizeof(scoped), label);
+    append(scoped, ":");
+    return emit_line(s, scoped);
+}
+
+/* Skip only full, page-contained groups. Re-enter the scalar test on a
+   match so the original return expression is evaluated exactly once. */
+int arm_scan_loop(BackendState *s, size_t first, size_t latch, const char *test) {
+    VectorLoop loop = {0};
+    const IrInstruction *op = &s->ir->instructions[first];
+    if (!unit_stride(s, first, latch, &loop) || compiler_ir_mentions_volatile(s->ir, op->line)) return 0;
+    ExprParser p;
+    IrRange range = {op->operands, 0};
+    expr_begin_range(&p, s, range);
+    int base, other, a, b;
+    if (!scan_test(&p, loop.index, &base, &a)) return 0;
+    int pair = expr_match_punct(&p, "||");
+    if (pair && (!scan_test(&p, loop.index, &other, &b) || other != base)) return 0;
+    if (p.current.kind != EXPR_TOKEN_EOF) return 0;
+    int i = cached_number(s, loop.index->cached_register);
+    int n = cached_number(s, loop.bound->cached_register);
+    int wide = names_equal(loop.index->type_text, "unsigned long");
+    char label[64] = "scan_";
+    rt_unsigned_to_string(first, label + 5, sizeof(label) - 5);
+    if (arm_regs(s, A64_CMP, wide, i, n, 0, 0) || arm_branch(s, A64_HS, test) ||
+        arm_regs(s, A64_SUB, wide, 2, n, i, 0) ||
+        arm_immediate(s, A64_LSR, wide, 2, 2, 4) || branch_zero(s, 2, wide, 0, test) ||
+        arm_regs(s, A64_ADD, 1, 1, base, i, 0)) return -1;
+    for (int k = 0; k <= pair; ++k) {
+        int reg = k ? b : a;
+        if (reg < 0) {
+            if (arm_constant(s, 3, -reg - 1)) return -1;
+            reg = 3;
+        }
+        if (arm_vector(s, V_DUP_B, 2+k, reg, 0)) return -1;
+    }
+    if (loop_label(s, label) || arm_immediate(s, A64_AND, 1, 3, 1, 4095) ||
+        arm_immediate(s, A64_CMP, 1, 3, 0, 4080) || arm_branch(s, A64_HI, test) ||
+        arm_vector(s, V_LDR, 0, 1, 0) ||
+        (pair && arm_vector(s, V_CMEQ_B, 1, 0, 3)) ||
+        arm_vector(s, V_CMEQ_B, 0, 0, 2) || (pair && arm_vector(s, V_ORR, 0, 0, 1)) ||
+        arm_first_hit(s, 0) || arm_regs(s, A64_ADD, wide, i, i, 0, 0) ||
+        arm_immediate(s, A64_CMP, 1, 0, 0, 16) || arm_branch(s, A64_NE, test) ||
+        arm_immediate(s, A64_ADD, 1, 1, 1, 16) || arm_immediate(s, A64_SUB, wide, 2, 2, 1) ||
+        branch_zero(s, 2, wide, 1, label)) return -1;
+    return 1;
+}
+
+/* Recognize a single unit-stride operation. The original scalar loop is
+   retained for short inputs, residual elements and unsafe overlap. */
+static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *loop) {
+    if (!unit_stride(s, first, latch, loop)) return 0;
+    const CompilerIr *ir = s->ir;
+    ArmPlan plan;
+    plan.count = 0;
+    ExprParser *p = &plan.parser;
+    IrRange range = {0};
     size_t end = latch - 1;
     if (end > first + 1 && names_equal(ir->lines[first], "scope-enter") &&
         names_equal(ir->lines[end-1], "scope-exit")) {
@@ -1604,8 +1722,9 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *
             loop->store = 1;
         } else if (!expr_match_punct(p, "+=")) return 0;
     }
-    if (!loop->dst || loop->dst == loop->index || loop->dst == loop->bound ||
-        !names_equal(loop->dst->type_text, loop->store ? "unsigned int*" : "unsigned int")) return 0;
+    if (!loop->dst || loop->dst == loop->index || loop->dst == loop->bound) return 0;
+    loop->wide_sum = names_equal(loop->dst->type_text, "unsigned long");
+    if (!loop->store && !loop->wide_sum && !names_equal(loop->dst->type_text, "unsigned int")) return 0;
     ArmValue *value = parse(&plan, 1, 0);
     if (!value || p->current.kind != EXPR_TOKEN_EOF) return 0;
     if (!conditional && !loop->store && value->op[0] == '^') {
@@ -1627,12 +1746,18 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *
             int extra;
             loop->magic = (unsigned)reciprocal(d, loop->shift, 0, &extra);
             if (extra) return 0;
-        } else if (!names_equal(value->op, "==") && !names_equal(value->op, ">")) return 0;
+        } else {
+            if (!comparison(value)) return 0;
+            loop->reverse = names_equal(value->op, "<") || names_equal(value->op, ">=");
+            loop->invert = names_equal(value->op, "!=") || names_equal(value->op, "<=") || names_equal(value->op, ">=");
+        }
         loop->op = value->op[0];
+        if (comparison(value)) loop->op = precedence(value->op) == 4 ? '=' : '>';
         loop->constant = value->rhs->literal;
         value = value->lhs;
     } else if (conditional) return 0;
-    if (value->load != 4 && (value->load != 1 || loop->store || loop->constant > 255)) return 0;
+    if (value->load != 4 && (value->load != 1 || loop->constant > 255)) return 0;
+    if (loop->store && !names_equal(loop->dst->type_text, value->load == 1 ? "unsigned char*" : "unsigned int*")) return 0;
     if (value->rhs->reg != cached_number(s, loop->index->cached_register)) return 0;
     loop->base = value->base;
     loop->bytes = value->load;
@@ -1640,7 +1765,7 @@ static int vector_plan(BackendState *s, size_t first, size_t latch, VectorLoop *
 }
 
 /* The loop planner uses a small, fixed subset of NEON arrangements. */
-static const struct { char name[7], dst[5], src[5]; unsigned bits; } vector_ops[] = {
+const ArmVectorForm arm_vector_forms[] = {
     {"add", ".4s", ".4s", 0x4ea08400U}, {"sub", ".4s", ".4s", 0x6ea08400U},
     {"eor", ".16b", ".16b", 0x6e201c00U}, {"cmeq", ".4s", ".4s", 0x6ea08c00U},
     {"cmeq", ".16b", ".16b", 0x6e208c00U}, {"cmhi", ".4s", ".4s", 0x6ea03400U},
@@ -1651,14 +1776,35 @@ static const struct { char name[7], dst[5], src[5]; unsigned bits; } vector_ops[
     {"uadalp", ".4s", ".8h", 0x6e606800U}, {"addv", "s", ".4s", 0x4eb1b800U},
     {"fmov", "w", "s", 0x1e260000U}, {"movi", ".4s", "", 0x4f000400U},
     {"dup", ".4s", "w", 0x4e040c00U}, {"dup", ".16b", "w", 0x4e010c00U},
-    {"ldr", "q", "x", 0x3dc00000U}, {"str", "q", "x", 0x3d800000U}
+    {"ldr", "q", "x", 0x3dc00000U}, {"str", "q", "x", 0x3d800000U},
+    {"and", ".16b", ".16b", 0x4e201c00U}, {"orr", ".16b", ".16b", 0x4ea01c00U},
+    {"bic", ".16b", ".16b", 0x4e601c00U}, {"cmhs", ".16b", ".16b", 0x6e203c00U},
+    {"cmtst", ".16b", ".16b", 0x4e208c00U}, {"ushl", ".16b", ".16b", 0x6e204400U},
+    {"add", ".16b", ".16b", 0x4e208400U}, {"sub", ".16b", ".16b", 0x6e208400U},
+    {"add", ".2d", ".2d", 0x4ee08400U}, {"mvn", ".16b", ".16b", 0x6e205800U},
+    {"dup", ".8h", "w", 0x4e020c00U}, {"uadalp", ".8h", ".16b", 0x6e206800U},
+    {"uadalp", ".2d", ".4s", 0x6ea06800U}, {"uaddlv", "s", ".8h", 0x6e703800U},
+    {"umaxv", "b", ".16b", 0x6e30a800U}, {"addp", "d", ".2d", 0x5ef1b800U},
+    {"shrn", ".8b", ".8h", 0x0f0c8400U}, {"sli", ".16b", ".16b", 0x6f085400U},
+    {"ext", ".16b", ".16b", 0x6e000000U}, {"umov", "w", ".b", 0x0e013c00U},
+    {"ld3", ".16b", "x", 0x4c404000U}, {"ld4", ".16b", "x", 0x4c400000U},
+    {"st3", ".16b", "x", 0x4c004000U}, {"st4", ".16b", "x", 0x4c000000U},
+    {"tbl", ".16b", ".16b", 0x4e002000U}, {"tbl", ".16b", ".16b", 0x4e006000U},
+    {"tbx", ".16b", ".16b", 0x4e007000U},
+    {"rbit", "x", "x", 0xdac00000U}, {"clz", "x", "x", 0xdac01000U},
+    {"uaddlp", ".4s", ".8h", 0x6e602800U},
+    {"ldur", "q", "x", 0x3cc00000U}, {"stur", "q", "x", 0x3c800000U}
 };
 
 unsigned arm_encode_vector(ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
-    unsigned bits = vector_ops[op].bits | n << 5 | d;
-    if (op <= V_MLS) return bits | operand << 16;
+    unsigned bits = arm_vector_forms[op].bits | n << 5 | d;
+    if (op <= V_MLS || (op >= V_AND && op <= V_ADD_D) || op == V_SLI ||
+        (op >= V_TBL2 && op <= V_TBX4)) return bits | operand << 16;
+    if (op == V_LANE) return bits | operand << 17;
+    if (op == V_EXT) return bits | (operand & 31) << 16 | (operand >> 5) << 11;
     if (op == V_USHR || op == V_USHR_B) return bits | ((op == V_USHR ? 64U : 16U) - operand) << 16;
     if (op == V_LDR || op == V_STR) return bits | (operand / 16) << 10;
+    if (op == V_LDUR || op == V_STUR) return bits | (operand & 511U) << 12;
     return bits;
 }
 
@@ -1668,22 +1814,48 @@ static void vector_reg_name(char *line, const char *shape, unsigned reg) {
     if (*shape == '.') append(line, shape);
 }
 
-static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
+static void vector_list(char *line, unsigned first, unsigned count) {
+    append(line, "{");
+    vector_reg_name(line, ".16b", first);
+    append(line, "-");
+    vector_reg_name(line, ".16b", first + count - 1);
+    append(line, "}");
+}
+
+int arm_vector(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
     arm_forget_values(s);
     if (s->backend->arm_word) return machine(s, arm_encode_vector(op, d, n, operand));
     char line[96];
-    rt_copy_string(line, sizeof(line), vector_ops[op].name);
+    const ArmVectorForm *form = &arm_vector_forms[op];
+    rt_copy_string(line, sizeof(line), form->name);
     append(line, " ");
-    vector_reg_name(line, vector_ops[op].dst, d);
+    int multi = op >= V_LD3 && op <= V_ST4;
+    int table = op >= V_TBL2 && op <= V_TBX4;
+    if (multi) vector_list(line, d, op == V_LD3 || op == V_ST3 ? 3 : 4);
+    else vector_reg_name(line, form->dst, d);
     append(line, ", ");
-    int memory = op == V_LDR || op == V_STR;
+    int unscaled = op == V_LDUR || op == V_STUR;
+    int memory = op == V_LDR || op == V_STR || multi || unscaled;
     if (memory) append(line, "[");
     if (op == V_MOVI) append(line, "#0");
-    else vector_reg_name(line, vector_ops[op].src, n);
-    if (op <= V_MLS) {
+    else if (table) vector_list(line, n, op == V_TBL2 ? 2 : 4);
+    else vector_reg_name(line, form->src, n);
+    if (op <= V_MLS || (op >= V_AND && op <= V_ADD_D) || table || op == V_EXT) {
         append(line, ", ");
-        vector_reg_name(line, vector_ops[op].src, operand);
-    } else if (operand) {
+        vector_reg_name(line, form->src, operand & 31);
+        if (op == V_EXT) {
+            append(line, ", #");
+            append_number(line, operand >> 5);
+        }
+    } else if (op == V_LANE) {
+        append(line, "[");
+        append_number(line, operand);
+        append(line, "]");
+    } else if (unscaled) {
+        append(line, (int)operand < 0 ? ", #-" : ", #");
+        append_number(line, (int)operand < 0 ? 0U - operand : operand);
+    } else if (op == V_SHRN) append(line, ", #4");
+    else if (operand || op == V_SLI) {
         append(line, ", #");
         append_number(line, operand);
     }
@@ -1693,22 +1865,45 @@ static int vector_op(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, un
 
 static int vector_remainder(BackendState *s, unsigned shift) {
     for (int i = 0; i < 2; ++i) {
-        if (vector_op(s, V_UMULL, 6, i, 2) || vector_op(s, V_UMULL2, 7, i, 2) ||
-            vector_op(s, V_UZP2, 6, 6, 7) || vector_op(s, V_USHR, 6, 6, shift) ||
-            vector_op(s, V_MLS, i, 6, 3)) return -1;
+        if (arm_vector(s, V_UMULL, 6, i, 2) || arm_vector(s, V_UMULL2, 7, i, 2) ||
+            arm_vector(s, V_UZP2, 6, 6, 7) || arm_vector(s, V_USHR, 6, 6, shift) ||
+            arm_vector(s, V_MLS, i, 6, 3)) return -1;
     }
     return 0;
+}
+
+/* For pure sums the scalar loop can consume the remaining trip count
+   directly. Restore the induction variable even when it is live on exit. */
+static int sum_tail(BackendState *s, const VectorLoop *loop, const char *test, const char *exit) {
+    int wide = names_equal(loop->index->type_text, "unsigned long");
+    int index = cached_number(s, loop->index->cached_register);
+    int bound = cached_number(s, loop->bound->cached_register);
+    int dst = cached_number(s, loop->dst->cached_register);
+    int bytes = loop->bytes;
+    if (loop_label(s, test) || arm_regs(s, A64_CMP, wide, index, bound, 0, 0) ||
+        arm_branch(s, A64_HS, exit) || arm_regs(s, A64_SUB, wide, 2, bound, index, 0) ||
+        arm_regs(s, A64_ADD, 1, 0, loop->base, index, bytes == 1 ? 0 : 2) ||
+        copy_reg(s, index, bound, wide ? 0 : 4) || emit_line(s, "4:") ||
+        cursor_memory(s, 0, bytes, 1, 0, bytes, A64_POST_INDEX) ||
+        arm_regs(s, A64_ADD, loop->wide_sum, dst, dst, 1, 0) ||
+        arm_immediate(s, A64_SUB, 1, 2, 2, 1) ||
+        arm_local_branch(s, 0xb5000002U, ARM_FIX_BRANCH19, "4b", "cbnz x2, 4b")) return -1;
+    return 1;
 }
 
 int arm_vector_loop(BackendState *s, size_t first, size_t latch, const char *test) {
     VectorLoop loop = {0};
     if (!vector_plan(s, first, latch, &loop)) return 0;
+    int sum = !loop.store && !loop.op;
+    const char *exit = s->ir->instructions[first-1].name;
+    if (s->ir->disabled_optimizations & COMPILER_DISABLE_VECTORIZE)
+        return sum ? sum_tail(s, &loop, test, exit) : 0;
     int index = cached_number(s, loop.index->cached_register);
     int bound = cached_number(s, loop.bound->cached_register);
     int dst = cached_number(s, loop.dst->cached_register);
     int wide = names_equal(loop.index->type_text, "unsigned long");
     int bytes = loop.bytes == 1;
-    unsigned shift = bytes ? 5 : 3;
+    unsigned shift = (bytes ? 5 : 3) + sum;
     char label[64] = "vector_";
     rt_unsigned_to_string(first, label + 7, sizeof(label) - 7);
     if (arm_regs(s, A64_CMP, wide, index, bound, 0, 0) || arm_branch(s, A64_HS, test) ||
@@ -1721,50 +1916,61 @@ int arm_vector_loop(BackendState *s, size_t first, size_t latch, const char *tes
            input within that batch. Falling back also covers in-place use. */
         if (arm_regs(s, A64_SUB, 1, 3, dst, loop.base, 0) ||
             arm_immediate(s, A64_CMP, 1, 3, 0, 32) || arm_branch(s, A64_LO, test) ||
-            arm_regs(s, A64_ADD, 1, 1, dst, index, 2)) return -1;
-    } else if (vector_op(s, V_MOVI, 4, 0, 0) || vector_op(s, V_MOVI, 5, 0, 0)) return -1;
+            arm_regs(s, A64_ADD, 1, 1, dst, index, bytes ? 0 : 2)) return -1;
+    } else if (arm_vector(s, V_MOVI, 4, 0, 0) || arm_vector(s, V_MOVI, 5, 0, 0)) return -1;
+    if (sum && (arm_vector(s, V_MOVI, 6, 0, 0) || arm_vector(s, V_MOVI, 7, 0, 0))) return -1;
     int adjacent = !loop.store && loop.op == '^';
     if (adjacent) {
         if (branch_zero(s, index, wide, 0, test) || arm_immediate(s, A64_SUB, 1, 1, 0, 4)) return -1;
     } else if (loop.op == '%') {
-        if (arm_constant(s, 3, loop.magic) || vector_op(s, V_DUP, 2, 3, 0) ||
-            arm_constant(s, 3, loop.constant) || vector_op(s, V_DUP, 3, 3, 0)) return -1;
+        if (arm_constant(s, 3, loop.magic) || arm_vector(s, V_DUP, 2, 3, 0) ||
+            arm_constant(s, 3, loop.constant) || arm_vector(s, V_DUP, 3, 3, 0)) return -1;
     } else if (loop.op && (arm_constant(s, 3, loop.constant) ||
-                           vector_op(s, bytes ? V_DUP_B : V_DUP, 2, 3, 0))) return -1;
+                           arm_vector(s, bytes ? V_DUP_B : V_DUP, 2, 3, 0))) return -1;
     if (arm_regs(s, A64_ADD, wide, index, index, 2, shift)) return -1;
-    char scoped[128];
-    write_label_name(s, scoped, sizeof(scoped), label);
-    rt_copy_string(scoped + rt_strlen(scoped), sizeof(scoped) - rt_strlen(scoped), ":");
-    if (emit_line(s, scoped) || vector_op(s, V_LDR, 0, 0, 0) ||
-        vector_op(s, V_LDR, 1, 0, 16) || arm_immediate(s, A64_ADD, 1, 0, 0, 32)) return -1;
+    if (loop_label(s, label) || pair_transfer(s, 0, 0, 1, 0, 32, A64_POST_INDEX, 1) ||
+        (sum && pair_transfer(s, 0, 2, 3, 0, 32, A64_POST_INDEX, 1))) return -1;
     if (adjacent) {
-        if (vector_op(s, V_LDR, 2, 1, 0) || vector_op(s, V_LDR, 3, 1, 16) ||
-            arm_immediate(s, A64_ADD, 1, 1, 1, 32) ||
-            vector_op(s, V_EOR, 0, 0, 2) || vector_op(s, V_EOR, 1, 1, 3)) return -1;
+        if (pair_transfer(s, 0, 2, 3, 1, 32, A64_POST_INDEX, 1) ||
+            arm_vector(s, V_EOR, 0, 0, 2) || arm_vector(s, V_EOR, 1, 1, 3)) return -1;
     } else if (loop.op == '%') {
         if (vector_remainder(s, loop.shift)) return -1;
     } else if (loop.op) {
         ArmVectorOp op = loop.op == '=' ? (bytes ? V_CMEQ_B : V_CMEQ) :
                          loop.op == '>' ? (bytes ? V_CMHI_B : V_CMHI) :
-                         loop.op == '+' ? V_ADD : loop.op == '-' ? V_SUB : V_EOR;
-        for (int i = 0; i < 2; ++i) if (vector_op(s, op, i, i, 2)) return -1;
+                         loop.op == '+' ? (bytes ? V_ADD_B : V_ADD) :
+                         loop.op == '-' ? (bytes ? V_SUB_B : V_SUB) : V_EOR;
+        for (int i = 0; i < 2; ++i)
+            if (arm_vector(s, op, i, loop.reverse ? 2 : i, loop.reverse ? i : 2) ||
+                (loop.invert && arm_vector(s, V_NOT, i, i, 0))) return -1;
     }
     if (loop.store) {
-        if (vector_op(s, V_STR, 0, 1, 0) || vector_op(s, V_STR, 1, 1, 16) ||
-            arm_immediate(s, A64_ADD, 1, 1, 1, 32)) return -1;
-    } else if (bytes) {
-        if (loop.op && (vector_op(s, V_USHR_B, 0, 0, 7) || vector_op(s, V_USHR_B, 1, 1, 7))) return -1;
-        if (vector_op(s, V_UADDLP, 0, 0, 0) || vector_op(s, V_UADDLP, 1, 1, 0) ||
-            vector_op(s, V_UADALP, 4, 0, 0) || vector_op(s, V_UADALP, 5, 1, 0)) return -1;
+        if (pair_transfer(s, 1, 0, 1, 1, 32, A64_POST_INDEX, 1)) return -1;
+    } else if (bytes || loop.wide_sum) {
+        for (int i = 0; i < (sum ? 4 : 2); ++i) {
+            if ((loop.op == '=' || loop.op == '>') &&
+                arm_vector(s, bytes ? V_USHR_B : V_USHR, i, i, bytes ? 7 : 31)) return -1;
+            if (bytes && arm_vector(s, V_UADDLP, i, i, 0)) return -1;
+            if (bytes && loop.wide_sum && arm_vector(s, V_UADDLP_S, i, i, 0)) return -1;
+            if (arm_vector(s, loop.wide_sum ? V_PADAL_D : V_UADALP, 4+i, i, 0)) return -1;
+        }
     } else {
         ArmVectorOp op = loop.op == '=' || loop.op == '>' ? V_SUB : V_ADD;
-        if (vector_op(s, op, 4, 4, 0) || vector_op(s, op, 5, 5, 1)) return -1;
+        for (int i = 0; i < (sum ? 4 : 2); ++i)
+            if (arm_vector(s, op, 4+i, 4+i, i)) return -1;
     }
     if (arm_immediate(s, A64_SUB, 1, 2, 2, 1) || branch_zero(s, 2, 1, 1, label)) return -1;
-    if (!loop.store && (vector_op(s, V_ADD, 4, 4, 5) ||
-        vector_op(s, V_ADDV, 4, 4, 0) || vector_op(s, V_FMOV, 3, 4, 0) ||
+    if (sum) {
+        ArmVectorOp add = loop.wide_sum ? V_ADD_D : V_ADD;
+        if (arm_vector(s, add, 4, 4, 6) || arm_vector(s, add, 5, 5, 7)) return -1;
+    }
+    if (loop.wide_sum) {
+        if (arm_vector(s, V_ADD_D, 4, 4, 5) || arm_vector(s, V_ADDP_D, 4, 4, 0) ||
+            arm_float(s, A64_FROM_DOUBLE, 3, 4, 0) || arm_regs(s, A64_ADD, 1, dst, dst, 3, 0)) return -1;
+    } else if (!loop.store && (arm_vector(s, V_ADD, 4, 4, 5) ||
+        arm_vector(s, V_ADDV, 4, 4, 0) || arm_vector(s, V_FMOV, 3, 4, 0) ||
         arm_regs(s, A64_ADD, 0, dst, dst, 3, 0))) return -1;
-    return 1;
+    return sum ? sum_tail(s, &loop, test, exit) : 0;
 }
 
 static int pointer_offset(ArmPlan *plan, int out, int base, int step, ArmOp update) {
