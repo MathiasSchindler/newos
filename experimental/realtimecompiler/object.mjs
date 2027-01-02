@@ -98,8 +98,10 @@ export function machineText(bytes, info, target) {
 }
 
 export function objectText(bytes, info) {
+  const count = (n, label) => `${n} ${label}${n === 1 ? '' : 's'}`;
   const lines = [`${info.format} · relocatable · ${bytes.length} B`,
-    `${info.symbols.length} symbols · ${info.relocations} relocations`, '', 'Offset      Bytes  Section'];
+    `${count(info.symbols.length, 'symbol')} · ${count(info.relocations, 'relocation')}`,
+    '', 'Offset      Bytes  Section'];
   for (const s of info.sections) {
     const offset = s.offset === null ? 'zero-fill' : hex(s.offset, 8);
     lines.push(`${offset.padEnd(9)}${String(s.size).padStart(8)}  ${s.name}`);

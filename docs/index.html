@@ -19,6 +19,7 @@
     </h1>
     <span class="subtitle">C compiler explorer</span>
     <div class="actions">
+      <label class="auto"><input id="compare" type="checkbox" role="switch" checked>Compare</label>
       <label class="auto"><input id="auto" type="checkbox" role="switch" checked>Auto-compile</label>
       <button id="compile" title="Compile (Ctrl or Command + Enter)">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5v13L16 10Z" fill="currentColor"/></svg>
@@ -26,7 +27,7 @@
       </button>
     </div>
   </header>
-  <main>
+  <main class="compare">
     <section aria-labelledby="source-name">
       <div class="toolbar">
         <h2 id="source-name"><span class="c-icon">C</span>main.c</h2>
@@ -51,31 +52,48 @@
         </div>
       </div>
     </section>
-    <section aria-labelledby="output-name">
+  </main>
+  <template id="output-template">
+    <section class="output">
       <div class="toolbar">
-        <h2 id="output-name">
-          <svg class="terminal" viewBox="0 0 20 20" aria-hidden="true"><path d="m3 5 5 5-5 5m7 0h7"/></svg>
-          Assembly
-        </h2>
         <label class="picker">
-          <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="4" width="12" height="12" rx="2"/><path d="M8 2v2m4-2v2M8 16v2m4-2v2M2 8h2m-2 4h2m12-4h2m-2 4h2M8 8h4v4H8z"/></svg>
-          <select id="target" aria-label="Assembly target">
+          <select class="target" aria-label="Compilation target">
             <option value="macos-aarch64">AArch64 · macOS</option>
             <option value="linux-aarch64">AArch64 · Linux</option>
             <option value="linux-x86_64">x86-64 · Linux</option>
           </select>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
         </label>
-        <button id="copy" aria-label="Copy assembly" title="Copy assembly" disabled>
+        <label class="picker">
+          <select class="view" aria-label="Compiler view">
+            <option value="assembly">Assembly</option>
+            <option value="machine">Machine code</option>
+            <option value="object">Object file</option>
+            <option value="ir">Optimized IR</option>
+            <option value="ast">AST</option>
+            <option value="tokens">Tokens</option>
+            <option value="preprocessed">Preprocessed</option>
+          </select>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+        </label>
+        <button class="copy" aria-label="Copy output" title="Copy output" disabled>
           <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M5 13H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h8a1 1 0 0 1 1 1v1"/></svg>
         </button>
       </div>
+      <div class="diagnostic" hidden></div>
       <div class="pane">
-        <pre class="numbers" id="assembly-lines" aria-hidden="true"></pre>
-        <pre id="assembly" aria-label="Generated assembly" tabindex="0"></pre>
+        <pre class="numbers" aria-hidden="true"></pre>
+        <pre class="result" aria-label="Compiler output" tabindex="0"></pre>
+      </div>
+      <div class="metrics">
+        <span class="time" title="Worker compile time, including object emission for assembly"></span>
+        <span class="size"></span>
+        <button class="download" title="Download relocatable object" aria-label="Download object" hidden>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>.o
+        </button>
       </div>
     </section>
-  </main>
+  </template>
   <footer>
     <div id="status" role="status">Loading compiler…</div>
     <span id="cursor"></span>

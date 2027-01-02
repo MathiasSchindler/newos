@@ -1,9 +1,9 @@
 # ncc Live
 
 A browser host for the actual newos C compiler. Edit one C translation unit
-and inspect assembly for **macOS AArch64**, **Linux AArch64** or **Linux
-x86-64**, one target at a time. The compiler runs in a Web Worker. Source
-is not uploaded, linked, executed or saved to disk.
+and compare output for **macOS AArch64**, **Linux AArch64** and **Linux
+x86-64**. The compiler runs in a Web Worker. Source is not uploaded,
+linked, executed or saved to disk.
 
 ## Build and open
 
@@ -27,20 +27,53 @@ required. The build copies the Git experiment's [syntax highlighter](../git/wasm
 ## Editor
 
 - Pick an example or a blank file. Each example keeps its draft until reload.
+- The two panes initially show macOS AArch64 and Linux x86-64 assembly.
+  Select the target and view independently, including two views of the
+  same target. Turn off **Compare** to use just the first pane.
 - Auto-compile waits 140 ms after an edit. Use Compile or Ctrl/Command+Enter
-  to compile immediately. Switching the target also recompiles the source.
-- A failed edit leaves the last successful assembly dimmed. The status line
-  shows the diagnostic. Copy is enabled only for current output.
+  to compile immediately. Switching examples, views or targets also
+  recompiles. The worker processes the visible panes serially.
+- An error in one pane leaves its previous output dimmed without hiding
+  successful output in the other. Click a `main.c` diagnostic to select
+  the source line. Included lines map to the originating `#include`;
+  columns refer to expanded text. Copy and download require current output.
 - This is ncc's [C subset](../../man/1/ncc.md), not a system SDK. The
   read-only include set is `stddef.h`, `stdint.h`, `stdbool.h`, `limits.h`
   and, on AArch64, ncc's `arm_neon.h`. As in native ncc, unresolved quoted
   includes fail and unavailable angle-bracket includes are skipped.
 
+## Views and measurements
+
+| View | What it shows |
+| --- | --- |
+| Assembly | Native `-S` output, plus sizes from the integrated object writer |
+| Machine code | Executable section bytes before linking, with section-relative offsets |
+| Object file | ELF64 or Mach-O sections, symbols, relocation count and file bytes |
+| Optimized IR | `--dump-ir` after the default optimization pipeline |
+| AST | ncc's `--dump-ast` parser trace |
+| Tokens | `--dump-tokens` with positions in the preprocessed stream |
+| Preprocessed | `-E` output after includes and macro expansion |
+
+Preprocessing and tokenization can succeed on incomplete C. The first
+three views offer a **.o** download of the full relocatable object. Hex
+previews show up to 16 KiB per dump in file byte order. AArch64 machine
+code uses one four-byte instruction per row; x86-64 rows are eight-byte
+groups, **not** instruction boundaries. Code size counts executable section
+bytes, not headers, data, symbols or zero-fill storage. The second size is
+the entire object. If integrated assembly fails, textual assembly remains
+available with a diagnostic instead of a size estimate.
+
+Times are wall-clock milliseconds per pane in the worker, including input
+encoding, compilation through the selected stage and output copies. Assembly
+also emits the object from the same optimized IR. Times exclude debounce,
+messaging, object inspection and rendering, and are limited by browser timer
+resolution. Compare like views after warm-up.
+
 ## Compiler interface and limits
 
-The Makefile selects frontend, optimizer and assembly backend sources from
-[the compiler manifest](../../src/compiler/source_manifest.h). It excludes the
-CLI, object writers and linker. The module has no imports. The wasm32 host
+The Makefile selects frontend, optimizer, backend and object writer sources
+from [the compiler manifest](../../src/compiler/source_manifest.h). It excludes
+the CLI and linker. The module has no imports. The wasm32 host
 has 32-bit pointers and `long`; the three **output targets** remain LP64.
 Bundled headers are embedded as source text. The freestanding port supplies
 the wide product helper Clang uses for checked array sizes.
@@ -48,16 +81,25 @@ the wide product helper Clang uses for checked array sizes.
 ```js
 import { createCompiler } from './compiler.mjs';
 const compiler = await createCompiler(await (await fetch('./ncc.wasm')).arrayBuffer());
-const { ok, text } = compiler.compile('int f(void) { return 42; }', 'linux-aarch64');
+const source = 'int f(void) { return 42; }';
+const { ok, text } = compiler.compile(source, 'linux-aarch64');
+const object = compiler.compile(source, 'linux-aarch64', 'object');
+const machine = compiler.explore(source, 'linux-aarch64', 'machine');
 ```
 
-`compile` is synchronous and serial per instance. `text` is assembly on
-success or a diagnostic on failure. The wrapper encodes UTF-8 into
-`ncc_input()` up to `ncc_capacity()` bytes, calls `ncc_compile(length, target)`
-and copies `ncc_output_size()` bytes from `ncc_output()`. Target IDs 0, 1 and
-2 correspond to Linux x86-64, Linux AArch64 and macOS AArch64 respectively.
-Views must be refreshed after memory growth. Results belong to the module
-until the next request.
+`compile` is synchronous and serial per instance. The optional third argument
+is `assembly` (default), `preprocessed`, `tokens`, `ast`, `ir` or `object`
+(WASM view IDs 0 through 5). Success returns `{ok: true, text}` or
+`{ok: true, bytes}` for objects; errors return `{ok: false, text}`.
+`explore` also accepts `machine` and returns display text and `elapsed`,
+plus `bytes`, `codeSize` and `format` when an object is available.
+
+The wrapper encodes UTF-8 into `ncc_input()` up to `ncc_capacity()` bytes,
+calls `ncc_compile(length, target, view)` and copies `ncc_output_size()`
+bytes from `ncc_output()`. Target IDs 0, 1 and 2 correspond to Linux x86-64,
+Linux AArch64 and macOS AArch64 respectively. `ncc_emit_object()` replaces
+the last successful assembly output with object bytes without reparsing.
+Refresh raw WASM memory views after memory growth; the JS API returns copies.
 
 The input limit is 1 MiB minus one byte, output is capped at 2 MiB, and
 linear memory is capped at 64 MiB including an 8 MiB stack. The worker
@@ -73,9 +115,10 @@ make -C experimental/realtimecompiler test
 ```
 
 The tests need Node.js and Python 3. Set `NCC=/absolute/path/to/ncc` to
-override the native compiler. They compare exact UTF-8 assembly bytes with
-native `ncc --strict-integrated -ffreestanding --target TARGET -S -o - -`
+override the native compiler. They compare assembly and object bytes with
+native `ncc --strict-integrated -ffreestanding --target TARGET` (`-S` and `-c`)
 for the [differential corpus](../../tests/compiler/differential.py), loop
-kernels and additional data-model probes. They also verify zero WASM
-imports, input bounds, error recovery, macro isolation and stable linear
-memory across 2,000 edits after warm-up.
+kernels and additional data-model probes. They also verify stage dumps,
+machine bytes, symbols, zero-fill sections, relocations, diagnostic locations,
+zero WASM imports, bounds, macro isolation and stable linear memory across
+2,000 edits after warm-up.

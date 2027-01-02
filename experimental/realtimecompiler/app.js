@@ -56,12 +56,12 @@ long read_value(const struct Record *p) {
 const byId = id => document.getElementById(id);
 const source = byId('source');
 const highlight = byId('highlight');
-const assembly = byId('assembly');
-const target = byId('target');
+const main = document.querySelector('main');
+const compare = byId('compare');
 const example = byId('example');
 const auto = byId('auto');
-const copy = byId('copy');
 const status = byId('status');
+const panes = [createPane(1, 'macos-aarch64'), createPane(2, 'linux-x86_64')];
 let worker;
 let ready = false;
 let busy = false;
@@ -76,9 +76,9 @@ function report(text, state = '') {
   status.dataset.state = state;
 }
 
-function numberLines(id, text) {
+function numberLines(gutter, text) {
   const length = text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
-  byId(id).textContent = Array.from({ length }, (_, i) => i + 1).join('\n');
+  gutter.textContent = Array.from({ length }, (_, i) => i + 1).join('\n');
 }
 
 function cursor() {
@@ -100,12 +100,12 @@ function paintSource() {
   // Avoid tokenizing a very large paste on the UI thread.
   if (text.length > 65536) highlight.textContent = text + '\n';
   else highlight.innerHTML = highlightSyntax('main.c', text) + '\n';
-  numberLines('source-lines', text + '\n');
+  numberLines(byId('source-lines'), text + '\n');
   cursor();
   syncSource();
 }
 
-function paintAssembly(text) {
+function paintAssembly(assembly, text) {
   assembly.replaceChildren();
   if (text.length > 65536) {
     assembly.textContent = text;
@@ -124,17 +124,118 @@ function paintAssembly(text) {
     }
     assembly.append(text.slice(pos));
   }
-  numberLines('assembly-lines', text);
-  byId('assembly-lines').scrollTop = assembly.scrollTop;
-  assembly.classList.remove('stale');
-  copy.disabled = !text;
+}
+
+function jumpToLine(line) {
+  let start = 0;
+  for (let i = 1; i < line; ++i) {
+    const newline = source.value.indexOf('\n', start);
+    if (newline === -1) break;
+    start = newline + 1;
+  }
+  const end = source.value.indexOf('\n', start);
+  source.focus();
+  source.setSelectionRange(start, end < 0 ? source.value.length : end);
+  source.scrollTop = (line - 1) * parseFloat(getComputedStyle(source).lineHeight) - source.clientHeight / 2;
+  source.scrollLeft = 0;
+  syncSource();
+}
+
+function showDiagnostic(element, text) {
+  element.hidden = false;
+  const location = /^main\.c:(\d+)(?::\d+)?/.exec(text);
+  if (!location) {
+    element.textContent = text;
+    return;
+  }
+  const link = document.createElement('button');
+  link.textContent = location[0];
+  link.title = 'Select source line';
+  link.onclick = () => jumpToLine(Number(location[1]));
+  element.replaceChildren(link, text.slice(location[0].length));
+}
+
+function createPane(index, initialTarget) {
+  const section = byId('output-template').content.firstElementChild.cloneNode(true);
+  section.setAttribute('aria-label', `Output ${index}`);
+  main.append(section);
+  const get = name => section.querySelector('.' + name);
+  const target = get('target'), view = get('view'), result = get('result');
+  const copy = get('copy'), download = get('download'), gutter = get('numbers');
+  const diagnostic = get('diagnostic'), time = get('time'), size = get('size');
+  let bytes;
+  target.value = initialTarget;
+  const settings = () => ({ target: target.value, view: view.value });
+
+  function invalidate(clear) {
+    result.classList.add('stale');
+    diagnostic.hidden = download.hidden = copy.disabled = true;
+    bytes = null;
+    time.textContent = size.textContent = '';
+    if (clear) {
+      result.textContent = gutter.textContent = '';
+      result.scrollTop = result.scrollLeft = 0;
+    }
+  }
+
+  function render(data) {
+    invalidate(false);
+    const elapsed = data.elapsed.toFixed(1);
+    time.textContent = elapsed === '0.0' ? '<0.1 ms' : `${elapsed} ms`;
+    if (!data.ok) {
+      showDiagnostic(diagnostic, data.text + (result.textContent ? ' · Previous output' : ''));
+      return;
+    }
+    if (data.warning) showDiagnostic(diagnostic, data.warning);
+    if (view.value === 'assembly') paintAssembly(result, data.text);
+    else if (view.value === 'preprocessed' && data.text.length <= 65536)
+      result.innerHTML = highlightSyntax('main.c', data.text);
+    else result.textContent = data.text;
+    result.classList.remove('stale');
+    numberLines(gutter, data.text);
+    gutter.scrollTop = result.scrollTop;
+    copy.disabled = !data.text;
+    if (data.bytes) {
+      bytes = data.bytes;
+      size.textContent = `${data.codeSize} B code · ${bytes.length} B ${data.format}`;
+      download.hidden = false;
+    }
+  }
+
+  for (const select of [target, view]) {
+    select.addEventListener('change', () => {
+      invalidate(true);
+      changed(true);
+    });
+  }
+  result.addEventListener('scroll', () => { gutter.scrollTop = result.scrollTop; });
+  copy.addEventListener('click', async () => {
+    const id = revision;
+    try {
+      await navigator.clipboard.writeText(result.textContent);
+      if (id === revision) report(`Output ${index} copied`, 'ok');
+    } catch {
+      if (id === revision) report('Clipboard unavailable. Select and copy the output manually.', 'error');
+    }
+  });
+  download.addEventListener('click', () => {
+    if (!bytes) return;
+    const link = document.createElement('a');
+    link.download = `main-${target.value}.o`;
+    link.href = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
+  return { section, settings, invalidate, render };
 }
 
 function fail(message) {
+  clearTimeout(debounce);
   clearTimeout(watchdog);
   worker?.terminate();
   worker = null;
   ready = busy = pending = false;
+  for (const pane of panes) pane.invalidate(false);
   report(`${message} Press Compile to retry.`, 'error');
 }
 
@@ -157,12 +258,10 @@ function dispatch() {
       } else {
         busy = false;
         if (data.id === revision) {
-          if (data.ok) {
-            paintAssembly(data.text);
-            report('Compiled', 'ok');
-          } else {
-            report(data.text + (assembly.textContent ? ' · Showing previous output' : ''), 'error');
-          }
+          data.results.forEach((result, i) => panes[i].render(result));
+          const errors = data.results.filter(r => !r.ok || r.warning).length;
+          if (errors) report(errors === 2 ? 'Diagnostics in both panes' : 'See output diagnostic', 'error');
+          else report(data.results.every(r => r.bytes) ? 'Compiled' : 'Views updated', 'ok');
         }
       }
       dispatch();
@@ -173,7 +272,8 @@ function dispatch() {
   busy = true;
   pending = false;
   report('Compiling…');
-  worker.postMessage({ id: revision, source: source.value, target: target.value });
+  const visible = panes.filter(p => !p.section.hidden);
+  worker.postMessage({ id: revision, source: source.value, panes: visible.map(p => p.settings()) });
   watchdog = setTimeout(() => fail('Compilation timed out.'), 3000);
 }
 
@@ -187,8 +287,7 @@ function changed(immediate = false) {
   ++revision;
   pending = false;
   clearTimeout(debounce);
-  assembly.classList.add('stale');
-  copy.disabled = true;
+  for (const pane of panes) pane.invalidate(false);
   if (immediate) return compile();
   report(auto.checked ? 'Editing…' : 'Not compiled');
   if (auto.checked) debounce = setTimeout(compile, 140);
@@ -201,7 +300,6 @@ source.addEventListener('input', () => {
 source.addEventListener('scroll', syncSource);
 new ResizeObserver(syncSource).observe(source);
 source.addEventListener('selectionchange', cursor);
-assembly.addEventListener('scroll', () => { byId('assembly-lines').scrollTop = assembly.scrollTop; });
 source.addEventListener('keydown', event => {
   if (event.key !== 'Tab' || event.shiftKey) return;
   event.preventDefault();
@@ -220,11 +318,12 @@ auto.addEventListener('change', () => {
   if (auto.checked) compile();
   else {
     clearTimeout(debounce);
-    if (assembly.classList.contains('stale') && !busy) report('Not compiled');
+    if (main.querySelector('.output:not([hidden]) .stale') && !busy) report('Not compiled');
   }
 });
-target.addEventListener('change', () => {
-  paintAssembly('');
+compare.addEventListener('change', () => {
+  main.classList.toggle('compare', compare.checked);
+  panes[1].section.hidden = !compare.checked;
   changed(true);
 });
 example.addEventListener('change', () => {
@@ -234,17 +333,9 @@ example.addEventListener('change', () => {
   source.setSelectionRange(0, 0);
   source.scrollTop = source.scrollLeft = 0;
   paintSource();
-  paintAssembly('');
+  for (const pane of panes) pane.invalidate(true);
   changed(true);
   source.focus();
-});
-copy.addEventListener('click', async () => {
-  try {
-    await navigator.clipboard.writeText(assembly.textContent);
-    report('Assembly copied', 'ok');
-  } catch {
-    report('Clipboard unavailable. Select and copy the assembly manually.', 'error');
-  }
 });
 
 source.value = examples[current];
