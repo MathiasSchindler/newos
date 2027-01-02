@@ -19,7 +19,7 @@ WASM_FLAGS := --target=wasm32-unknown-unknown -std=c23 -Oz -flto -ffreestanding 
 	-Wl,-z,stack-size=8388608,--max-memory=67108864
 
 .PHONY: all test serve
-all: $(BUILD)/ncc.wasm $(addprefix $(BUILD)/,index.html style.css app.js worker.js compiler.mjs object.mjs syntax.js)
+all: $(BUILD)/ncc.wasm $(addprefix $(BUILD)/,index.html style.css app.js worker.js compiler.mjs object.mjs diff.mjs syntax.js)
 
 $(BUILD):
 	mkdir -p $@

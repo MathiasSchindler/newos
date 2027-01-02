@@ -19,6 +19,15 @@
     </h1>
     <span class="subtitle">C compiler explorer</span>
     <div class="actions">
+      <label class="picker fade-picker" title="Fade assembly changes after 3 seconds or 8 source edits">
+        Diff
+        <select id="fade" aria-label="Assembly diff fading">
+          <option value="time">3 seconds</option>
+          <option value="edits">8 edits</option>
+          <option value="off">Off</option>
+        </select>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
+      </label>
       <label class="auto"><input id="compare" type="checkbox" role="switch" checked>Compare</label>
       <label class="auto"><input id="auto" type="checkbox" role="switch" checked>Auto-compile</label>
       <button id="compile" title="Compile (Ctrl or Command + Enter)">
@@ -88,6 +97,7 @@
       <div class="metrics">
         <span class="time" title="Worker compile time, including object emission for assembly"></span>
         <span class="size"></span>
+        <span class="changes" hidden></span>
         <button class="download" title="Download relocatable object" aria-label="Download object" hidden>
           <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-4-4 4 4 4-4M3 13v4h14v-4"/></svg>.o
         </button>

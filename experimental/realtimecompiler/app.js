@@ -1,4 +1,5 @@
 import { highlightSyntax } from './syntax.js';
+import { diffAssembly } from './diff.mjs';
 
 const examples = {
   dot: `#include <stdint.h>
@@ -58,6 +59,8 @@ const source = byId('source');
 const highlight = byId('highlight');
 const main = document.querySelector('main');
 const compare = byId('compare');
+const fade = byId('fade');
+let edits = 0;
 const example = byId('example');
 const auto = byId('auto');
 const status = byId('status');
@@ -105,25 +108,58 @@ function paintSource() {
   syncSource();
 }
 
-function paintAssembly(assembly, text) {
-  assembly.replaceChildren();
-  if (text.length > 65536) {
-    assembly.textContent = text;
-  } else {
-    const tokens = /^[.\w$]+:|^\.[\w.]+|(?<=^    )[a-z][\w.]*|%\w+|\b(?:[xwvdqs]\d+|sp|[xw]zr)\b|(?:[#$]-?|-|\b)(?:0x[\da-f]+|\d+)\b/gmi;
-    let pos = 0;
-    for (const match of text.matchAll(tokens)) {
-      assembly.append(text.slice(pos, match.index));
-      const span = document.createElement('span');
-      const token = match[0];
-      span.className = token.endsWith(':') ? 'label' : token.startsWith('.') ? 'directive' :
-        /^[#$\d-]/.test(token) ? 'immediate' : /^(%|[xwvdqs]\d|sp|[xw]zr)/.test(token) ? 'register' : 'opcode';
-      span.textContent = token;
-      assembly.append(span);
-      pos = match.index + token.length;
-    }
-    assembly.append(text.slice(pos));
+function paintTokens(parent, text) {
+  const tokens = /^[.\w$]+:|^\.[\w.]+|(?<=^    )[a-z][\w.]*|%\w+|\b(?:[xwvdqs]\d+|sp|[xw]zr)\b|(?:[#$]-?|-|\b)(?:0x[\da-f]+|\d+)\b/gmi;
+  let pos = 0;
+  for (const match of text.matchAll(tokens)) {
+    parent.append(text.slice(pos, match.index));
+    const span = document.createElement('span');
+    const token = match[0];
+    span.className = token.endsWith(':') ? 'label' : token.startsWith('.') ? 'directive' :
+      /^[#$\d-]/.test(token) ? 'immediate' : /^(%|[xwvdqs]\d|sp|[xw]zr)/.test(token) ? 'register' : 'opcode';
+    span.textContent = token;
+    parent.append(span);
+    pos = match.index + token.length;
   }
+  parent.append(text.slice(pos));
+}
+
+function marker(mark, stamp) {
+  if (!mark) return null;
+  const age = stamp - mark.stamp;
+  const timed = fade.value === 'time';
+  if (age >= (timed ? 3000 : 8)) return null;
+  const span = document.createElement('span');
+  span.className = `change ${mark.kind} ${fade.value}`;
+  if (timed) span.style.animationDelay = `${-age}ms`;
+  else span.style.setProperty('--born', mark.stamp);
+  return span;
+}
+
+function paintAssembly(result, gutter, text, diff, stamp) {
+  const code = document.createDocumentFragment();
+  const numbers = document.createDocumentFragment();
+  if (!diff) {
+    if (text.length > 65536) code.append(text);
+    else paintTokens(code, text);
+    numberLines(gutter, text);
+  } else {
+    diff.lines.forEach((line, i) => {
+      const gap = marker(diff.gaps[i], stamp);
+      if (gap) numbers.append(gap);
+      numbers.append(`${i + 1}\n`);
+      const mark = marker(diff.marks[i], stamp);
+      if (mark) {
+        paintTokens(mark, line.endsWith('\n') ? line.slice(0, -1) : line);
+        code.append(mark);
+        if (line.endsWith('\n')) code.append('\n');
+      } else paintTokens(code, line);
+    });
+    const end = marker(diff.gaps[diff.lines.length], stamp);
+    if (end) numbers.append(end);
+    gutter.replaceChildren(numbers);
+  }
+  result.replaceChildren(code);
 }
 
 function jumpToLine(line) {
@@ -163,9 +199,16 @@ function createPane(index, initialTarget) {
   const target = get('target'), view = get('view'), result = get('result');
   const copy = get('copy'), download = get('download'), gutter = get('numbers');
   const diagnostic = get('diagnostic'), time = get('time'), size = get('size');
-  let bytes;
+  const changes = get('changes');
+  let bytes, history, lastText, lastSize;
   target.value = initialTarget;
   const settings = () => ({ target: target.value, view: view.value });
+
+  function changeFade() {
+    history = fade.value !== 'off' && lastText !== undefined ? diffAssembly(null, lastText) : null;
+    changes.hidden = true;
+    for (const span of section.querySelectorAll('.change')) span.className = '';
+  }
 
   function invalidate(clear) {
     result.classList.add('stale');
@@ -173,6 +216,8 @@ function createPane(index, initialTarget) {
     bytes = null;
     time.textContent = size.textContent = '';
     if (clear) {
+      history = lastText = lastSize = undefined;
+      changes.hidden = true;
       result.textContent = gutter.textContent = '';
       result.scrollTop = result.scrollLeft = 0;
     }
@@ -187,12 +232,31 @@ function createPane(index, initialTarget) {
       return;
     }
     if (data.warning) showDiagnostic(diagnostic, data.warning);
-    if (view.value === 'assembly') paintAssembly(result, data.text);
-    else if (view.value === 'preprocessed' && data.text.length <= 65536)
-      result.innerHTML = highlightSyntax('main.c', data.text);
-    else result.textContent = data.text;
+    if (view.value === 'assembly' && lastText === data.text) {
+      // Leave active fades, scroll position and text selection alone.
+      changes.hidden = true;
+    } else if (view.value === 'assembly') {
+      const stamp = fade.value === 'time' ? performance.now() : edits;
+      const diff = fade.value === 'off' ? null : diffAssembly(history, data.text, stamp);
+      const counts = diff?.counts;
+      changes.hidden = !counts || !(counts.added || counts.modified || counts.deleted);
+      if (!changes.hidden) {
+        const delta = data.codeSize - lastSize;
+        const bytesChanged = delta ? ` · ${delta > 0 ? '+' : ''}${delta} B` : '';
+        changes.textContent = `+${counts.added} ~${counts.modified} −${counts.deleted}${bytesChanged}`;
+        changes.title = 'Assembly lines added, modified and deleted; change in code size';
+      }
+      paintAssembly(result, gutter, data.text, diff, stamp);
+      history = diff;
+      lastText = data.text;
+    } else {
+      if (view.value === 'preprocessed' && data.text.length <= 65536)
+        result.innerHTML = highlightSyntax('main.c', data.text);
+      else result.textContent = data.text;
+      numberLines(gutter, data.text);
+    }
+    lastSize = data.codeSize;
     result.classList.remove('stale');
-    numberLines(gutter, data.text);
     gutter.scrollTop = result.scrollTop;
     copy.disabled = !data.text;
     if (data.bytes) {
@@ -226,7 +290,7 @@ function createPane(index, initialTarget) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   });
-  return { section, settings, invalidate, render };
+  return { section, settings, invalidate, render, changeFade };
 }
 
 function fail(message) {
@@ -294,6 +358,7 @@ function changed(immediate = false) {
 }
 
 source.addEventListener('input', () => {
+  if (fade.value === 'edits') main.style.setProperty('--edits', ++edits);
   paintSource();
   changed();
 });
@@ -314,6 +379,9 @@ document.addEventListener('keydown', event => {
 });
 if (/Mac|iPhone|iPad/.test(navigator.platform)) byId('shortcut').textContent = '⌘ ↵';
 byId('compile').addEventListener('click', compile);
+fade.addEventListener('change', () => {
+  for (const pane of panes) pane.changeFade();
+});
 auto.addEventListener('change', () => {
   if (auto.checked) compile();
   else {

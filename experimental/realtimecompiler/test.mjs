@@ -3,7 +3,23 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createCompiler } from './build/compiler.mjs';
+import { diffAssembly } from './build/diff.mjs';
 import { inspectObject } from './build/object.mjs';
+
+const original = diffAssembly(null, 'f:\n    mov w0, #1\n    ret\ng:\n    ret\n', 0);
+const modified = diffAssembly(original, 'f:\n    mov w0, #2\n    ret\ng:\n    ret\n', 1);
+const inserted = diffAssembly(modified, '.text\nf:\n    mov w0, #2\n    ret\ng:\n    ret\n', 4);
+assert.deepEqual(inserted.counts, { added: 1, modified: 0, deleted: 0 });
+assert.deepEqual(inserted.marks[0], { kind: 'added', stamp: 4 });
+assert.deepEqual(inserted.marks[2], { kind: 'modified', stamp: 1 });
+assert.equal(inserted.marks[3], undefined);
+const deleted = diffAssembly(inserted, '.text\nf:\n    ret\n', 5);
+assert.deepEqual(deleted.counts, { added: 0, modified: 0, deleted: 3 });
+assert.equal(deleted.gaps[2].stamp, 5);
+assert.equal(deleted.gaps[3].stamp, 5);
+assert.equal(diffAssembly(deleted, '.text\nf:\n    ret\ng:\n', 6).gaps[3], undefined);
+assert.equal(diffAssembly(original, '    nop\n'.repeat(200), 1).counts, undefined);
+assert.equal(diffAssembly(original, '    nop\n'.repeat(9000), 1), null);
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const ncc = process.argv[2];

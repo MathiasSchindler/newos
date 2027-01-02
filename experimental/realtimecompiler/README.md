@@ -42,6 +42,28 @@ required. The build copies the Git experiment's [syntax highlighter](../git/wasm
   and, on AArch64, ncc's `arm_neon.h`. As in native ncc, unresolved quoted
   includes fail and unavailable angle-bracket includes are skipped.
 
+## Assembly diff experiment
+
+The **Diff** selector controls both assembly panes. Each compares against
+its own last successful assembly, even across syntax errors. Green marks
+added lines, amber marks replacements and a red gutter dash marks a deletion.
+The `+ / ~ / −` counts describe the latest comparison, followed by the code
+size change when available. Markers are never part of copied assembly.
+
+- **3 seconds** (default): changes fade with elapsed time. With reduced
+  motion enabled they disappear after three seconds without animating.
+- **8 edits**: each subsequent source input reduces intensity by one eighth.
+  A paste, undo or Tab insertion counts once; cursor movement, pauses and
+  manual compilation do not count. Edits count even during debounce.
+- **Off**: disable comparison. Changing the fade mode clears existing marks.
+
+Try changing `8` to `10` and back in `unsigned f(unsigned x) { return x * 8; }`.
+Pause or type spaces to compare the two modes. Unchanged lines retain their
+original age as other lines move. Changing the target, view or example starts
+a new history. To bound work while typing, changes needing more than 128 line
+insertions/deletions start a fresh baseline and output over 65,536 characters
+skips diffing and syntax highlighting.
+
 ## Views and measurements
 
 | View | What it shows |
