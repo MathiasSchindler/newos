@@ -3,34 +3,12 @@
 
 #include "byte_scan.h"
 
-/* Load before storing so forward-overlapping memmove is also safe.
-   Volatile vector accesses prevent conversion back into memcpy. */
-#if defined(__NCC_NEON__)
-#define aarch64_copy64(dst, src) vst1q_u8_x4(dst, vld1q_u8_x4(src))
-#define aarch64_copy32(dst, src) vst1q_u8_x2(dst, vld1q_u8_x2(src))
-#else
-typedef uint8x16_t RtVector __attribute__((__aligned__(1), __may_alias__));
-
-static inline void aarch64_copy64(volatile unsigned char *dst, const volatile unsigned char *src) {
-    const volatile RtVector *in = (const volatile RtVector *)src;
-    volatile RtVector *out = (volatile RtVector *)dst;
-    uint8x16_t a = in[0], b = in[1], c = in[2], d = in[3];
-    out[0] = a;
-    out[1] = b;
-    out[2] = c;
-    out[3] = d;
-}
-
-static inline void aarch64_copy32(volatile unsigned char *dst, const volatile unsigned char *src) {
-    const volatile RtVector *in = (const volatile RtVector *)src;
-    volatile RtVector *out = (volatile RtVector *)dst;
-    uint8x16_t a = in[0], b = in[1];
-    out[0] = a;
-    out[1] = b;
-}
-#endif
+/* Each tuple load completes before the store, including for leftward overlap. */
+#define aarch64_copy64(dst, src) vst1q_u8_x4((unsigned char *)(dst), vld1q_u8_x4((const unsigned char *)(src)))
+#define aarch64_copy32(dst, src) vst1q_u8_x2((unsigned char *)(dst), vld1q_u8_x2((const unsigned char *)(src)))
 
 static inline int aarch64_compare_bytes(const unsigned char *a, const unsigned char *b, size_t n) {
+    if (*a != *b) return (int)*a - (int)*b;
     size_t i = 0;
     while (n - i >= 64U) {
         uint8x16_t x = veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i));

@@ -1,4 +1,5 @@
 #include "concurrency.h"
+#include "../../arch/relax.h"
 
 #define RT_TASK_WORK_NONE 0U
 #define RT_TASK_WORK_PARALLEL 1U
@@ -12,16 +13,6 @@
 #ifndef RT_TASK_JOIN_SPIN_LIMIT
 #define RT_TASK_JOIN_SPIN_LIMIT 0U
 #endif
-
-static void rt_task_pool_cpu_relax(void) {
-#if defined(__x86_64__) || defined(__i386__)
-    __asm__ __volatile__("pause" ::: "memory");
-#elif defined(__aarch64__)
-    __asm__ __volatile__("yield" ::: "memory");
-#else
-    __asm__ __volatile__("" ::: "memory");
-#endif
-}
 
 static void rt_task_pool_clear(RtTaskPool *pool) {
     rt_memset(pool, 0, sizeof(*pool));
@@ -205,7 +196,7 @@ static int rt_task_worker_main(void *arg) {
             unsigned int spins;
 
             for (spins = 0U; spins < RT_TASK_WORKER_SPIN_LIMIT; ++spins) {
-                rt_task_pool_cpu_relax();
+                arch_cpu_relax();
                 generation = __atomic_load_n(&pool->generation, __ATOMIC_ACQUIRE);
                 if (generation != observed_generation || __atomic_load_n(&pool->stop, __ATOMIC_ACQUIRE) != 0U) {
                     break;
@@ -233,7 +224,7 @@ static int rt_task_worker_main(void *arg) {
                 break;
             }
             if (participant_index & RT_TASK_CLAIM_LOCK) {
-                rt_task_pool_cpu_relax();
+                arch_cpu_relax();
                 continue;
             }
             if (__atomic_compare_exchange_n(&pool->claimed_workers, &participant_index,
@@ -500,7 +491,7 @@ static int rt_task_pool_dispatch(RtTaskPool *pool, unsigned int work_kind) {
             unsigned int spins;
 
         for (spins = 0U; spins < RT_TASK_JOIN_SPIN_LIMIT; ++spins) {
-            rt_task_pool_cpu_relax();
+            arch_cpu_relax();
             expected = __atomic_load_n(&pool->finished_workers, __ATOMIC_ACQUIRE);
             if (expected >= pool->active_workers) {
                 break;
@@ -526,7 +517,7 @@ static int rt_task_pool_dispatch(RtTaskPool *pool, unsigned int work_kind) {
     for (;;) {
         unsigned int claimed = __atomic_load_n(&pool->claimed_workers, __ATOMIC_ACQUIRE);
         if (claimed & RT_TASK_CLAIM_LOCK) {
-            rt_task_pool_cpu_relax();
+            arch_cpu_relax();
             continue;
         }
         if (__atomic_compare_exchange_n(&pool->claimed_workers, &claimed, RT_TASK_CLAIM_CLOSED,

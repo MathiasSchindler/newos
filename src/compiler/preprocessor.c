@@ -375,6 +375,13 @@ static int substitute_macro_parameter(const CompilerMacro *macro,
     return macro->value[in] == '\0' ? 0 : -1;
 }
 
+static int has_builtin(const CompilerPreprocessor *pp, const char *name) {
+    if (names_equal(name, "__builtin_memcpy") || names_equal(name, "__builtin_memset")) return 1;
+    return find_macro(pp, "__aarch64__") >= 0 &&
+           (names_equal(name, "__builtin_clz") || names_equal(name, "__builtin_ctzll") ||
+            names_equal(name, "__builtin_bswap64"));
+}
+
 static int try_expand_builtin_macro(CompilerPreprocessor *preprocessor,
                                     const char *input,
                                     size_t *index_inout,
@@ -407,7 +414,9 @@ static int try_expand_builtin_macro(CompilerPreprocessor *preprocessor,
 
     replacement[0] = '\0';
     if (arg_count == 1U) {
-        if (names_equal(name, "WIFEXITED")) {
+        if (names_equal(name, "__has_builtin")) {
+            rt_copy_string(replacement, sizeof(replacement), has_builtin(preprocessor, args[0]) ? "1" : "0");
+        } else if (names_equal(name, "WIFEXITED")) {
             if (build_replacement1(replacement, sizeof(replacement), "((((", args[0], ")) & 0x7f) == 0)") != 0) {
                 return -1;
             }
@@ -479,6 +488,7 @@ static int try_expand_builtin_macro(CompilerPreprocessor *preprocessor,
 static int could_be_builtin_macro(const char *input, size_t index) {
     char first = input[index];
 
+    if (first == '_') return !rt_strncmp(input + index, "__has_builtin", 13);
     if (first == 'W') {
         return (input[index + 1U] == 'I' || input[index + 1U] == 'E' || input[index + 1U] == 'T');
     }
@@ -494,7 +504,7 @@ static int could_be_builtin_macro(const char *input, size_t index) {
 void compiler_preprocessor_init(CompilerPreprocessor *preprocessor) {
     preprocessor->include_dir_count = preprocessor->macro_count = 0;
     /* Include the builtins recognized by could_be_builtin_macro. */
-    preprocessor->macro_initials = initial_bit('W') | initial_bit('S') | initial_bit('F');
+    preprocessor->macro_initials = initial_bit('W') | initial_bit('S') | initial_bit('F') | initial_bit('_');
     rt_memset(preprocessor->macro_index, 0, sizeof(preprocessor->macro_index));
     preprocessor->error_path[0] = preprocessor->error_message[0] = '\0';
     preprocessor->error_line = 0;
@@ -667,7 +677,14 @@ static int preprocessor_expr_parse_primary(PreprocessorExprParser *parser, int *
         has_paren = preprocessor_expr_match(parser, "(");
         if (preprocessor_expr_read_identifier(parser, name, sizeof(name)) != 0) return -1;
         if (has_paren && !preprocessor_expr_match(parser, ")")) return -1;
-        *value_out = find_macro(parser->preprocessor, name) >= 0 ? 1 : 0;
+        *value_out = names_equal(name, "__has_builtin") || find_macro(parser->preprocessor, name) >= 0;
+        return 0;
+    }
+    if (names_equal(name, "__has_builtin")) {
+        if (!preprocessor_expr_match(parser, "(") ||
+            preprocessor_expr_read_identifier(parser, name, sizeof(name)) ||
+            !preprocessor_expr_match(parser, ")")) return -1;
+        *value_out = has_builtin(parser->preprocessor, name);
         return 0;
     }
 
@@ -830,6 +847,23 @@ static int expand_text(
             index = find_macro_span(preprocessor, input + start, i - start);
             if (index >= 0) {
                 int nested_block_comment = 0;
+                /* Rescan an identifier replacement with the following input.
+                   An object alias may name a function-like macro. */
+                if (!preprocessor->macros[index].is_function_like && *skip_spaces(input + i) == '(') {
+                    int alias = index;
+                    for (int n = depth; n < COMPILER_MAX_PREPROCESS_DEPTH; ++n) {
+                        const char *value = skip_spaces(preprocessor->macros[alias].value);
+                        size_t len = 0;
+                        while (is_identifier_continue(value[len])) ++len;
+                        if (!len || *skip_spaces(value + len)) break;
+                        alias = find_macro_span(preprocessor, value, len);
+                        if (alias < 0) break;
+                        if (preprocessor->macros[alias].is_function_like) {
+                            index = alias;
+                            break;
+                        }
+                    }
+                }
                 if (append_span(source_out, offset, input + pending, start - pending) != 0) {
                     return -1;
                 }
@@ -954,9 +988,9 @@ static int handle_directive(
         if (!active) {
             condition = 0;
         } else if (names_equal(directive, "ifdef")) {
-            condition = find_macro(preprocessor, argument) >= 0 ? 1 : 0;
+            condition = names_equal(argument, "__has_builtin") || find_macro(preprocessor, argument) >= 0;
         } else if (names_equal(directive, "ifndef")) {
-            condition = find_macro(preprocessor, argument) < 0 ? 1 : 0;
+            condition = !names_equal(argument, "__has_builtin") && find_macro(preprocessor, argument) < 0;
         } else if (evaluate_expr(preprocessor, argument, &condition) != 0) {
             condition = 0;
         }

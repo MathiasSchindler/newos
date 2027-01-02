@@ -5,6 +5,11 @@ outside the normal tool-level Phase 1 suite.
 
 ## Native differential tests
 
+Run `make test-portability` for the source-only check included in `make test`.
+It flags compiler-name conditions outside the two capability headers, plus
+direct host OS/CPU conditions and OS-specific includes in tools and shared C.
+It does not classify target formats, runtime CPU tests or build scripts.
+
 Run `make test-compiler-differential` on macOS arm64 or Linux x86-64 with
 Python 3 and a native C compiler (`cc` by default). Set `REFERENCE_CC=clang`
 or `REFERENCE_CC=gcc` to select another native reference. Set
@@ -49,7 +54,10 @@ the Base64 interleaved loads, stores and table lookups. Out-of-range byte
 shifts must fail with an intrinsic diagnostic. On
 macOS arm64 the native suite links `ncc` and system-compiled objects in
 both directions to exercise mixed binary64/integer calls, stack arguments,
-small structures and indirect results.
+small structures and indirect results. [arm64_neon.c](arm64_neon.c) checks
+mixed integer/vector arguments and vector returns in both directions, plus
+narrowed masks, bit counts and byte swaps. The memory oracle also runs with
+inlining disabled to cover calls between vector helpers.
 The macOS groups also check the object-size bound for a large zero
 initializer, agreement between direct and assembled bulk operations,
 cross-object callback reachability, missing symbols in dead versus live

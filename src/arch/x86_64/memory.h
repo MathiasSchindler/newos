@@ -5,6 +5,14 @@
 #include "scan.h"
 #if !defined(NEWOS_DISABLE_AVX2)
 #include "avx2.h"
+
+size_t x86_skip_long(uintptr_t p, size_t n, unsigned char byte) {
+    return (x86_features() & X86_AVX2) ? x86_wide_skip(p, n, byte) : 0;
+}
+
+size_t x86_compare_long(uintptr_t a, uintptr_t b, size_t n, int strings) {
+    return (x86_features() & X86_AVX2) ? x86_wide_equal(a, b, n, strings) : 0;
+}
 #endif
 
 #if !defined(NEWOS_MEMORY_DISABLE_SSE2)

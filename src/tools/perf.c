@@ -1,10 +1,7 @@
 #include "platform.h"
 #include "runtime.h"
 #include "tool_util.h"
-
-#if defined(__linux__)
-#include "../platform/linux/common.h"
-#endif
+#include "../platform/common/sampling.h"
 
 #define PERF_MAX_SYMBOLS 8192U
 #define PERF_MAX_ROWS 8192U
@@ -14,117 +11,11 @@
 #define PERF_DEFAULT_FREQ 997ULL
 #define PERF_DEFAULT_COUNT 20U
 #define PERF_DEFAULT_RING_PAGES 64U
-#define PERF_PAGE_SIZE 4096U
-
-#if defined(__linux__)
-#define PERF_TYPE_SOFTWARE 1U
-#define PERF_COUNT_SW_CPU_CLOCK 0ULL
-#define PERF_SAMPLE_IP 1ULL
-#define PERF_RECORD_LOST 2U
-#define PERF_RECORD_SAMPLE 9U
-#define PERF_EVENT_IOC_ENABLE 0x2400UL
-#define PERF_EVENT_IOC_DISABLE 0x2401UL
-#define PERF_EVENT_IOC_RESET 0x2403UL
-#define PERF_ATTR_DISABLED (1ULL << 0)
-#define PERF_ATTR_EXCLUDE_KERNEL (1ULL << 5)
-#define PERF_ATTR_EXCLUDE_HV (1ULL << 6)
-#endif
-
-#if defined(__linux__) && defined(__x86_64__)
-static long perf_linux_syscall2(long number, long arg0, long arg1) {
-    register long rax __asm__("rax") = number;
-    register long rdi __asm__("rdi") = arg0;
-    register long rsi __asm__("rsi") = arg1;
-
-    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi), "r"(rsi) : "rcx", "r11", "memory");
-    return rax;
-}
-
-static long perf_linux_syscall3(long number, long arg0, long arg1, long arg2) {
-    register long rax __asm__("rax") = number;
-    register long rdi __asm__("rdi") = arg0;
-    register long rsi __asm__("rsi") = arg1;
-    register long rdx __asm__("rdx") = arg2;
-
-    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi), "r"(rsi), "r"(rdx) : "rcx", "r11", "memory");
-    return rax;
-}
-
-static long perf_linux_syscall5(long number, long arg0, long arg1, long arg2, long arg3, long arg4) {
-    register long rax __asm__("rax") = number;
-    register long rdi __asm__("rdi") = arg0;
-    register long rsi __asm__("rsi") = arg1;
-    register long rdx __asm__("rdx") = arg2;
-    register long r10 __asm__("r10") = arg3;
-    register long r8 __asm__("r8") = arg4;
-
-    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8) : "rcx", "r11", "memory");
-    return rax;
-}
-
-static long perf_linux_syscall6(long number, long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) {
-    register long rax __asm__("rax") = number;
-    register long rdi __asm__("rdi") = arg0;
-    register long rsi __asm__("rsi") = arg1;
-    register long rdx __asm__("rdx") = arg2;
-    register long r10 __asm__("r10") = arg3;
-    register long r8 __asm__("r8") = arg4;
-    register long r9 __asm__("r9") = arg5;
-
-    __asm__ volatile("syscall" : "+a"(rax) : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
-    return rax;
-}
-#elif defined(__linux__) && defined(__aarch64__)
-static long perf_linux_syscall2(long number, long arg0, long arg1) {
-    register long x8 __asm__("x8") = number;
-    register long x0 __asm__("x0") = arg0;
-    register long x1 __asm__("x1") = arg1;
-
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1) : "memory");
-    return x0;
-}
-
-static long perf_linux_syscall3(long number, long arg0, long arg1, long arg2) {
-    register long x8 __asm__("x8") = number;
-    register long x0 __asm__("x0") = arg0;
-    register long x1 __asm__("x1") = arg1;
-    register long x2 __asm__("x2") = arg2;
-
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2) : "memory");
-    return x0;
-}
-
-static long perf_linux_syscall5(long number, long arg0, long arg1, long arg2, long arg3, long arg4) {
-    register long x8 __asm__("x8") = number;
-    register long x0 __asm__("x0") = arg0;
-    register long x1 __asm__("x1") = arg1;
-    register long x2 __asm__("x2") = arg2;
-    register long x3 __asm__("x3") = arg3;
-    register long x4 __asm__("x4") = arg4;
-
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4) : "memory");
-    return x0;
-}
-
-static long perf_linux_syscall6(long number, long arg0, long arg1, long arg2, long arg3, long arg4, long arg5) {
-    register long x8 __asm__("x8") = number;
-    register long x0 __asm__("x0") = arg0;
-    register long x1 __asm__("x1") = arg1;
-    register long x2 __asm__("x2") = arg2;
-    register long x3 __asm__("x3") = arg3;
-    register long x4 __asm__("x4") = arg4;
-    register long x5 __asm__("x5") = arg5;
-
-    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
-    return x0;
-}
-#endif
 
 static void print_usage(void) {
     tool_write_usage("perf", "[-m MAP] [-F HZ] [-n COUNT] [--csv] [--kernel] -- COMMAND [ARG ...]");
 }
 
-#if defined(__linux__)
 typedef struct {
     unsigned long long address;
     unsigned long long samples;
@@ -150,40 +41,6 @@ static size_t perf_row_count;
 static size_t perf_symbol_count;
 static unsigned long long perf_total_samples;
 static unsigned long long perf_lost_samples;
-
-static void print_open_failure(long err) {
-    char value[64];
-    int fd;
-    long bytes;
-
-    rt_write_cstr(2, "perf: perf_event_open failed");
-    if (err != 0) {
-        rt_write_cstr(2, " errno=");
-        rt_write_uint(2, (unsigned long long)err);
-    }
-    rt_write_char(2, '\n');
-    if (err == 7) {
-        rt_write_line(2, "perf: the kernel rejected the perf_event_attr layout or size");
-        return;
-    }
-    if (err != 1 && err != 13) {
-        return;
-    }
-    rt_write_line(2, "perf: Linux may restrict profiling through kernel.perf_event_paranoid");
-    fd = platform_open_read("/proc/sys/kernel/perf_event_paranoid");
-    if (fd >= 0) {
-        bytes = platform_read(fd, value, sizeof(value) - 1U);
-        platform_close(fd);
-        if (bytes > 0) {
-            value[bytes] = '\0';
-            rt_trim_newline(value);
-            rt_write_cstr(2, "perf: current perf_event_paranoid=");
-            rt_write_line(2, value);
-        }
-    }
-    rt_write_line(2, "perf: for user-space sampling, try: sudo sysctl kernel.perf_event_paranoid=1");
-    rt_write_line(2, "perf: for broader kernel/hardware access, try: sudo sysctl kernel.perf_event_paranoid=0");
-}
 
 static void add_symbol(unsigned long long address, const char *name, int function_symbol) {
     size_t i;
@@ -414,173 +271,6 @@ static void print_results(unsigned int count, int csv, unsigned long long elapse
     }
 }
 
-typedef struct {
-    unsigned int type;
-    unsigned int size;
-    unsigned long long config;
-    unsigned long long sample_period;
-    unsigned long long sample_type;
-    unsigned long long read_format;
-    unsigned long long flags;
-    unsigned int wakeup_events;
-    unsigned int bp_type;
-    unsigned long long config1;
-} PerfEventAttr;
-
-typedef struct {
-    unsigned char reserved[1024];
-    volatile unsigned long long data_head;
-    volatile unsigned long long data_tail;
-    unsigned long long data_offset;
-    unsigned long long data_size;
-} PerfMmapPage;
-
-typedef struct {
-    PerfMmapPage *meta;
-    unsigned char *data;
-    unsigned long long data_size;
-} PerfRing;
-
-static unsigned short ring_u16(const PerfRing *ring, unsigned long long offset) {
-    unsigned long long index = offset & (ring->data_size - 1ULL);
-    unsigned short value = 0U;
-    unsigned int i;
-
-    for (i = 0U; i < 2U; ++i) value |= (unsigned short)ring->data[(index + i) & (ring->data_size - 1ULL)] << (i * 8U);
-    return value;
-}
-
-static unsigned int ring_u32(const PerfRing *ring, unsigned long long offset) {
-    unsigned long long index = offset & (ring->data_size - 1ULL);
-    unsigned int value = 0U;
-    unsigned int i;
-
-    for (i = 0U; i < 4U; ++i) value |= (unsigned int)ring->data[(index + i) & (ring->data_size - 1ULL)] << (i * 8U);
-    return value;
-}
-
-static unsigned long long ring_u64(const PerfRing *ring, unsigned long long offset) {
-    unsigned long long index = offset & (ring->data_size - 1ULL);
-    unsigned long long value = 0ULL;
-    unsigned int i;
-
-    for (i = 0U; i < 8U; ++i) value |= (unsigned long long)ring->data[(index + i) & (ring->data_size - 1ULL)] << (i * 8U);
-    return value;
-}
-
-static void consume_ring(PerfRing *ring) {
-    unsigned long long head = ring->meta->data_head;
-    unsigned long long tail = ring->meta->data_tail;
-
-    __sync_synchronize();
-    if (head < tail) tail = head;
-    if (head - tail > ring->data_size) {
-        perf_lost_samples += (head - tail - ring->data_size) / 8ULL;
-        tail = head - ring->data_size;
-    }
-    while (head - tail >= 8ULL) {
-        unsigned int type = ring_u32(ring, tail);
-        unsigned short size = ring_u16(ring, tail + 6ULL);
-
-        if (size < 8U || (unsigned long long)size > ring->data_size || head - tail < (unsigned long long)size) break;
-        if (type == PERF_RECORD_SAMPLE && size >= 16U) {
-            unsigned long long ip = ring_u64(ring, tail + 8ULL);
-            add_sample(ip);
-        } else if (type == PERF_RECORD_LOST && size >= 24U) {
-            perf_lost_samples += ring_u64(ring, tail + 16ULL);
-        }
-        tail += (unsigned long long)size;
-    }
-    __sync_synchronize();
-    ring->meta->data_tail = tail;
-}
-
-static long perf_event_open(PerfEventAttr *attr, int pid) {
-    return perf_linux_syscall5(LINUX_SYS_PERF_EVENT_OPEN, (long)attr, (long)pid, -1L, -1L, 0L);
-}
-
-static int run_perf(char **cmd_argv, const char *map_path, unsigned long long freq, unsigned int count, unsigned int ring_pages, int csv, int include_kernel) {
-    PerfEventAttr attr;
-    PerfRing ring;
-    unsigned long long mmap_size;
-    unsigned long long start_ns;
-    unsigned long long end_ns;
-    long fd;
-    long mapped;
-    int pid;
-    int exit_status = 0;
-    int finished = 0;
-    int poll_fds[1];
-    size_t ready_index;
-
-    if (map_path != 0 && read_symbols(map_path) != 0) return 1;
-    if (platform_spawn_process(cmd_argv, -1, -1, 0, 0, 0, &pid) != 0) {
-        tool_write_error("perf", "failed to execute ", cmd_argv[0]);
-        return 127;
-    }
-    rt_memset(&attr, 0, sizeof(attr));
-    attr.type = PERF_TYPE_SOFTWARE;
-    attr.size = (unsigned int)sizeof(attr);
-    attr.config = PERF_COUNT_SW_CPU_CLOCK;
-    attr.sample_period = 1000000000ULL / (freq == 0ULL ? PERF_DEFAULT_FREQ : freq);
-    if (attr.sample_period == 0ULL) attr.sample_period = 1ULL;
-    attr.sample_type = PERF_SAMPLE_IP;
-    attr.flags = PERF_ATTR_DISABLED | PERF_ATTR_EXCLUDE_HV;
-    if (!include_kernel) attr.flags |= PERF_ATTR_EXCLUDE_KERNEL;
-    attr.wakeup_events = 1U;
-    fd = perf_event_open(&attr, pid);
-    if (fd < 0) {
-        int ignored_status = 0;
-        print_open_failure(-fd);
-        (void)platform_wait_process_timeout(pid, 0ULL, 1000ULL, LINUX_SIGTERM, 1, &ignored_status);
-        return 125;
-    }
-    if (ring_pages == 0U) ring_pages = PERF_DEFAULT_RING_PAGES;
-    mmap_size = ((unsigned long long)ring_pages + 1ULL) * PERF_PAGE_SIZE;
-    mapped = perf_linux_syscall6(LINUX_SYS_MMAP, 0L, (long)mmap_size, LINUX_PROT_READ | LINUX_PROT_WRITE, LINUX_MAP_SHARED, fd, 0L);
-    if (mapped < 0) {
-        long mmap_err = -mapped;
-        platform_close((int)fd);
-        (void)platform_wait_process_timeout(pid, 0ULL, 1000ULL, LINUX_SIGTERM, 1, &exit_status);
-        rt_write_cstr(2, "perf: failed to mmap sample ring errno=");
-        rt_write_uint(2, (unsigned long long)mmap_err);
-        rt_write_char(2, '\n');
-        return 125;
-    }
-    ring.meta = (PerfMmapPage *)mapped;
-    ring.data_size = ring.meta->data_size != 0ULL ? ring.meta->data_size : (unsigned long long)ring_pages * PERF_PAGE_SIZE;
-    ring.data = (unsigned char *)mapped + (ring.meta->data_offset != 0ULL ? ring.meta->data_offset : PERF_PAGE_SIZE);
-    start_ns = platform_get_monotonic_time_ns();
-    (void)perf_linux_syscall3(LINUX_SYS_IOCTL, fd, PERF_EVENT_IOC_RESET, 0L);
-    (void)perf_linux_syscall3(LINUX_SYS_IOCTL, fd, PERF_EVENT_IOC_ENABLE, 0L);
-    poll_fds[0] = (int)fd;
-    while (!finished) {
-        if (platform_poll_process_exit(pid, &finished, &exit_status) != 0) break;
-        (void)platform_poll_fds(poll_fds, 1U, &ready_index, 50);
-        consume_ring(&ring);
-    }
-    (void)perf_linux_syscall3(LINUX_SYS_IOCTL, fd, PERF_EVENT_IOC_DISABLE, 0L);
-    consume_ring(&ring);
-    end_ns = platform_get_monotonic_time_ns();
-    (void)perf_linux_syscall2(LINUX_SYS_MUNMAP, mapped, (long)mmap_size);
-    platform_close((int)fd);
-    print_results(count, csv, end_ns >= start_ns ? end_ns - start_ns : 0ULL, exit_status);
-    return exit_status;
-}
-#else
-static int run_perf(char **cmd_argv, const char *map_path, unsigned long long freq, unsigned int count, unsigned int ring_pages, int csv, int include_kernel) {
-    (void)cmd_argv;
-    (void)map_path;
-    (void)freq;
-    (void)count;
-    (void)ring_pages;
-    (void)csv;
-    (void)include_kernel;
-    rt_write_line(2, "perf: Linux perf_event_open support is required");
-    return 125;
-}
-#endif
-
 int main(int argc, char **argv) {
     const char *map_path = 0;
     unsigned long long freq = PERF_DEFAULT_FREQ;
@@ -673,5 +363,15 @@ int main(int argc, char **argv) {
         print_usage();
         return 1;
     }
-    return run_perf(&argv[argi], map_path, freq, count, ring_pages, csv, include_kernel);
+    if (!platform_sampling_available()) {
+        rt_write_line(2, "perf: Linux perf_event_open support is required");
+        return 125;
+    }
+    if (map_path != 0 && read_symbols(map_path) != 0) return 1;
+    PlatformSamplingResult result = {0};
+    int status = platform_sample_process(&argv[argi], freq, ring_pages, include_kernel, add_sample, &result);
+    if (status) return status;
+    perf_lost_samples += result.lost;
+    print_results(count, csv, result.elapsed_ns, result.exit_status);
+    return result.exit_status;
 }

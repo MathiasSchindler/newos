@@ -4,10 +4,9 @@
 
 #include <stddef.h>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#endif
+#include "../../platform/common/compiler_features.h"
+
+NEWOS_EXTENSION_BEGIN
 
 typedef size_t usize;
 typedef unsigned char u8;
@@ -986,6 +985,4 @@ cleanup:
     return ok;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+NEWOS_EXTENSION_END

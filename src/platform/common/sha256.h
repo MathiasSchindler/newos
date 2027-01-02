@@ -2,11 +2,12 @@
 #define NEWOS_PLATFORM_SHA256_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
 #if defined(__aarch64__) && defined(NEWOS_CRYPTO_SHA256_ENABLE_ARM_SHA) && !defined(NEWOS_CRYPTO_SHA256_DISABLE_ARM_SHA)
 #include "../../arch/aarch64/sha256.h"
 #define PLATFORM_SHA256_BLOCKS aarch64_sha256_blocks
-#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)) && \
+#elif defined(NEWOS_HAVE_SSE2) && defined(NEWOS_HAVE_EXTENDED_X86_TARGETS) && \
     !defined(NEWOS_DISABLE_SHA_NI) && !(defined(NEWOS_CRYPTO_SHA256_AVOID_STATIC_TABLES) && NEWOS_CRYPTO_SHA256_AVOID_STATIC_TABLES)
 #include "../../arch/x86_64/sha256.h"
 static inline int platform_sha256_blocks(unsigned int *state, const unsigned char *data,

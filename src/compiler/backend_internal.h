@@ -42,6 +42,8 @@ typedef struct {
     int return_count;
     int arm_scalar_leaf;
     int arm_reg_count;
+    const IrInstruction *arm_leaf;
+    size_t arm_leaf_length;
     unsigned char arm_param_regs[8];
     unsigned char arm_local_regs[64];
     unsigned long long unused_param_mask;
@@ -333,6 +335,7 @@ void expr_next(ExprParser *parser);
 int expr_match_punct(ExprParser *parser, const char *text);
 int expr_expect_punct(ExprParser *parser, const char *text);
 int expr_parse_assignment(ExprParser *parser);
+int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name);
 int expr_parse_lvalue_address(ExprParser *parser, int *byte_sized);
 int expr_is_assignment_operator_text(const char *text);
 int expr_is_assignment_stop_text(const char *text);

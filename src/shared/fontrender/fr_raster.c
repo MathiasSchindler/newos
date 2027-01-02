@@ -5,16 +5,7 @@
 
 #include "math/math.h"
 #include "runtime.h"
-
-#if !defined(FR_RASTER_DISABLE_SIMD)
-#  if defined(__SSE2__)
-#    include <emmintrin.h>
-#    define FR_RASTER_HAVE_SSE2 1
-#  elif defined(__ARM_NEON) || defined(__ARM_NEON__)
-#    include <arm_neon.h>
-#    define FR_RASTER_HAVE_NEON 1
-#  endif
-#endif
+#include "../../platform/common/coverage.h"
 
 enum {
     FR_OUTLINE_POINT_MASK = FR_OUTLINE_POINT_ON_CURVE,
@@ -627,51 +618,11 @@ static void fr_accumulate_sample_row(uint16_t *row_coverage, int width, int left
     }
 }
 
-#if defined(FR_RASTER_HAVE_SSE2)
-static void fr_store_row_coverage_simd_sse2(uint8_t *row, const uint16_t *coverage, int width) {
-    const __m128i scale = _mm_set1_epi16(255);
-    const __m128i rounding = _mm_set1_epi16(FR_RASTER_TOTAL_SAMPLES / 2);
-    int x = 0;
-
-    for (; x + 8 <= width; x += 8) {
-        __m128i counts = _mm_loadu_si128((const __m128i *)(coverage + x));
-        __m128i pixels = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(counts, scale), rounding), 6);
-        pixels = _mm_packus_epi16(pixels, pixels);
-        _mm_storel_epi64((__m128i *)(row + x), pixels);
-    }
-    for (; x < width; ++x) {
-        row[x] = (uint8_t)((coverage[x] * 255u + (FR_RASTER_TOTAL_SAMPLES / 2u)) / FR_RASTER_TOTAL_SAMPLES);
-    }
-}
-#elif defined(FR_RASTER_HAVE_NEON)
-static void fr_store_row_coverage_simd_neon(uint8_t *row, const uint16_t *coverage, int width) {
-    const uint16x8_t scale = vdupq_n_u16(255u);
-    const uint16x8_t rounding = vdupq_n_u16(FR_RASTER_TOTAL_SAMPLES / 2u);
-    int x = 0;
-
-    for (; x + 8 <= width; x += 8) {
-        uint16x8_t counts = vld1q_u16(coverage + x);
-        uint16x8_t pixels = vshrq_n_u16(vaddq_u16(vmulq_u16(counts, scale), rounding), 6);
-        vst1_u8(row + x, vmovn_u16(pixels));
-    }
-    for (; x < width; ++x) {
-        row[x] = (uint8_t)((coverage[x] * 255u + (FR_RASTER_TOTAL_SAMPLES / 2u)) / FR_RASTER_TOTAL_SAMPLES);
-    }
-}
-#endif
-
 static void fr_store_row_coverage(uint8_t *row, const uint16_t *coverage, int width) {
-#if defined(FR_RASTER_HAVE_SSE2)
-    fr_store_row_coverage_simd_sse2(row, coverage, width);
-#elif defined(FR_RASTER_HAVE_NEON)
-    fr_store_row_coverage_simd_neon(row, coverage, width);
-#else
-    int x;
-
-    for (x = 0; x < width; ++x) {
+    int x = FR_RASTER_TOTAL_SAMPLES == 64 ? platform_coverage64(row, coverage, width) : 0;
+    for (; x < width; ++x) {
         row[x] = (uint8_t)((coverage[x] * 255u + (FR_RASTER_TOTAL_SAMPLES / 2u)) / FR_RASTER_TOTAL_SAMPLES);
     }
-#endif
 }
 
 void fr_outline_init(FrOutline *outline) {

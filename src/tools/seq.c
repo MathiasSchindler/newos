@@ -1,6 +1,7 @@
 #include "math/bignum.h"
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/compiler_features.h"
 
 #include <limits.h>
 
@@ -776,10 +777,7 @@ int main(int argc, char **argv) {
 }
 
 /* Keep the large decimal workspace out of the ordinary integer launch path. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static int decimal_range(int number_count, char **args, const char *separator, int equal_width,
+static NEWOS_NOINLINE int decimal_range(int number_count, char **args, const char *separator, int equal_width,
                          const FormatSpec *format, ToolOutputBuffer *output) {
     DecimalValue parsed_first, parsed_step, parsed_last;
     unsigned int scale;

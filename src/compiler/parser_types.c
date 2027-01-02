@@ -94,7 +94,7 @@ static int ensure_aggregate_layout(CompilerParser *parser, CompilerType *type, i
                    type->aggregate_name);
     parser->aggregate_layouts[index].base = type->base;
     parser->aggregate_layouts[index].is_union = is_union ? 1 : 0;
-    parser->aggregate_layouts[index].align_bytes = 1U;
+    parser->aggregate_layouts[index].align_bytes = parser_vector_tag(type->aggregate_name) ? 16U : 1U;
     parser->aggregate_layouts[index].field_start = parser->aggregate_field_count;
     parser->aggregate_layout_count += 1U;
     type->aggregate_layout_id = (unsigned short)(index + 1);

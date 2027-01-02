@@ -523,7 +523,12 @@ void expr_infer_result_type(ExprParser *parser, char *buffer, size_t buffer_size
         expr_next(parser);
 
         if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "(")) {
-            if (call_return_type[0] == '\0') {
+            if (names_equal(name, "__builtin_bswap64") || names_equal(name, "__builtin_neon_shrn") ||
+                names_equal(name, "__builtin_neon_lane64")) {
+                rt_copy_string(buffer, buffer_size, "unsigned long long");
+            } else if (names_equal(name, "__builtin_memcpy") || names_equal(name, "__builtin_memset")) {
+                rt_copy_string(buffer, buffer_size, "void*");
+            } else if (call_return_type[0] == '\0') {
                 rt_copy_string(buffer, buffer_size, "int");
             }
             if (!expr_skip_group(parser)) return;

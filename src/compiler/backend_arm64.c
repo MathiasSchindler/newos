@@ -673,6 +673,10 @@ int arm_load_object(BackendState *state, int bytes) {
 }
 
 int arm_save_result(BackendState *state, const char *type, int count) {
+    if (backend_is_aarch64(state) && arm_neon_type(type)) {
+        if (stack_access(state, 0, 8, 9, (count - 1) * 16)) return -1;
+        return arm_vector(state, V_STR, 0, 9, 0);
+    }
     int bytes = arm_small_object(state, type);
     if (!bytes) return 0;
     if (stack_access(state, 0, 8, 9, (count - 1) * 16)) return -1;
@@ -689,9 +693,13 @@ int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, 
     for (int i = 0; i < *count; ++i) {
         int is_fp = (doubles >> i) & 1U;
         /* A pair which does not fit entirely in GPRs starts on the stack. */
-        if (i >= hidden && sizes[i] > 8 && gp == 7) ++gp;
+        if (i >= hidden && !is_fp && sizes[i] > 8 && gp == 7) ++gp;
         regs[i] = i < hidden ? 8 : is_fp ? fp++ : gp++;
         if (i >= hidden && regs[i] >= 8) {
+            if (is_fp && sizes[i] == 16) {
+                backend_set_error(s->backend, "stack-passed AArch64 vector argument is not supported");
+                return -1;
+            }
             regs[i] = -1;
             offsets[i] = arm_stack_slot(&bytes, sizes[i] > 8 || sizes[i] < 0 ? 8 : sizes[i]);
         }
@@ -727,6 +735,12 @@ int arm_move_arguments(BackendState *s, int *count, unsigned long long doubles, 
     for (int i = 0; i < *count; ++i) {
         int is_fp = (doubles >> i) & 1U;
         int reg = regs[i] >= 0 && !is_fp ? regs[i] : 9;
+        if (is_fp && sizes[i] == 16) {
+            int offset = bytes + (*count - 1 - i) * 16;
+            if (emit_aarch64_offset_address(s, "x9", "sp", offset, "x10") ||
+                arm_vector(s, V_LDR, regs[i], 9, 0)) return -1;
+            continue;
+        }
         if (stack_access(s, 0, 8, reg, bytes + (*count - 1 - i) * 16)) return -1;
         if (regs[i] < 0) {
             if (stack_access(s, 1, sizes[i] < 0 ? 8 : sizes[i], 9, offsets[i])) return -1;
@@ -1435,7 +1449,7 @@ int arm_direct_arguments(ExprParser *parser, const char *signature) {
     int count = 0, gp = 0, fp = 0;
     for (;;) {
         char code = signature[count];
-        if (!code || count == 16 || code == '.' || code == 'a' || code == 'q' || code == 'Q') return 0;
+        if (!code || count == 16 || code == '.' || code == 'a' || code == 'V' || code == 'q' || code == 'Q') return 0;
         ArmArgument *arg = &args[count++];
         arg->reg = code == 'd' ? fp++ : gp++;
         if (arg->reg >= 8) return 0;
@@ -1785,7 +1799,7 @@ const ArmVectorForm arm_vector_forms[] = {
     {"dup", ".8h", "w", 0x4e020c00U}, {"uadalp", ".8h", ".16b", 0x6e206800U},
     {"uadalp", ".2d", ".4s", 0x6ea06800U}, {"uaddlv", "s", ".8h", 0x6e703800U},
     {"umaxv", "b", ".16b", 0x6e30a800U}, {"addp", "d", ".2d", 0x5ef1b800U},
-    {"shrn", ".8b", ".8h", 0x0f0c8400U}, {"sli", ".16b", ".16b", 0x6f085400U},
+    {"shrn", ".8b", ".8h", 0x0f008400U}, {"sli", ".16b", ".16b", 0x6f085400U},
     {"ext", ".16b", ".16b", 0x6e000000U}, {"umov", "w", ".b", 0x0e013c00U},
     {"ld3", ".16b", "x", 0x4c404000U}, {"ld4", ".16b", "x", 0x4c400000U},
     {"st3", ".16b", "x", 0x4c004000U}, {"st4", ".16b", "x", 0x4c000000U},
@@ -1793,7 +1807,8 @@ const ArmVectorForm arm_vector_forms[] = {
     {"tbx", ".16b", ".16b", 0x4e007000U},
     {"rbit", "x", "x", 0xdac00000U}, {"clz", "x", "x", 0xdac01000U},
     {"uaddlp", ".4s", ".8h", 0x6e602800U},
-    {"ldur", "q", "x", 0x3cc00000U}, {"stur", "q", "x", 0x3c800000U}
+    {"ldur", "q", "x", 0x3cc00000U}, {"stur", "q", "x", 0x3c800000U},
+    {"clz", "w", "w", 0x5ac01000U}, {"rev", "x", "x", 0xdac00c00U}
 };
 
 unsigned arm_encode_vector(ArmVectorOp op, unsigned d, unsigned n, unsigned operand) {
@@ -1801,6 +1816,7 @@ unsigned arm_encode_vector(ArmVectorOp op, unsigned d, unsigned n, unsigned oper
     if (op <= V_MLS || (op >= V_AND && op <= V_ADD_D) || op == V_SLI ||
         (op >= V_TBL2 && op <= V_TBX4)) return bits | operand << 16;
     if (op == V_LANE) return bits | operand << 17;
+    if (op == V_SHRN) return bits | (16U - operand) << 16;
     if (op == V_EXT) return bits | (operand & 31) << 16 | (operand >> 5) << 11;
     if (op == V_USHR || op == V_USHR_B) return bits | ((op == V_USHR ? 64U : 16U) - operand) << 16;
     if (op == V_LDR || op == V_STR) return bits | (operand / 16) << 10;
@@ -1839,6 +1855,7 @@ int arm_vector(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned
     if (memory) append(line, "[");
     if (op == V_MOVI) append(line, "#0");
     else if (table) vector_list(line, n, op == V_TBL2 ? 2 : 4);
+    else if (memory && n == ARM_SP) append(line, "sp");
     else vector_reg_name(line, form->src, n);
     if (op <= V_MLS || (op >= V_AND && op <= V_ADD_D) || table || op == V_EXT) {
         append(line, ", ");
@@ -1854,8 +1871,7 @@ int arm_vector(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned
     } else if (unscaled) {
         append(line, (int)operand < 0 ? ", #-" : ", #");
         append_number(line, (int)operand < 0 ? 0U - operand : operand);
-    } else if (op == V_SHRN) append(line, ", #4");
-    else if (operand || op == V_SLI) {
+    } else if (operand || op == V_SLI) {
         append(line, ", #");
         append_number(line, operand);
     }

@@ -361,6 +361,12 @@ PROGRAMS = {
     "static_array": 'static const char *p[]={"abc","def"}; int main(void){return p[1][0];}',
     "static_bits": "static unsigned v[2]={1U<<5,1+2}; int main(void){return v[0]+v[1];}",
     "static_designated": "struct S{int a,b;}; static struct S s={.b=7,.a=3}; int main(void){return s.a+10*s.b;}",
+    "macro_function_alias": """
+        #define APPLY ADD
+        #define ADD SUM
+        #define SUM(a,b) ((a)+(b))
+        int main(void){int n=5;return APPLY (n,3)*2;}
+    """,
     "override_zero_designator": """
         int main(void){
             struct S {int x,y;} a[3] = {{1,2},[1]={7,9},[2]={3,4},[1]={0}};

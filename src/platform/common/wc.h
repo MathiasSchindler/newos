@@ -2,6 +2,7 @@
 #define NEWOS_PLATFORM_COMMON_WC_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
 #define PLATFORM_WC_BLOCK_SIZE 65536U
 
@@ -11,11 +12,10 @@ typedef struct {
     int in_word;
 } WcTextCounts;
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_WC_DISABLE_NEON)
+#if defined(NEWOS_HAVE_NEON_BYTES) && !defined(NEWOS_WC_DISABLE_NEON)
 #include "../../arch/aarch64/wc.h"
 #define NEWOS_WC_NEON 1
-#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(NEWOS_WC_DISABLE_SSE2)
+#elif defined(NEWOS_HAVE_SSE2) && !defined(NEWOS_WC_DISABLE_SSE2)
 #include "../../arch/x86_64/scan.h"
 #define NEWOS_WC_SSE2 1
 #endif

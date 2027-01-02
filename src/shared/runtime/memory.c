@@ -2,47 +2,15 @@
 #include "platform.h"
 
 #include <stdint.h>
+#include "../../platform/common/allocator_lock.h"
+#include "../../platform/common/memory_ops.h"
 
-#if defined(__aarch64__) && !defined(__AARCH64EB__) && !defined(NEWOS_MEMORY_DISABLE_NEON) && \
-    (defined(__NCC_NEON__) || (defined(__ARM_NEON) && (defined(__GNUC__) || defined(__clang__))))
-#include "../../arch/aarch64/memory.h"
-#define RT_VECTOR_MEMORY 1
-#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
-#include "../../arch/x86_64/memory.h"
-#if !defined(NEWOS_MEMORY_DISABLE_SSE2)
-#define RT_SSE2_MEMORY 1
-#endif
-#if !defined(NEWOS_DISABLE_AVX2)
-size_t x86_skip_long(uintptr_t p, size_t n, unsigned char byte) {
-    return (x86_features() & X86_AVX2) ? x86_wide_skip(p, n, byte) : 0;
-}
-
-size_t x86_compare_long(uintptr_t a, uintptr_t b, size_t n, int strings) {
-    return (x86_features() & X86_AVX2) ? x86_wide_equal(a, b, n, strings) : 0;
-}
-#endif
-#endif
-
-#define NEWOS_RUNTIME_ALLOC_LOCK_NONE 0
-#define NEWOS_RUNTIME_ALLOC_LOCK_ATOMIC 1
-#define NEWOS_RUNTIME_ALLOC_LOCK_PTHREAD 2
-#define NEWOS_RUNTIME_ALLOC_LOCK_PLATFORM 3
-
-#ifndef NEWOS_RUNTIME_ALLOC_LOCK
-#if defined(NEWOS_RUNTIME_THREAD_SAFE_ALLOC) && NEWOS_RUNTIME_THREAD_SAFE_ALLOC && defined(NEWOS_HAVE_PTHREAD) && NEWOS_HAVE_PTHREAD
-#define NEWOS_RUNTIME_ALLOC_LOCK NEWOS_RUNTIME_ALLOC_LOCK_PTHREAD
-#elif defined(NEWOS_RUNTIME_THREAD_SAFE_ALLOC) && NEWOS_RUNTIME_THREAD_SAFE_ALLOC
-#define NEWOS_RUNTIME_ALLOC_LOCK NEWOS_RUNTIME_ALLOC_LOCK_ATOMIC
+/* Byte-aligned aliasing loads let the compiler choose legal instructions
+   even on strict-alignment targets. Volatile stores avoid libc recursion. */
+#if defined(NEWOS_HAVE_ALIAS_WORDS)
+typedef size_t RtWord NEWOS_UNALIGNED_ALIAS;
 #else
-#define NEWOS_RUNTIME_ALLOC_LOCK NEWOS_RUNTIME_ALLOC_LOCK_NONE
-#endif
-#endif
-
-#if NEWOS_RUNTIME_ALLOC_LOCK == NEWOS_RUNTIME_ALLOC_LOCK_PTHREAD && defined(NEWOS_HAVE_PTHREAD) && NEWOS_HAVE_PTHREAD
-#include <pthread.h>
-#define RT_ALLOC_LOCK_PTHREAD 1
-#else
-#define RT_ALLOC_LOCK_PTHREAD 0
+typedef unsigned char RtWord;
 #endif
 
 #define RT_ALIGN ((size_t)16U)
@@ -95,47 +63,6 @@ static size_t rt_large_cache_bytes;
 static size_t rt_large_cache_count;
 #endif
 
-#if RT_ALLOC_LOCK_PTHREAD
-static pthread_mutex_t rt_alloc_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static void rt_alloc_lock(void) {
-    (void)pthread_mutex_lock(&rt_alloc_mutex);
-}
-
-static void rt_alloc_unlock(void) {
-    (void)pthread_mutex_unlock(&rt_alloc_mutex);
-}
-#elif NEWOS_RUNTIME_ALLOC_LOCK == NEWOS_RUNTIME_ALLOC_LOCK_ATOMIC
-static volatile int rt_alloc_atomic_lock;
-
-static void rt_alloc_lock(void) {
-    while (__atomic_exchange_n(&rt_alloc_atomic_lock, 1, __ATOMIC_ACQUIRE) != 0) {
-        while (__atomic_load_n(&rt_alloc_atomic_lock, __ATOMIC_RELAXED) != 0) {
-        }
-    }
-}
-
-static void rt_alloc_unlock(void) {
-    __atomic_store_n(&rt_alloc_atomic_lock, 0, __ATOMIC_RELEASE);
-}
-#elif NEWOS_RUNTIME_ALLOC_LOCK == NEWOS_RUNTIME_ALLOC_LOCK_PLATFORM
-static PlatformMutex rt_alloc_mutex;
-
-static void rt_alloc_lock(void) {
-    platform_mutex_lock(&rt_alloc_mutex);
-}
-
-static void rt_alloc_unlock(void) {
-    platform_mutex_unlock(&rt_alloc_mutex);
-}
-#else
-static void rt_alloc_lock(void) {
-}
-
-static void rt_alloc_unlock(void) {
-}
-#endif
-
 static size_t rt_align_up(size_t value, size_t alignment) {
     if (value > ((size_t)-1) - (alignment - 1U)) return 0;
     return (value + alignment - 1U) & ~(alignment - 1U);
@@ -152,7 +79,7 @@ static int rt_mul_overflow(size_t left, size_t right, size_t *out) {
 }
 
 static unsigned int rt_class_for_size(size_t size) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(NEWOS_HAVE_CLZ)
     /* Classes double from 16 bytes. Count the bits in (size - 1) / 16. */
     unsigned int units = (unsigned int)((size - 1U) >> 4);
     return units ? (unsigned int)(sizeof(units) * 8U) - (unsigned int)__builtin_clz(units) : 0U;
@@ -236,36 +163,24 @@ static int rt_large_cache_put(RtHeapBlock *block) {
 #endif
 }
 
-/* Byte-aligned aliasing loads let the compiler choose legal instructions
-   even on strict-alignment targets. Volatile stores avoid libc recursion. */
-#if defined(__GNUC__) || defined(__clang__) || defined(__NCC_UNALIGNED_WORD__)
-typedef size_t RtWord __attribute__((__aligned__(1), __may_alias__));
-#else
-typedef unsigned char RtWord;
-#endif
-
-#if defined(RT_SSE2_MEMORY)
-typedef X86Bytes RtCopyLane;
-#else
-typedef RtWord RtCopyLane;
-#endif
+typedef PLATFORM_COPY_LANE RtCopyLane;
 
 static void *rt_copy_forward(void *dst, const void *src, size_t count) {
-#if defined(RT_SSE2_MEMORY)
-    return x86_copy_forward(dst, src, count);
+#if defined(PLATFORM_COPY_FORWARD)
+    return PLATFORM_COPY_FORWARD(dst, src, count);
 #else
     volatile unsigned char *out = (volatile unsigned char *)dst;
     const volatile unsigned char *in = (const volatile unsigned char *)src;
 
-#if defined(RT_VECTOR_MEMORY)
+#if defined(PLATFORM_COPY64)
     while (count >= 64U) {
-        aarch64_copy64(out, in);
+        PLATFORM_COPY64(out, in);
         out += 64U;
         in += 64U;
         count -= 64U;
     }
     if (count >= 32U) {
-        aarch64_copy32(out, in);
+        PLATFORM_COPY32(out, in);
         out += 32U;
         in += 32U;
         count -= 32U;
@@ -305,13 +220,8 @@ void *memcpy(void *dst, const void *src, size_t count) {
 int memcmp(const void *left, const void *right, size_t count) {
     const unsigned char *left_bytes = (const unsigned char *)left;
     const unsigned char *right_bytes = (const unsigned char *)right;
-#if defined(RT_VECTOR_MEMORY)
-    if (count >= 16U) {
-        if (*left_bytes != *right_bytes) return (int)*left_bytes - (int)*right_bytes;
-        return aarch64_compare_bytes(left_bytes, right_bytes, count);
-    }
-#elif defined(RT_SSE2_MEMORY)
-    if (count >= 16U) return x86_compare_bytes(left_bytes, right_bytes, count);
+#if defined(PLATFORM_COMPARE_BYTES)
+    if (count >= 16U) return PLATFORM_COMPARE_BYTES(left_bytes, right_bytes, count);
 #endif
     size_t index = 0;
     while (count - index >= sizeof(RtWord) &&
@@ -327,10 +237,8 @@ int memcmp(const void *left, const void *right, size_t count) {
 
 size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
     const unsigned char *p = data;
-#if defined(RT_VECTOR_MEMORY)
-    if (length >= 16U) return aarch64_skip_pair(p, length, byte, byte);
-#elif defined(RT_SSE2_MEMORY)
-    if (length >= 16U) return x86_find_byte(p, length, byte);
+#if defined(PLATFORM_FIND_BYTE)
+    if (length >= 16U) return PLATFORM_FIND_BYTE(p, length, byte);
 #endif
     const size_t ones = (size_t)-1 / 255U;
     size_t i = 0;
@@ -344,8 +252,8 @@ size_t rt_find_byte(const void *data, size_t length, unsigned char byte) {
 }
 
 void *memset(void *buffer, int byte_value, size_t count) {
-#if defined(RT_SSE2_MEMORY)
-    x86_fill(buffer, (unsigned char)byte_value, count);
+#if defined(PLATFORM_FILL)
+    PLATFORM_FILL(buffer, (unsigned char)byte_value, count);
 #else
     volatile unsigned char *out = (volatile unsigned char *)buffer;
     unsigned char value = (unsigned char)byte_value;
@@ -379,8 +287,8 @@ void *memmove(void *dst, const void *src, size_t count) {
     if (out == in || count == 0U) return dst;
     if ((uintptr_t)out - (uintptr_t)in >= count) return rt_copy_forward(dst, src, count);
 
-#if defined(RT_SSE2_MEMORY)
-    if (count >= 1024U) count = x86_move_backward_bulk(dst, src, count);
+#if defined(PLATFORM_MOVE_BACKWARD_BULK)
+    if (count >= 1024U) count = PLATFORM_MOVE_BACKWARD_BULK(dst, src, count);
 #endif
     out += count;
     in += count;
@@ -591,10 +499,7 @@ static void *rt_arena_bump(RtArenaBlock *block, size_t size) {
     return block->data + offset;
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static void *rt_arena_advance(RtArena *arena, size_t size) {
+static NEWOS_NOINLINE void *rt_arena_advance(RtArena *arena, size_t size) {
     RtArenaBlock *block;
     if (arena->current) {
         size_t gap = arena->current->size - arena->current->used;
@@ -652,8 +557,8 @@ void *rt_arena_alloc_array(RtArena *arena, size_t count, size_t item_size) {
 
 static void rt_sort_swap(unsigned char *left, unsigned char *right, size_t item_size) {
     if (left == right) return;
-#if defined(__GNUC__) || defined(__clang__)
-    typedef uint32_t Word32 __attribute__((__aligned__(1), __may_alias__));
+#if defined(NEWOS_HAVE_ALIAS_WORDS)
+    typedef uint32_t Word32 NEWOS_UNALIGNED_ALIAS;
     if (item_size == sizeof(Word32)) {
         Word32 tmp = *(Word32 *)left;
         *(Word32 *)left = *(Word32 *)right;

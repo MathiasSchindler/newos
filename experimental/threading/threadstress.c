@@ -8,11 +8,7 @@
 #define STRESS_SLOT_STRIDE 8U
 #define STRESS_ERROR_RESULT 17
 
-#if defined(__GNUC__) || defined(__clang__)
-#define STRESS_NOINLINE __attribute__((noinline))
-#else
-#define STRESS_NOINLINE
-#endif
+#include "../../src/platform/common/compiler_features.h"
 
 typedef struct {
     unsigned int iterations;
@@ -228,7 +224,7 @@ static unsigned long long sum_slots(const unsigned long long *slots) {
     return value;
 }
 
-static STRESS_NOINLINE int range_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int range_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
     RangeStress *stress = (RangeStress *)arg;
     unsigned long long *count_slot = slot_for_worker(stress->counts, worker_index);
     unsigned long long *hash_slot = slot_for_worker(stress->hashes, worker_index);
@@ -246,7 +242,7 @@ static STRESS_NOINLINE int range_body(size_t begin, size_t end, unsigned int wor
     return 0;
 }
 
-static STRESS_NOINLINE int task_body(unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int task_body(unsigned int worker_index, void *arg) {
     TaskStress *task = (TaskStress *)arg;
     unsigned long long value = task->seed;
     unsigned int round;

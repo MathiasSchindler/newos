@@ -1,5 +1,6 @@
 #include "runtime.h"
 #include "tool_util.h"
+#include "../platform/common/compiler_features.h"
 #include "../platform/common/string_scan.h"
 
 #define TOOL_REGEX_MAX_CAPTURES 32U
@@ -1082,10 +1083,7 @@ int tool_regex_prepare(ToolRegexPattern *prepared, const char *pattern) {
 }
 
 /* Keep the capture frame and backtracking budget off the literal path. */
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-static int tool_regex_match_slow(const ToolRegexPattern *prepared, const char *text, size_t search_start,
+static NEWOS_NOINLINE int tool_regex_match_slow(const ToolRegexPattern *prepared, const char *text, size_t search_start,
                                  size_t *start_out, size_t *end_out, ToolRegexCaptures *captures_out) {
     size_t pos = search_start;
     const char *pattern = prepared->pattern;

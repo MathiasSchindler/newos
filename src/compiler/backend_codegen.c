@@ -392,6 +392,11 @@ static int prescan_ir(BackendState *state, const CompilerIr *ir) {
                         fn->arm_scalar_leaf = 0;
                 }
                 if (arm_allocate_function(state, fn, i + 1, j)) return -1;
+                if (!fn->global && !(ir->disabled_optimizations & COMPILER_DISABLE_INLINE) &&
+                    (arm_neon_type(fn->return_type) || fn->signature[0] == 'V')) {
+                    fn->arm_leaf = &ir->instructions[i+1];
+                    fn->arm_leaf_length = j - i - 1;
+                }
             }
             continue;
         }
@@ -1014,6 +1019,19 @@ static int emit_decl_instruction(BackendState *state, const IrInstruction *op) {
         int stack_offset = 0;
         int stack_width = 8;
         int small = object_by_value_param ? arm_small_object(state, type_text) : 0;
+        if (backend_is_aarch64(state) && arm_neon_type(type_text)) {
+            int reg = state->xmm_param_count++;
+            ++state->param_count;
+            if (reg >= 8) {
+                backend_set_error(state->backend, "stack-passed AArch64 vector parameter is not supported");
+                return -1;
+            }
+            if (source_param_index >= 0 && source_param_index < 64 &&
+                (function_info->unused_param_mask & (1ULL << source_param_index))) return 0;
+            if (allocate_local(state, name, type_text, 16, 1, 0, 0, 1) ||
+                emit_local_address(state, state->locals[find_local(state, name)].offset, "x10")) return -1;
+            return arm_vector(state, V_STR, reg, 10, 0);
+        }
         if (small) {
             int on_stack = index >= 8 || (small > 8 && index == 7);
             if (on_stack) {
@@ -1476,7 +1494,8 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
         }
 
         if (backend_is_aarch64(&state) && (op->op == IR_STORE || op->op == IR_EVAL) &&
-            op->calls && text_contains(op->expression, "__builtin_neon_")) {
+            op->calls && (text_contains(op->expression, "__builtin_neon_") ||
+                          (op->op == IR_STORE && arm_neon_type(lookup_name_type_text(&state, op->name))))) {
             int handled = arm_neon_statement(&state, op);
             if (handled < 0) {
                 backend_set_error_with_line(backend, "invalid AArch64 vector expression", line);
@@ -1603,6 +1622,22 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
             continue;
         }
 
+        if (starts_with(line, "asm-memory")) {
+            if (!backend_is_aarch64(&state)) {
+                backend_set_error(backend, "vector load inline asm requires AArch64");
+                return -1;
+            }
+            arm_forget_values(&state);
+            continue;
+        }
+        if (starts_with(line, "asm-yield")) {
+            if (!backend_is_aarch64(&state)) {
+                backend_set_error(backend, "yield inline asm requires AArch64");
+                return -1;
+            }
+            if (arm_fixed(&state, 0xd503203fU, "yield")) return -1;
+            continue;
+        }
         if (starts_with(line, "asm-pause")) {
             backend_invalidate_block_cache(&state);
             if (backend_is_aarch64(&state)) {
@@ -1626,7 +1661,15 @@ static int emit_unit(CompilerBackend *backend, const CompilerIr *ir, int fd, RtA
         if (op->op == IR_RETURN) {
             const char *expr = op->expression ? op->expression : "";
             int normalized = 0;
-            if (function_returns_object(&state, state.current_function)) {
+            if (backend_is_aarch64(&state) && arm_neon_type(function_return_type(&state, state.current_function))) {
+                ExprParser p;
+                expr_begin_range(&p, &state, range);
+                if (arm_neon_value(&p, 16) || p.current.kind != EXPR_TOKEN_EOF ||
+                    arm_vector(&state, V_ORR, 0, 16, 16)) {
+                    backend_set_error_with_line(backend, "invalid AArch64 vector return", line);
+                    return -1;
+                }
+            } else if (function_returns_object(&state, state.current_function)) {
                 if (expr[0] != '\0') {
                     const char *return_type = function_return_type(&state, state.current_function);
                     int return_bytes = decl_slot_size(&state, return_type);

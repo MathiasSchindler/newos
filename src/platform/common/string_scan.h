@@ -2,6 +2,7 @@
 #define NEWOS_PLATFORM_STRING_SCAN_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || __has_feature(memory_sanitizer)
@@ -9,13 +10,13 @@
 #endif
 #endif
 
-#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__NCC_NEON__)) && \
+#if defined(NEWOS_HAVE_NEON_BYTES) && \
     !defined(__ARM_FEATURE_MEMORY_TAGGING) && !defined(__SANITIZE_ADDRESS__) && \
     !defined(NEWOS_CHECKED_STRINGS) && !defined(NEWOS_STRING_DISABLE_NEON)
 #include "../../arch/aarch64/string_scan.h"
 #define platform_string_span aarch64_string_span
 #define platform_string_compare aarch64_string_compare
-#elif defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
+#elif defined(NEWOS_HAVE_SSE2) && \
     !defined(__SANITIZE_ADDRESS__) && !defined(NEWOS_CHECKED_STRINGS) && !defined(NEWOS_STRING_DISABLE_SSE2)
 #include "../../arch/x86_64/scan.h"
 #define platform_ascii_record_span x86_ascii_record_span

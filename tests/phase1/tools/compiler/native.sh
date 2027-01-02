@@ -396,6 +396,17 @@ EOF
         "$WORK_DIR/check_memory.o" "$WORK_DIR/memory.o" -o "$WORK_DIR/check_memory"
     assert_command_succeeds "$WORK_DIR/check_memory"
 
+    neon="$ROOT_DIR/tests/compiler/arm64_neon.c"
+    cc -O2 -DCHECK_NEON -c "$neon" -o "$WORK_DIR/neon_ref.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -fno-inline -c "$neon" -o "$WORK_DIR/neon_abi.o"
+    cc "$WORK_DIR/neon_ref.o" "$WORK_DIR/neon_abi.o" -o "$WORK_DIR/neon_abi"
+    assert_command_succeeds "$WORK_DIR/neon_abi"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -fno-inline -c \
+        "$ROOT_DIR/src/shared/runtime/memory.c" -o "$WORK_DIR/memory_calls.o"
+    "$TEST_BIN_DIR/ncc" --strict-integrated -nostdlib -Wl,--entry=_main \
+        "$WORK_DIR/check_memory.o" "$WORK_DIR/memory_calls.o" -o "$WORK_DIR/check_memory_calls"
+    assert_command_succeeds "$WORK_DIR/check_memory_calls"
+
     "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -S "$ROOT_DIR/src/tools/base64.c" -o "$WORK_DIR/base64.s"
     "$TEST_BIN_DIR/ncc" --strict-integrated -ffreestanding -c "$ROOT_DIR/src/tools/base64.c" -o "$WORK_DIR/base64.o"
     "$TEST_BIN_DIR/ncc" --strict-integrated -c "$WORK_DIR/base64.s" -o "$WORK_DIR/base64-asm.o"

@@ -2,8 +2,9 @@
 #define NEWOS_PLATFORM_COMMON_TR_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_TR_DISABLE_NEON)
+#if defined(NEWOS_HAVE_NEON_BYTES) && !defined(NEWOS_TR_DISABLE_NEON)
 #include "../../arch/aarch64/tr.h"
 #define NEWOS_TR_NEON 1
 #endif

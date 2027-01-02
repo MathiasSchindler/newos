@@ -2,10 +2,11 @@
 #define NEWOS_PLATFORM_COMMON_BASE64_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
 static const unsigned char BASE64_ALPHABET[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-#if defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_BASE64_DISABLE_NEON)
+#if defined(NEWOS_HAVE_NEON_BYTES) && !defined(NEWOS_BASE64_DISABLE_NEON)
 #include "../../arch/aarch64/base64.h"
 #define NEWOS_BASE64_NEON 1
 #else

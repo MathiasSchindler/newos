@@ -2,9 +2,9 @@
 #define NEWOS_PLATFORM_CRC32_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
-#if defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(NEWOS_DISABLE_PCLMUL)
+#if defined(NEWOS_HAVE_SSE2) && !defined(NEWOS_DISABLE_PCLMUL)
 #include "../../arch/x86_64/crc32.h"
 #define PLATFORM_CRC32_FOLD x86_crc32_fold
 #endif

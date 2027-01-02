@@ -18,14 +18,17 @@ if [[ -z "${NEWLINKER_CC:-}" ]]; then
     NEWLINKER_CC=cc
   fi
 fi
-NEWLINKER_CC_VERSION=$("$NEWLINKER_CC" --version 2>/dev/null || true)
+NEWLINKER_FAMILY=$(sh scripts/compiler-family.sh "$NEWLINKER_CC") || {
+  echo "Cannot identify compiler: $NEWLINKER_CC" >&2
+  exit 1
+}
 NEWLINKER_IS_NCC=0
-if printf '%s\n' "$NEWLINKER_CC_VERSION" | grep -qi '^ncc\|newos.*ncc'; then
+if [[ "$NEWLINKER_FAMILY" == ncc ]]; then
   NEWLINKER_TARGET_FLAGS=(--target linux-x86_64)
   NEWLINKER_NO_ADDRSIG_FLAGS=()
   NEWLINKER_IS_GCC=0
   NEWLINKER_IS_NCC=1
-elif printf '%s\n' "$NEWLINKER_CC_VERSION" | grep -qi clang; then
+elif [[ "$NEWLINKER_FAMILY" == clang ]]; then
   NEWLINKER_TARGET_FLAGS=(-target x86_64-unknown-linux-elf)
   NEWLINKER_NO_ADDRSIG_FLAGS=(-fno-addrsig)
   NEWLINKER_IS_GCC=0

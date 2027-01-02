@@ -3,10 +3,9 @@
 
 #include <stddef.h>
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#endif
+#include "../../platform/common/compiler_features.h"
+
+NEWOS_EXTENSION_BEGIN
 
 typedef size_t usize;
 typedef unsigned char u8;
@@ -877,6 +876,4 @@ int x25519_scalarmult_base(u8 out[32], const u8 scalar[32]) {
 
 #endif
 
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
+NEWOS_EXTENSION_END

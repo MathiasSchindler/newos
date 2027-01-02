@@ -11,11 +11,7 @@
 #define THREADBENCH_SLOT_STRIDE 8U
 #define THREADBENCH_U64_MAX_DIV_1E9 18446744073ULL
 
-#if defined(__GNUC__) || defined(__clang__)
-#define THREADBENCH_NOINLINE __attribute__((noinline))
-#else
-#define THREADBENCH_NOINLINE
-#endif
+#include "../../src/platform/common/compiler_features.h"
 
 typedef struct {
     size_t items;
@@ -223,7 +219,7 @@ static int parse_options(int argc, char **argv, BenchOptions *options) {
     return 0;
 }
 
-static THREADBENCH_NOINLINE int mix_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int mix_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
     RangeState *state = (RangeState *)arg;
     unsigned long long *slot = slot_for_worker(state->slots, worker_index);
     unsigned long long acc = *slot;
@@ -242,7 +238,7 @@ static THREADBENCH_NOINLINE int mix_body(size_t begin, size_t end, unsigned int 
     return 0;
 }
 
-static THREADBENCH_NOINLINE int memory_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int memory_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
     RangeState *state = (RangeState *)arg;
     unsigned long long *slot = slot_for_worker(state->slots, worker_index);
     unsigned long long acc = *slot;
@@ -262,14 +258,14 @@ static THREADBENCH_NOINLINE int memory_body(size_t begin, size_t end, unsigned i
     return 0;
 }
 
-static THREADBENCH_NOINLINE int overhead_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int overhead_body(size_t begin, size_t end, unsigned int worker_index, void *arg) {
     RangeState *state = (RangeState *)arg;
 
     *slot_for_worker(state->slots, worker_index) += (unsigned long long)(end - begin);
     return 0;
 }
 
-static THREADBENCH_NOINLINE int task_body(unsigned int worker_index, void *arg) {
+static NEWOS_NOINLINE int task_body(unsigned int worker_index, void *arg) {
     TaskArg *task = (TaskArg *)arg;
     unsigned long long value = task->seed;
     unsigned int round;

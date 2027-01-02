@@ -2,13 +2,13 @@
 #define NEWOS_PLATFORM_COMMON_GREP_H
 
 #include "runtime.h"
+#include "../../arch/features.h"
 
-#if defined(__aarch64__) && !defined(__AARCH64EB__) && (defined(__ARM_NEON) || defined(__ARM_NEON__) || defined(__NCC_NEON__)) && !defined(NEWOS_GREP_DISABLE_NEON)
+#if defined(NEWOS_HAVE_NEON_BYTES) && !defined(NEWOS_GREP_DISABLE_NEON)
 #include "../../arch/aarch64/grep.h"
 #define NEWOS_GREP_NEON 1
 #else
-#if defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__)) && \
-    !defined(NEWOS_GREP_DISABLE_SSE2)
+#if defined(NEWOS_HAVE_SSE2) && !defined(NEWOS_GREP_DISABLE_SSE2)
 #include "../../arch/x86_64/scan.h"
 #define NEWOS_GREP_SSE2 1
 #endif
@@ -27,7 +27,7 @@ static inline size_t platform_grep_skip(const char *data, size_t n, unsigned cha
     size_t i = 0;
     while (n - i >= 8U) {
         unsigned long long v;
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(NEWOS_HAVE_MEMORY_BUILTINS)
         __builtin_memcpy(&v, p + i, 8U);
 #else
         memcpy(&v, p + i, 8U);

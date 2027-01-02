@@ -754,6 +754,7 @@ int parse_declarator(CompilerParser *parser, CompilerDeclarator *declarator, int
 static char parameter_class(const CompilerType *type) {
     if (type->pointer_depth || type->is_array || type->is_function) return 'p';
     if (type->base == COMPILER_BASE_DOUBLE) return 'd';
+    if (type->base == COMPILER_BASE_STRUCT && parser_vector_tag(type->aggregate_name)) return 'V';
     if (type->base == COMPILER_BASE_STRUCT || type->base == COMPILER_BASE_UNION) return 'a';
     if (type->is_bool) return 'b';
     if (type->scalar_bytes == 1) return type->is_unsigned ? 'C' : 'c';

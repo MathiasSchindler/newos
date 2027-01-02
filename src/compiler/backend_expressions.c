@@ -29,7 +29,6 @@ static int expr_parse_equality(ExprParser *parser);
 static int expr_parse_bitand(ExprParser *parser);
 static int expr_parse_bitxor(ExprParser *parser);
 static int expr_parse_bitor(ExprParser *parser);
-static int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name);
 static int emit_cleanup_call_arguments(BackendState *state, int arg_count);
 static int emit_indirect_postfix_call(ExprParser *parser, int current_is_address, int byte_sized);
 
@@ -763,7 +762,12 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
         expr_value_type(&type_snapshot, argument_type, 1);
     }
 
-    if (wide_mask & 1ULL) {
+    int vector = backend_is_aarch64(parser->state) && *signature == 'V';
+    if (vector) {
+        if (arm_neon_value(parser, 16) ||
+            arm_immediate(parser->state, A64_SUB, 1, ARM_SP, ARM_SP, 16) ||
+            arm_vector(parser->state, V_STR, 16, ARM_SP, 0)) return -1;
+    } else if (wide_mask & 1ULL) {
         if (backend_is_aarch64(parser->state) && !backend_is_darwin(parser->state) && (max_arg_count & 1)) {
             if (push_argument(parser->state)) return -1;
             ++slots;
@@ -784,7 +788,7 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
         }
     } else if (emit_scalar_argument(parser, *signature, argument_type)) return -1;
 
-    if (push_argument(parser->state) != 0) {
+    if (!vector && push_argument(parser->state) != 0) {
         return -1;
     }
 
@@ -806,13 +810,14 @@ static int expr_parse_call_arguments(ExprParser *parser, int *arg_count_out, int
         if (object_bytes > 8 || (object_bytes == 4 && backend_is_darwin(parser->state)))
             sizes[0] = object_bytes;
         if (object_bytes == 12 && backend_is_darwin(parser->state)) sizes[1] = 4;
-        if (object_argument && !object_bytes) {
+        if (vector) sizes[0] = 16;
+        else if (object_argument && !object_bytes) {
             int bytes = lookup_aggregate_size(parser->state, argument_type);
             if (bytes > 0) sizes[0] = -bytes;
         }
     }
     *double_mask_out = (tail_double_mask << slots) |
-                       (type_is_double_scalar(argument_type) ? 1ULL : 0ULL);
+                       (vector || type_is_double_scalar(argument_type) ? 1ULL : 0ULL);
     return 0;
 }
 
@@ -1292,7 +1297,7 @@ static int emit_call_symbol(BackendState *state, const char *name) {
     return emit_instruction(state, line);
 }
 
-static int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name) {
+int emit_named_call(ExprParser *parser, const char *name, const char *object_target_name) {
     int arg_count = 0;
     int sizes[32];
     unsigned long long double_mask = 0ULL;
@@ -1327,6 +1332,16 @@ static int emit_named_call(ExprParser *parser, const char *name, const char *obj
         if (backend_is_aarch64(parser->state) && !returns_object && !wide && *signature) {
             direct = arm_direct_arguments(parser, signature);
             if (direct < 0) return -1;
+            if (!direct && *signature == 'V' && !signature[1]) {
+                int reduced = arm_neon_reduction(parser, name);
+                if (reduced < 0) return -1;
+                if (reduced) {
+                    if (expr_expect_punct(parser, ")") || arm_resume_operands(parser->state, saved)) return -1;
+                    return expr_parse_postfix_suffixes(parser, 0, 0, 0, return_type);
+                }
+                if (arm_neon_value(parser, 16) || arm_vector(parser->state, V_ORR, 0, 16, 16)) return -1;
+                direct = 1;
+            }
             if (!direct && !signature[1] && parameter_type(*signature)) {
                 /* A single scalar result already occupies x0, even after a nested call. */
                 ExprParser probe = *parser;
@@ -1525,6 +1540,17 @@ static int expr_parse_primary(ExprParser *parser) {
         }
 
         if (parser->current.kind == EXPR_TOKEN_PUNCT && names_equal(parser->current.text, "(")) {
+            if (backend_is_aarch64(parser->state) && (names_equal(name, "__builtin_ctzll") ||
+                names_equal(name, "__builtin_clz") || names_equal(name, "__builtin_bswap64"))) {
+                expr_next(parser);
+                if (expr_parse_assignment(parser) || expr_expect_punct(parser, ")")) return -1;
+                if (names_equal(name, "__builtin_bswap64")) return arm_vector(parser->state, V_REV, 0, 0, 0);
+                if (names_equal(name, "__builtin_clz")) return arm_vector(parser->state, V_CLZ_W, 0, 0, 0);
+                if (arm_vector(parser->state, V_RBIT, 0, 0, 0)) return -1;
+                return arm_vector(parser->state, V_CLZ, 0, 0, 0);
+            }
+            if (names_equal(name, "__builtin_memcpy") || names_equal(name, "__builtin_memset"))
+                return emit_named_call(parser, name + 10, 0);
             if (find_local(parser->state, name) < 0 && find_global(parser->state, name) < 0 &&
                 (is_function_name(parser->state, name) || find_constant(parser->state, name) < 0)) {
                 int atomic_builtin = emit_atomic_address_value_builtin(parser, name);

@@ -11,19 +11,13 @@
 #include "source.h"
 #include "source_manifest.h"
 #include "tool_util.h"
+#include "../platform/common/compiler_features.h"
 
 #define COMPILER_MAX_OPTION_DEFINES 32
 #define COMPILER_MAX_INPUT_FILES 256
 #define COMPILER_MAX_EXTRA_LINK_ARGS 32
 #define COMPILER_MAX_LINK_ARGS (COMPILER_MAX_INPUT_FILES * 4 + 64)
 #define COMPILER_LTO_MAX_TRACKED_NAMES 1024
-
-/* Keep large per-mode scratch frames off unrelated command paths. */
-#if defined(__GNUC__) || defined(__clang__)
-#define DRIVER_NOINLINE __attribute__((noinline))
-#else
-#define DRIVER_NOINLINE
-#endif
 
 typedef enum {
     COMPILER_LTO_BUILD_OK = 0,
@@ -1316,7 +1310,7 @@ static int can_use_native_static_linker(const CompilerOptions *options) {
     return options->no_stdlib && (options->static_link || options->target == COMPILER_TARGET_MACOS_AARCH64);
 }
 
-static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *options) {
+static NEWOS_NOINLINE int link_executable_output_native(const CompilerOptions *options) {
     char derived_output_path[COMPILER_PATH_CAPACITY];
     char temp_paths[COMPILER_MAX_INPUT_FILES][COMPILER_PATH_CAPACITY];
     const char *object_paths[COMPILER_MAX_INPUT_FILES];
@@ -1409,7 +1403,7 @@ static DRIVER_NOINLINE int link_executable_output_native(const CompilerOptions *
     return 0;
 }
 
-static DRIVER_NOINLINE int link_executable_output(const CompilerOptions *options) {
+static NEWOS_NOINLINE int link_executable_output(const CompilerOptions *options) {
     char derived_output_path[COMPILER_PATH_CAPACITY];
     char temp_paths[COMPILER_MAX_INPUT_FILES][COMPILER_PATH_CAPACITY];
     const char *output_path = pick_link_output_path(options, derived_output_path, sizeof(derived_output_path));
@@ -1828,7 +1822,7 @@ static int configure_preprocessor(CompilerPreprocessor *preprocessor, const Comp
     return 0;
 }
 
-static DRIVER_NOINLINE int emit_preprocessed_output(const CompilerOptions *options) {
+static NEWOS_NOINLINE int emit_preprocessed_output(const CompilerOptions *options) {
     CompilerPreprocessor preprocessor;
     CompilerSource source;
     int out_fd = 1;
@@ -1926,7 +1920,7 @@ static int write_token(int fd, const CompilerToken *token) {
     return rt_write_char(fd, '\n');
 }
 
-static DRIVER_NOINLINE int dump_tokens(const CompilerOptions *options) {
+static NEWOS_NOINLINE int dump_tokens(const CompilerOptions *options) {
     CompilerPreprocessor preprocessor;
     static CompilerSource source;
     CompilerLexer lexer;
@@ -2161,7 +2155,7 @@ static int copy_manifest_path(const char *start, const char *end, char *buffer, 
     return 0;
 }
 
-static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *options) {
+static NEWOS_NOINLINE int compile_manifest_inputs(const CompilerOptions *options) {
     ToolRecordReader reader;
     char line[COMPILER_IR_LINE_CAPACITY];
     char input_path[COMPILER_PATH_CAPACITY];
@@ -2221,7 +2215,7 @@ static DRIVER_NOINLINE int compile_manifest_inputs(const CompilerOptions *option
     return status;
 }
 
-static DRIVER_NOINLINE int run_compiler(const CompilerOptions *options) {
+static NEWOS_NOINLINE int run_compiler(const CompilerOptions *options) {
     size_t i;
 
     if (options->compile_manifest_path != 0) {

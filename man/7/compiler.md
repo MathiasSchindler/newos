@@ -152,11 +152,21 @@ The AArch64 target defines `__NCC_NEON__` for the project's
 [integer intrinsic subset](../../src/arch/aarch64/ncc/arm_neon.h), not
 the full Arm ACLE. It supports local byte and halfword vectors, interleaved
 loads and stores, table lookups, masks, shifts, lane extraction and reductions
-used by the memory, string, grep, wc, tr and Base64 modules. Vector arguments
-and results across a public function ABI are not supported. The emitter
-uses caller-saved vector temporaries and rejects unsupported expressions
-and invalid shift or lane immediates. `-fno-vectorize` disables automatic
-vectorization and the project feature macro, not explicit intrinsics.
+used by the memory, string, grep, wc, tr and Base64 modules. Fixed 128-bit
+byte and halfword vector arguments share the AAPCS64 SIMD argument bank
+with floating-point arguments. Results use `v0`. Stack-passed vector
+parameters, tuple calls and a general vector ABI are outside this subset.
+Narrowed masks use a 64-bit carrier. Small single-load wrappers and
+zero-guarded trailing-zero reductions can inline; `-fno-inline` exercises
+the actual calls. The string scanner uses a constrained volatile Q-load
+assembly form, not general GNU assembly support. `-fno-vectorize` disables
+automatic vectorization and the project feature macro, not explicit intrinsics.
+
+The preprocessor rescans object-like aliases when they expand to a
+function-like macro followed by arguments. `__has_builtin` reports the
+available memory copy and fill builtins and, on AArch64, `__builtin_clz`,
+`__builtin_ctzll` and `__builtin_bswap64`. The compiler does not need to
+advertise a GCC or Clang version to use these paths.
 
 AArch64 clears nonvolatile local aggregates with paired stores and copies
 structures without introducing an external `memcpy` call. Large transfers

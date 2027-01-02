@@ -71,6 +71,30 @@ static int token_is_string_literal_text(const CompilerToken *token, const char *
     return rt_strncmp(token->start + 1, text, text_length) == 0;
 }
 
+/* A page-bounded string probe uses a single volatile Q load. Preserve both
+   operand bindings in the IR instead of discarding the output of the asm. */
+static int parse_vector_load(CompilerParser *parser) {
+    char dst[COMPILER_IR_NAME_CAPACITY], src[COMPILER_IR_NAME_CAPACITY];
+    if (advance(parser) || advance(parser) || expect_punct(parser, ":") ||
+        !token_is_string_literal_text(&parser->current, "=w") || advance(parser) ||
+        expect_punct(parser, "(") || expect_identifier(parser, dst, sizeof(dst), 0) ||
+        expect_punct(parser, ")") || expect_punct(parser, ":") ||
+        !token_is_string_literal_text(&parser->current, "r") || advance(parser) ||
+        expect_punct(parser, "(") || expect_identifier(parser, src, sizeof(src), 0) ||
+        expect_punct(parser, ")") || expect_punct(parser, ":") ||
+        !token_is_string_literal_text(&parser->current, "memory") || advance(parser) ||
+        expect_punct(parser, ")") || expect_punct(parser, ";")) {
+        set_error(parser, "unsupported vector load operands");
+        return -1;
+    }
+    char expr[COMPILER_IR_NAME_CAPACITY + 32] = "__builtin_neon_ld1(";
+    rt_copy_string(expr + rt_strlen(expr), sizeof(expr) - rt_strlen(expr), src);
+    rt_copy_string(expr + rt_strlen(expr), sizeof(expr) - rt_strlen(expr), ")");
+    if (emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-memory", "")) ||
+        emit_ir_status(parser, compiler_ir_emit_assign(&parser->ir, dst, expr))) return -1;
+    return emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-memory", ""));
+}
+
 int parse_statement(CompilerParser *parser) {
     if (current_is_punct(parser, "{")) {
         return parse_compound_statement(parser);
@@ -80,6 +104,7 @@ int parse_statement(CompilerParser *parser) {
         (token_text_equals(&parser->current, "__asm__") || token_text_equals(&parser->current, "__asm"))) {
         int is_syscall_asm = 0;
         int is_pause_asm = 0;
+        int is_yield_asm = 0;
         if (advance(parser) != 0) {
             return -1;
         }
@@ -95,6 +120,8 @@ int parse_statement(CompilerParser *parser) {
             }
             is_syscall_asm = token_is_string_literal_text(&template_token, "syscall");
             is_pause_asm = token_is_string_literal_text(&template_token, "pause");
+            is_yield_asm = token_is_string_literal_text(&template_token, "yield");
+            if (token_is_string_literal_text(&template_token, "ldr %q0, [%1]")) return parse_vector_load(parser);
         }
         if (skip_balanced_group(parser, "(", ")") != 0 || expect_punct(parser, ";") != 0) {
             return -1;
@@ -105,6 +132,7 @@ int parse_statement(CompilerParser *parser) {
         if (is_pause_asm && emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-pause", "")) != 0) {
             return -1;
         }
+        if (is_yield_asm && emit_ir_status(parser, compiler_ir_emit_note(&parser->ir, "asm-yield", ""))) return -1;
         return 0;
     }
 

@@ -2,9 +2,9 @@
 #define NEWOS_PLATFORM_SHA1_H
 
 #include <stddef.h>
+#include "../../arch/features.h"
 
-#if defined(__x86_64__) && defined(__SSE2__) && (defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 12)) && \
-    !defined(NEWOS_DISABLE_SHA_NI)
+#if defined(NEWOS_HAVE_SSE2) && defined(NEWOS_HAVE_EXTENDED_X86_TARGETS) && !defined(NEWOS_DISABLE_SHA_NI)
 #include "../../arch/x86_64/cpu.h"
 #include "../../arch/x86_64/sha1.h"
 static inline int platform_sha1_blocks(unsigned int *state, const unsigned char *data, size_t blocks) {

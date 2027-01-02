@@ -4,6 +4,10 @@
 #include "parser.h"
 #include "runtime.h"
 
+static inline int parser_vector_tag(const char *tag) {
+    return !rt_strcmp(tag, "__ncc_u8x16") || !rt_strcmp(tag, "__ncc_u16x8");
+}
+
 typedef struct {
     char name[COMPILER_TYPEDEF_NAME_CAPACITY];
     int is_function;

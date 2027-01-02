@@ -36,7 +36,7 @@ static int candidates(BackendState *s, BackendFunctionName *fn, size_t start, si
         int param = op->storage == IR_PARAM;
         int index = param ? params++ : locals++;
         int incoming = gp;
-        if (param && !names_equal(op->type, "double"))
+        if (param && !names_equal(op->type, "double") && !arm_neon_type(op->type))
             gp += arm_small_object(s, op->type) > 8 ? 2 : 1;
         if (index >= 64 || (param && (incoming >= 8 || fn->wide_param_mask)) || !eligible(ir, op)) continue;
         vars[count].param = param;

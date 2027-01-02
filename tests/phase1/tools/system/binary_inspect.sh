@@ -121,6 +121,12 @@ done
     printf '\100\000\000\000\000\000\000\000'
     printf '\000\020\000\000\000\000\000\000'
 } > "$WORK_DIR/expack_bad_phdr.elf"
+"$TEST_BIN_DIR/readelf" -l "$WORK_DIR/expack_bad_phdr.elf" > "$WORK_DIR/program_types"
+assert_file_contains "$WORK_DIR/program_types" 'LOAD off=0x0 ' "readelf did not name the load segment"
+cp "$WORK_DIR/expack_bad_phdr.elf" "$WORK_DIR/stack.elf"
+printf '\121\345\164\144' | dd of="$WORK_DIR/stack.elf" bs=1 seek=128 conv=notrunc 2>/dev/null
+"$TEST_BIN_DIR/readelf" -l "$WORK_DIR/stack.elf" > "$WORK_DIR/program_types"
+assert_file_contains "$WORK_DIR/program_types" 'GNU_STACK off=0x0 ' "readelf did not name the GNU stack segment"
 if "${TEST_BIN_DIR}/expack" --analyze "$WORK_DIR/expack_bad_phdr.elf" > "$WORK_DIR/expack_bad_phdr.out" 2> "$WORK_DIR/expack_bad_phdr.err"; then
     fail "expack should reject ELF files whose program headers are outside the reconstructed image"
 fi

@@ -1,10 +1,12 @@
 #ifndef NEWOS_NCC_ARM_NEON_H
 #define NEWOS_NCC_ARM_NEON_H
 
-/* Local storage and tuple layouts for the integer intrinsics used by newos.
-   These types are internal to a translation unit, not a vector call ABI. */
+/* The frontend recognizes the reserved 128-bit vector tags for AAPCS64.
+   Narrowed byte masks use a single 64-bit carrier. */
 typedef struct __ncc_u8x16 { unsigned char lanes[16]; } uint8x16_t;
 typedef struct __ncc_u16x8 { unsigned short lanes[8]; } uint16x8_t;
+typedef unsigned long long uint8x8_t;
+typedef unsigned long long uint64x1_t;
 typedef struct __ncc_u8x16x2 { uint8x16_t val[2]; } uint8x16x2_t;
 typedef struct __ncc_u8x16x3 { uint8x16_t val[3]; } uint8x16x3_t;
 typedef struct __ncc_u8x16x4 { uint8x16_t val[4]; } uint8x16x4_t;
@@ -44,5 +46,9 @@ typedef struct __ncc_u8x16x4 { uint8x16_t val[4]; } uint8x16x4_t;
 #define vmaxvq_u8 __builtin_neon_max
 #define vaddlvq_u16 __builtin_neon_sum
 #define vgetq_lane_u8 __builtin_neon_lane
+#define vshrn_n_u16 __builtin_neon_shrn
+#define vreinterpretq_u16_u8(x) x
+#define vreinterpret_u64_u8(x) x
+#define vget_lane_u64 __builtin_neon_lane64
 
 #endif

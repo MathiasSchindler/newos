@@ -2,11 +2,7 @@
 
 #include "../../arch/aarch64/macos/syscall.h"
 
-#if defined(__GNUC__) || defined(__clang__)
-#define NEWOS_PROFILER_NOINSTR __attribute__((no_instrument_function))
-#else
-#define NEWOS_PROFILER_NOINSTR
-#endif
+#include "../common/compiler_features.h"
 
 #define NEWOS_PROFILE_BUFFER_SIZE 65536U
 #define NEWOS_PROFILE_HOOK_THREADS 128U
@@ -34,34 +30,34 @@ static unsigned char newos_profile_hook_thread_active[NEWOS_PROFILE_HOOK_THREADS
 static size_t newos_profile_buffer_length;
 static char newos_profile_buffer[NEWOS_PROFILE_BUFFER_SIZE];
 
-static int newos_profile_streq(const char *left, const char *right) NEWOS_PROFILER_NOINSTR;
-static int newos_profile_text_is_disabled(const char *text) NEWOS_PROFILER_NOINSTR;
-static size_t newos_profile_strlen(const char *text) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_parse_uint(const char *text) NEWOS_PROFILER_NOINSTR;
-static int newos_profile_env_name_matches(const char *entry, const char *name) NEWOS_PROFILER_NOINSTR;
-static const char *newos_profile_getenv(const char *name) NEWOS_PROFILER_NOINSTR;
-static int newos_profile_open_write(const char *path) NEWOS_PROFILER_NOINSTR;
-static long newos_profile_write(int fd, const void *buffer, size_t size) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_counter_ticks(void) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_counter_frequency(void) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_time_ns(void) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_thread_id(void) NEWOS_PROFILER_NOINSTR;
-static unsigned long long newos_profile_event_limit(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_lock(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_unlock(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_hook_table_lock(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_hook_table_unlock(void) NEWOS_PROFILER_NOINSTR;
-static int newos_profile_skip_hook(void) NEWOS_PROFILER_NOINSTR;
-static int newos_profile_hook_enter(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_hook_exit(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_initialize(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_flush_locked(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_flush(void) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_append_char(char ch) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_append_cstr(const char *text) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_append_uint(unsigned long long value) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_append_hex(unsigned long long value) NEWOS_PROFILER_NOINSTR;
-static void newos_profile_event(const char *kind, void *function_address) NEWOS_PROFILER_NOINSTR;
+static int newos_profile_streq(const char *left, const char *right) NEWOS_NOINSTR;
+static int newos_profile_text_is_disabled(const char *text) NEWOS_NOINSTR;
+static size_t newos_profile_strlen(const char *text) NEWOS_NOINSTR;
+static unsigned long long newos_profile_parse_uint(const char *text) NEWOS_NOINSTR;
+static int newos_profile_env_name_matches(const char *entry, const char *name) NEWOS_NOINSTR;
+static const char *newos_profile_getenv(const char *name) NEWOS_NOINSTR;
+static int newos_profile_open_write(const char *path) NEWOS_NOINSTR;
+static long newos_profile_write(int fd, const void *buffer, size_t size) NEWOS_NOINSTR;
+static unsigned long long newos_profile_counter_ticks(void) NEWOS_NOINSTR;
+static unsigned long long newos_profile_counter_frequency(void) NEWOS_NOINSTR;
+static unsigned long long newos_profile_time_ns(void) NEWOS_NOINSTR;
+static unsigned long long newos_profile_thread_id(void) NEWOS_NOINSTR;
+static unsigned long long newos_profile_event_limit(void) NEWOS_NOINSTR;
+static void newos_profile_lock(void) NEWOS_NOINSTR;
+static void newos_profile_unlock(void) NEWOS_NOINSTR;
+static void newos_profile_hook_table_lock(void) NEWOS_NOINSTR;
+static void newos_profile_hook_table_unlock(void) NEWOS_NOINSTR;
+static int newos_profile_skip_hook(void) NEWOS_NOINSTR;
+static int newos_profile_hook_enter(void) NEWOS_NOINSTR;
+static void newos_profile_hook_exit(void) NEWOS_NOINSTR;
+static void newos_profile_initialize(void) NEWOS_NOINSTR;
+static void newos_profile_flush_locked(void) NEWOS_NOINSTR;
+static void newos_profile_flush(void) NEWOS_NOINSTR;
+static void newos_profile_append_char(char ch) NEWOS_NOINSTR;
+static void newos_profile_append_cstr(const char *text) NEWOS_NOINSTR;
+static void newos_profile_append_uint(unsigned long long value) NEWOS_NOINSTR;
+static void newos_profile_append_hex(unsigned long long value) NEWOS_NOINSTR;
+static void newos_profile_event(const char *kind, void *function_address) NEWOS_NOINSTR;
 
 static int newos_profile_streq(const char *left, const char *right) {
     size_t index = 0U;
@@ -383,10 +379,10 @@ static void newos_profile_event(const char *kind, void *function_address) {
     newos_profile_unlock();
 }
 
-void __cyg_profile_func_enter(void *this_fn, void *call_site) NEWOS_PROFILER_NOINSTR;
-void __cyg_profile_func_exit(void *this_fn, void *call_site) NEWOS_PROFILER_NOINSTR;
+void __cyg_profile_func_enter(void *this_fn, void *call_site) NEWOS_NOINSTR;
+void __cyg_profile_func_exit(void *this_fn, void *call_site) NEWOS_NOINSTR;
 
-void __cyg_profile_func_enter(void *this_fn, void *call_site) NEWOS_PROFILER_NOINSTR;
+void __cyg_profile_func_enter(void *this_fn, void *call_site) NEWOS_NOINSTR;
 void __cyg_profile_func_enter(void *this_fn, void *call_site) {
     (void)call_site;
     if (newos_profile_skip_hook()) return;
@@ -396,7 +392,7 @@ void __cyg_profile_func_enter(void *this_fn, void *call_site) {
     newos_profile_hook_exit();
 }
 
-void __cyg_profile_func_exit(void *this_fn, void *call_site) NEWOS_PROFILER_NOINSTR;
+void __cyg_profile_func_exit(void *this_fn, void *call_site) NEWOS_NOINSTR;
 void __cyg_profile_func_exit(void *this_fn, void *call_site) {
     (void)call_site;
     if (newos_profile_skip_hook()) return;

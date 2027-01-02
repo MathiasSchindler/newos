@@ -103,7 +103,10 @@ into a call to itself.
 On AArch64 the forward copy path uses 64-byte blocks followed by an
 optional 32-byte block and scalar tails. Each vector block loads its source
 before storing, so the same path handles overlapping moves toward lower
-addresses.
+addresses. The tuple loads and stores use the same Arm intrinsic interface
+with GCC, Clang and ncc. [memory_ops.h](../../src/platform/common/memory_ops.h)
+selects the available operations. Allocator locking is independent of that
+selection and lives in [allocator_lock.h](../../src/platform/common/allocator_lock.h).
 
 ### x86-64
 

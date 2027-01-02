@@ -34,7 +34,7 @@ typedef enum {
     V_AND, V_ORR, V_BIC, V_CMHS, V_TEST, V_SHL, V_ADD_B, V_SUB_B, V_ADD_D,
     V_NOT, V_DUP_H, V_PADAL, V_PADAL_D, V_SUM_H, V_MAX, V_ADDP_D, V_SHRN,
     V_SLI, V_EXT, V_LANE, V_LD3, V_LD4, V_ST3, V_ST4, V_TBL2, V_TBL4, V_TBX4,
-    V_RBIT, V_CLZ, V_UADDLP_S, V_LDUR, V_STUR, V_COUNT
+    V_RBIT, V_CLZ, V_UADDLP_S, V_LDUR, V_STUR, V_CLZ_W, V_REV, V_COUNT
 } ArmVectorOp;
 
 typedef struct { char name[7], dst[5], src[5]; unsigned bits; } ArmVectorForm;
@@ -42,6 +42,9 @@ extern const ArmVectorForm arm_vector_forms[];
 int arm_vector(BackendState *s, ArmVectorOp op, unsigned d, unsigned n, unsigned operand);
 int arm_neon_statement(BackendState *s, const IrInstruction *op);
 int arm_neon_scalar(ExprParser *p);
+int arm_neon_type(const char *type);
+int arm_neon_value(ExprParser *p, int reg);
+int arm_neon_reduction(ExprParser *p, const char *name);
 int arm_first_hit(BackendState *s, unsigned reg);
 int arm_scan_loop(BackendState *s, size_t first, size_t latch, const char *test);
 int arm_register(const char *name);

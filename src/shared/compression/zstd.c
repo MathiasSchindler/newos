@@ -1,6 +1,7 @@
 #include "compression/zstd.h"
 
 #include "runtime.h"
+#include "../../platform/common/compiler_features.h"
 
 #include <stdint.h>
 
@@ -235,7 +236,7 @@ const char *compression_zstd_backend_name(CompressionZstdBackend backend) {
 }
 
 static void compression_zstd_copy(unsigned char *dst, const unsigned char *src, size_t len) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(NEWOS_HAVE_MEMORY_BUILTINS)
     if (len != 0u) {
         __builtin_memcpy(dst, src, len);
     }
@@ -249,7 +250,7 @@ static void compression_zstd_copy(unsigned char *dst, const unsigned char *src, 
 }
 
 static void compression_zstd_fill(unsigned char *dst, unsigned char value, size_t len) {
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(NEWOS_HAVE_MEMORY_BUILTINS)
     if (len != 0u) {
         __builtin_memset(dst, (int)value, len);
     }

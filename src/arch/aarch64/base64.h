@@ -3,6 +3,7 @@
 
 #include <arm_neon.h>
 #include <stddef.h>
+#include "../../platform/common/compiler_features.h"
 
 typedef uint8x16x4_t PlatformBase64EncodeTable;
 
@@ -46,11 +47,7 @@ static inline size_t platform_base64_decode_bulk(const unsigned char *input, uns
         uint8x16x4_t q = vld4q_u8(input);
         uint8x16x3_t t;
         uint8x16_t combined = vdupq_n_u8(0);
-#if defined(__clang__)
-#pragma clang loop unroll(full)
-#elif defined(__GNUC__)
-#pragma GCC unroll 4
-#endif
+        NEWOS_UNROLL_FOUR
         for (unsigned int j = 0; j < 4U; ++j) {
             uint8x16_t x = q.val[j];
             uint8x16_t v = vqtbx4q_u8(vdupq_n_u8(255), table->low, x);

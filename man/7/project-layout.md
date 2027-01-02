@@ -65,6 +65,21 @@ implementation files they live in a same-named subdirectory owned by that tool.
   not in the command. For example, `src/platform/common/base64.h` selects the
   AArch64 NEON routines in `src/arch/aarch64/base64.h` or a portable C fallback.
   The command handles wrapping, padding, and strict input validation.
+- Keep host selection out of `src/tools/` and `src/shared/`. This includes
+  inline assembly, syscall numbers, OS headers and instruction-set tests.
+  Use direct calls or inline headers; a source boundary need not introduce
+  runtime dispatch. Reading a foreign object format, disassembling an input,
+  or generating code for a target is not a dependency on the host.
+- Test capabilities rather than compiler names. Keep toolchain spelling and
+  version checks in [compiler_features.h](../../src/platform/common/compiler_features.h)
+  and CPU selection in [features.h](../../src/arch/features.h). Keep runtime
+  CPU detection in the corresponding architecture module. Build scripts
+  use [compiler-family.sh](../../scripts/compiler-family.sh) for driver flags.
+- Write ordinary, well-defined C. When `ncc` rejects or miscompiles a valid
+  construct, reduce it to a compiler test and fix `ncc`, rather than adding
+  a second implementation in the consumer. Check the portable and accelerated
+  paths against an independent implementation, including size and throughput
+  where relevant. Run `make test-portability` to check the source boundaries.
 - Legacy planning notes may still exist elsewhere in the tree, but the manual
   pages under `man/` should be treated as the current source of truth.
 

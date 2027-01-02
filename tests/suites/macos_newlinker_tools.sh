@@ -110,7 +110,8 @@ assert_file_contains "$WORK_DIR/readelf_true_explain.out" 'Mach-O Address Explan
 assert_file_contains "$WORK_DIR/readelf_true_explain.out" 'section: __TEXT,__text' "readelf --explain-address did not locate the __text section"
 
 "$BUILD_DIR/readelf" --compare --deep "$BUILD_DIR/true" "$BUILD_DIR/true" > "$WORK_DIR/readelf_compare_deep_equal.out"
-if "$BUILD_DIR/readelf" --compare --deep "$BUILD_DIR/true" "$BUILD_DIR/false" > "$WORK_DIR/readelf_compare_deep_different.out" 2>&1; then
+# true and false can have byte-identical load commands despite different code.
+if "$BUILD_DIR/readelf" --compare --deep "$BUILD_DIR/true" "$BUILD_DIR/wc" > "$WORK_DIR/readelf_compare_deep_different.out" 2>&1; then
     fail "readelf --compare --deep should fail for different Mach-O tools"
 fi
 assert_file_contains "$WORK_DIR/readelf_compare_deep_different.out" 'load_commands_sha256' "readelf --compare --deep did not report load-command differences"
@@ -126,7 +127,7 @@ assert_file_contains "$WORK_DIR/strace_echo_pid.stdout" '^hello$' "strace should
 assert_file_contains "$WORK_DIR/strace_echo_pid.stderr" '^\[[0-9][0-9]*\] write' "macOS strace -p did not prefix pid"
 assert_file_contains "$WORK_DIR/strace_echo_pid.stderr" '<0\.000 ms>' "macOS strace -T did not print the stable write duration placeholder"
 "$BUILD_DIR/strace" -c "$BUILD_DIR/echo" hello > "$WORK_DIR/strace_echo_summary.stdout" 2> "$WORK_DIR/strace_echo_summary.stderr"
-assert_file_contains "$WORK_DIR/strace_echo_summary.stderr" '^syscall calls errors bytes total_ms$' "macOS strace -c did not print summary header"
+assert_file_contains "$WORK_DIR/strace_echo_summary.stderr" '^syscall calls errors bytes avg_bytes total_ms avg_ms max_ms$' "macOS strace -c did not print summary header"
 assert_file_contains "$WORK_DIR/strace_echo_summary.stderr" '^write 1 0 ' "macOS strace -c did not summarize write calls"
 "$BUILD_DIR/strace" -o "$WORK_DIR/strace_echo_output.trace" -e write "$BUILD_DIR/echo" hello > "$WORK_DIR/strace_echo_output.stdout" 2> "$WORK_DIR/strace_echo_output.stderr"
 assert_file_contains "$WORK_DIR/strace_echo_output.stdout" '^hello$' "strace -o should preserve target stdout"

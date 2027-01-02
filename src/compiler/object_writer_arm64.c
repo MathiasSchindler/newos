@@ -357,7 +357,7 @@ static int neon(ObjectAssembler *a, char **v, int count) {
         } else if (k == V_USHR || k == V_USHR_B || k == V_SHRN || k == V_SLI || k == V_LANE) {
             uint64_t imm;
             if (count != 4 || number(v[3], &imm)) return -1;
-            if ((k == V_SHRN && imm != 4) || (k == V_SLI && imm >= 8) || (k == V_LANE && imm >= 16) ||
+            if ((k == V_SHRN && (!imm || imm > 8)) || (k == V_SLI && imm >= 8) || (k == V_LANE && imm >= 16) ||
                 (k == V_USHR && (!imm || imm > 32)) || (k == V_USHR_B && (!imm || imm > 8))) return -1;
             arg = (unsigned)imm;
         } else if (count != 3) return -1;
@@ -380,12 +380,13 @@ static int instruction(ArmObject *obj, char **v, int count, int pre, int post) {
     }
     if ((count >= 3 && (v[1][0] == 'v' || v[1][0] == 'q' || v[1][0] == '{')) ||
         eq(op, "addv") || eq(op, "addp") || eq(op, "umaxv") || eq(op, "uaddlv") ||
-        eq(op, "umov") || eq(op, "clz") || eq(op, "rbit") ||
+        eq(op, "umov") || eq(op, "clz") || eq(op, "rbit") || eq(op, "rev") ||
         (eq(op, "fmov") && v[2][0] == 's'))
         return pre || post ? -1 : neon(a, v, count);
     if (eq(op, "svc") && count == 2 && !number(v[1], &imm) && imm < 65536)
         return word(a, 0xd4000001U | (unsigned int)imm << 5);
     if (eq(op, "ret")) return word(a, 0xd65f03c0U);
+    if (eq(op, "yield") && count == 1) return word(a, 0xd503203fU);
     if (eq(op, "clrex")) return word(a, 0xd5033f5fU);
     if (eq(op, "dmb") && eq(v[1], "ish")) return word(a, 0xd5033bbfU);
     if (eq(op, "b")) return branch(obj, v[1], 26, 0x14000000U);

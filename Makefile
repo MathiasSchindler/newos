@@ -98,7 +98,8 @@ MAOS_SMOKE_TOOLS ?= true false echo printf rev seq cat basename dirname cut tr w
 MAOS_SMOKE_TARGETS := $(addprefix $(MACOS_BUILD_DIR)/,$(MACOS_SMOKE_TOOLS))
 
 HOST_SIZE_FLAGS ?= $(if $(filter $(BUILD_DIR),$(DEFAULT_HOST_BUILD_DIR)),$(HOST_SECTION_CFLAGS) $(HOST_GC_LDFLAGS))
-ifneq ($(findstring ncc,$(CC)),)
+HOST_CC_FAMILY := $(shell sh scripts/compiler-family.sh $(CC))
+ifeq ($(HOST_CC_FAMILY),ncc)
   HOST_SHARED_INC_FLAG := -Isrc/shared
 else
   HOST_SHARED_INC_FLAG := -idirafter src/shared
@@ -193,14 +194,16 @@ COMPILER_IMPL_INCLUDES := \
 	src/compiler/source.h \
 	src/compiler/targets/target_info.h
 SHARED_SOURCES := $(shell grep -oE '"src/shared/(runtime/[^"]+|compression/[^"]+|math/[^"]+|xml/[^"]+|tool_[^"]+|archive_util|object_util|archive_zip|simple_config|server_log)\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
-STRING_SCAN_HEADERS := src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
-MEMORY_HEADERS := src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h \
+FEATURE_HEADERS := src/platform/common/compiler_features.h src/arch/features.h
+STRING_SCAN_HEADERS := $(FEATURE_HEADERS) src/platform/common/string_scan.h src/arch/aarch64/string_scan.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h
+MEMORY_HEADERS := $(FEATURE_HEADERS) src/platform/common/allocator_lock.h src/platform/common/memory_ops.h \
+	src/arch/aarch64/memory.h src/arch/aarch64/byte_scan.h src/arch/x86_64/scan.h \
 	src/arch/x86_64/memory.h src/arch/x86_64/cpu.h src/arch/x86_64/avx2.h
 CRC32_HEADERS := src/platform/common/crc32.h src/arch/x86_64/crc32.h src/arch/x86_64/cpu.h
 SHA1_HEADERS := src/platform/common/sha1.h src/arch/x86_64/sha1.h src/arch/x86_64/cpu.h
 SHA256_HEADERS := src/platform/common/sha256.h src/arch/aarch64/sha256.h src/arch/x86_64/sha256.h src/arch/x86_64/cpu.h
 SHA512_HEADERS := src/platform/common/sha512.h src/arch/x86_64/sha512.h src/arch/x86_64/cpu.h
-SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h $(STRING_SCAN_HEADERS) $(MEMORY_HEADERS) $(CRC32_HEADERS) $(SHA256_HEADERS)
+SHARED_DEPS := $(SHARED_SOURCES) src/compiler/source_manifest.h src/arch/relax.h $(STRING_SCAN_HEADERS) $(MEMORY_HEADERS) $(CRC32_HEADERS) $(SHA256_HEADERS)
 IMAGE_SOURCES := $(shell grep -oE '"src/shared/(image/[^"]+|crypto/(sha256|p256))\.c"' src/compiler/source_manifest.h | tr -d '"' | sort -u)
 IMAGE_TOOLS := imginfo imgcheck imgmeta c2pa
 PDF_SOURCES := $(shell grep -oE '"src/shared/pdf(_writer)?\.c"' src/compiler/source_manifest.h | tr -d '"')
@@ -218,7 +221,8 @@ MACOS_USB_PLATFORM_SOURCES := src/platform/macos/iokit.c src/platform/macos/usb.
 
 TUI_SOURCES := $(shell grep -oE '"src/shared/tui\.c"' src/compiler/source_manifest.h | tr -d '"')
 FONTRENDER_SOURCES := $(shell grep -oE '"src/shared/fontrender/[^"]+\.c"' src/compiler/source_manifest.h | tr -d '"')
-FONTRENDER_DEPS := $(FONTRENDER_SOURCES) $(wildcard src/shared/fontrender/*.h)
+FONTRENDER_DEPS := $(FONTRENDER_SOURCES) $(wildcard src/shared/fontrender/*.h) $(FEATURE_HEADERS) \
+	src/platform/common/coverage.h src/arch/aarch64/coverage.h src/arch/x86_64/coverage.h
 FONTTEST_SOURCE := tests/fixtures/fontrender/fonttest.c
 MATHTEST_SOURCE := tests/fixtures/math_test.c
 THREADTEST_SOURCE := tests/fixtures/platform/threadtest.c
@@ -324,7 +328,11 @@ HOST_COMPAT_TARGETS := $(if $(filter $(BUILD_DIR),$(DEFAULT_HOST_BUILD_DIR)),$(B
 TEST_MATH_TARGETS := $(BUILD_DIR)/mathtest $(if $(filter Linux,$(HOST_OS)),$(TARGET_BUILD_DIR)/mathtest)
 TEST_RUNTIME_TARGETS := $(if $(filter 1,$(LOCAL_MACOS_FREESTANDING)),$(MACOS_BUILD_DIR)/taskclaimtest $(MACOS_BUILD_DIR)/toolsharedtest,$(if $(filter Linux,$(HOST_OS)),$(TARGET_BUILD_DIR)/concurrencytest $(TARGET_BUILD_DIR)/taskclaimtest $(TARGET_BUILD_DIR)/toolsharedtest))
 
-test: $(DEFAULT_ALL_TARGETS) $(TEST_MATH_TARGETS) $(TEST_RUNTIME_TARGETS)
+.PHONY: test-portability
+test-portability:
+	python3 tests/compiler/portability.py
+
+test: test-portability $(DEFAULT_ALL_TARGETS) $(TEST_MATH_TARGETS) $(TEST_RUNTIME_TARGETS)
 	@for test_binary in $(TEST_MATH_TARGETS); do "$$test_binary"; done
 	@for test_binary in $(filter %/toolsharedtest,$(TEST_RUNTIME_TARGETS)); do "$$test_binary" || exit $$?; done
 	NEWOS_TEST_BUILD_DIR="$(abspath $(TEST_FREESTANDING_BUILD_DIR))" PHASE1_JOBS=$(PHASE1_JOBS) sh ./tests/phase1/run_phase1_tests.sh
@@ -612,7 +620,7 @@ MACOS_SERVICE_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_SERVICE_SOURC
 MACOS_USB_OBJECTS := $(call macos_objects,$(MACOS_FREESTANDING_USB_SOURCES) $(MACOS_PLATFORM_SOURCES))
 
 ifeq ($(HOST_OS_NAME)-$(HOST_ARCH_NAME),linux-x86_64)
-ifeq ($(findstring ncc,$(CC)),)
+ifneq ($(HOST_CC_FAMILY),ncc)
 BOOTSTRAP_DIR := $(abspath $(BUILD_DIR)/.bootstrap)
 endif
 endif
@@ -664,7 +672,7 @@ $(MACOS_BUILD_DIR)/.obj/newlinker_tiny_helper.lto.o: tests/fixtures/macho/newlin
 $(MACOS_BUILD_DIR)/.obj/src/platform/macos/newlinker_start.o: src/platform/macos/newlinker_start.S | $(MACOS_BUILD_DIR)/.obj
 	mkdir -p $(dir $@) && $(MACOS_FREESTANDING_CC) $(MACOS_CFLAGS) -c $< -o $@
 
-$(MACOS_BUILD_DIR)/.obj/%.lto.o: %.c $$(wildcard $$*/*.c $$*/*.h) src/shared/platform.h src/shared/runtime.h src/shared/tool_util.h src/platform/macos/trace.h | $(MACOS_BUILD_DIR)/.obj
+$(MACOS_BUILD_DIR)/.obj/%.lto.o: %.c $$(wildcard $$*/*.c $$*/*.h) src/shared/platform.h src/shared/runtime.h src/shared/tool_util.h src/platform/macos/trace.h $(FEATURE_HEADERS) | $(MACOS_BUILD_DIR)/.obj
 	mkdir -p $(dir $@) && $(MACOS_FREESTANDING_CC) $(MACOS_CFLAGS) -Isrc/shared -Isrc/compiler -Isrc/platform/macos -Isrc/arch/aarch64/macos -c $< -o $@
 
 $(MACOS_FONTRENDER_OBJECTS) $(MACOS_FONTTEST_OBJECTS): MACOS_CFLAGS += -DFR_RASTER_DISABLE_SIMD=1
@@ -892,7 +900,7 @@ else
 endif
 
 ifneq ($(TARGET_BUILD_DIR),$(INCEPTION_BUILD_DIR))
-$(FREESTANDING_OBJECT_BUILD_DIR)/%.o: %.c src/compiler/source_manifest.h | $(FREESTANDING_OBJECT_BUILD_DIR)
+$(FREESTANDING_OBJECT_BUILD_DIR)/%.o: %.c src/compiler/source_manifest.h $(FEATURE_HEADERS) | $(FREESTANDING_OBJECT_BUILD_DIR)
 	mkdir -p $(dir $@) && $(TARGET_CC) $(TARGET_CC_TARGET_FLAG) $(CFLAGS) $(FREESTANDING_CFLAGS) -c $< -o $@
 endif
 
@@ -1015,6 +1023,7 @@ $(MACOS_BUILD_DIR)/.obj/src/tools/cut.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/ri
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/string.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/string.lto.o \
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/tool_regex.o $(MACOS_BUILD_DIR)/.obj/src/shared/tool_regex.lto.o: $(STRING_SCAN_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/memory.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/memory.lto.o: $(MEMORY_HEADERS)
+$(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/runtime/concurrency.o $(MACOS_BUILD_DIR)/.obj/src/shared/runtime/concurrency.lto.o: src/arch/relax.h
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/compression/crc32.o $(MACOS_BUILD_DIR)/.obj/src/shared/compression/crc32.lto.o: $(CRC32_HEADERS)
 $(addprefix $(BUILD_DIR)/,$(HASH_TOOLS) $(PGP_TOOLS) $(PGPQUERY_TOOLS) git ssh sshd wget wtf mail): $(SHA1_HEADERS) $(SHA512_HEADERS)
 $(FREESTANDING_OBJECT_BUILD_DIR)/src/shared/crypto/sha1.o $(MACOS_BUILD_DIR)/.obj/src/shared/crypto/sha1.lto.o: $(SHA1_HEADERS)
@@ -1032,6 +1041,13 @@ $(sort $(BUILD_DIR)/cat $(TARGET_BUILD_DIR)/cat $(INCEPTION_BUILD_DIR)/cat $(MAC
 $(sort $(BUILD_DIR)/printf $(TARGET_BUILD_DIR)/printf $(INCEPTION_BUILD_DIR)/printf $(MACOS_BUILD_DIR)/.obj/src/tools/printf.lto.o): src/shared/tool_printf.h
 $(sort $(BUILD_DIR)/echo $(TARGET_BUILD_DIR)/echo $(INCEPTION_BUILD_DIR)/echo $(MACOS_BUILD_DIR)/.obj/src/tools/echo.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/sh/shell_builtins.lto.o): src/shared/tool_echo.h $(STRING_SCAN_HEADERS)
 $(foreach dir,$(sort $(BUILD_DIR) $(TARGET_BUILD_DIR) $(INCEPTION_BUILD_DIR)),$(dir)/test $(dir)/[) $(MACOS_BUILD_DIR)/.obj/src/tools/test.lto.o $(MACOS_BUILD_DIR)/.obj/src/tools/[.lto.o: src/shared/tool_test.h
+
+$(sort $(BUILD_DIR)/perf $(TARGET_BUILD_DIR)/perf $(INCEPTION_BUILD_DIR)/perf): src/platform/common/sampling.h src/platform/linux/sampling.h
+$(sort $(BUILD_DIR)/strace $(TARGET_BUILD_DIR)/strace $(INCEPTION_BUILD_DIR)/strace $(MACOS_BUILD_DIR)/.obj/src/tools/strace.lto.o): src/platform/common/tracing.h src/platform/macos/trace_replay.h
+ifeq ($(HOST_OS_NAME)-$(HOST_ARCH_NAME),linux-x86_64)
+$(BUILD_DIR)/perf: private HOST_PLATFORM_SOURCES := $(sort $(HOST_PLATFORM_SOURCES) src/arch/x86_64/linux/syscall_stubs.S)
+$(BUILD_DIR)/perf: src/arch/x86_64/linux/syscall_stubs.S
+endif
 
 $(BUILD_DIR)/%: src/tools/%.c $$(wildcard src/tools/$$*/*.c src/tools/$$*/*.h) $(SHARED_DEPS) $(PROFILE_RUNTIME_SOURCE) src/shared/runtime.h src/shared/platform.h src/shared/tool_util.h $(HOST_PLATFORM_SOURCES) $(SELFHOST_CC_DEP) | $(BUILD_DIR)
 	mkdir -p $(dir $@) && $(CC) $(HOST_CFLAGS) $< $(SHARED_SOURCES) $(PROFILE_RUNTIME_SOURCE) $(HOST_PLATFORM_SOURCES) -o $@
